@@ -15,6 +15,8 @@ import type { WriteAuthority } from '../src/core/persistence/model.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import { testBackends } from './helpers/test-backends.ts';
 import { recordDerivationInputs } from '../src/core/facts/derivation-inputs.ts';
+import { publishClassicConcept } from '../src/core/cycle/concept-publication.ts';
+import { runPhaseSynthesizeConcepts } from '../src/core/cycle/synthesize-concepts.ts';
 
 const backends = testBackends();
 const engines: BrainEngine[] = [];
@@ -66,6 +68,77 @@ const ctx = (engine: BrainEngine, remote: boolean) => ({ engine, config: { engin
   dryRun: false, remote, sourceId: 'default' }) as never;
 
 describe('#5525 derived pages without visibility are private to remote readers', () => {
+  // Value: protects=concept permissions stay bound to the atom identities used in the prompt;
+  // fails_when=a replacement with the same slug authorizes the deleted atom's narrative;
+  // why_new=read-side recreation tests do not replace a member during synthesis;
+  // seam=external chat response; no_claim=provider behavior or managed publication transport.
+  test('synthesis retains the original member identity when its slug is recreated during chat', async () => {
+    for (const engine of engines) {
+      const origin = await engine.putPage('notes/synthesis-input', { type: 'note', title: 'Synthetic source', compiled_truth: 'Public source' });
+      let originalId = 0;
+      for (let i = 0; i < 5; i++) {
+        const atom = await engine.putPage(`atoms/synthesis-${i}`, { type: 'atom', title: `Synthetic member ${i}`, compiled_truth: i === 0 ? 'Restricted original narrative' : 'Public member',
+          ...(i === 0 ? { acl_subject_ids: ['user:owner'] } : {}),
+          frontmatter: { concepts: ['identity-race'], source_slug: origin.slug, visibility: 'world' } });
+        await recordDerivationInputs(engine, { table: 'pages', id: atom.id, sourceId: 'default' }, [{ table: 'pages', id: origin.id }]);
+        if (i === 0) originalId = atom.id;
+      }
+      let calls = 0;
+      await runPhaseSynthesizeConcepts(engine, { sourceId: 'default', _chat: async options => {
+        calls++;
+        expect(JSON.stringify(options.messages)).toContain('Restricted original narrative');
+        await engine.executeRaw('DELETE FROM pages WHERE id=$1', [originalId]);
+        const replacement = await engine.putPage('atoms/synthesis-0', { type: 'atom', title: 'Public replacement', compiled_truth: 'Public replacement body',
+          frontmatter: { concepts: ['identity-race'], source_slug: origin.slug, visibility: 'world' } });
+        expect(replacement.id).not.toBe(originalId);
+        await recordDerivationInputs(engine, { table: 'pages', id: replacement.id, sourceId: 'default' }, [{ table: 'pages', id: origin.id }]);
+        return { text: 'Restricted original narrative', blocks: [{ type: 'text', text: 'Restricted original narrative' }], stopReason: 'end',
+          usage: { input_tokens: 100, output_tokens: 5, cache_read_tokens: 0, cache_creation_tokens: 0 }, model: options.model!, providerId: 'test' };
+      } });
+      expect(calls).toBe(1);
+      const read = { sourceId: 'default', excludePrivate: false, aclSubjectIds: [] };
+      expect((await engine.getPage('atoms/synthesis-0', read))?.compiled_truth).toBe('Public replacement body');
+      expect((await engine.getPage('concepts/identity-race'))?.compiled_truth).toContain('Restricted original narrative');
+      expect(await engine.getPage('concepts/identity-race', read)).toBeNull();
+      expect(await engine.getPage('concepts/identity-race', { ...read, aclSubjectIds: ['user:owner'] })).toBeNull();
+    }
+  });
+
+  // Value: protects=regenerated concepts never expose restricted material through old public bindings;
+  // fails_when=the narrative commits before its new derivation inputs;
+  // why_new=steady-state ACL checks cannot observe the publication boundary;
+  // seam=the real importer returns or throws immediately after its commit; no_claim=process crash recovery.
+  for (const interrupted of [false, true]) test(`concept republication commits its input ACLs with its body (interrupted=${interrupted})`, async () => {
+    for (const engine of engines) {
+      const suffix = interrupted ? 'interrupted' : 'complete';
+      const origin = await engine.putPage(`notes/republication-public-${suffix}`, { type: 'note', title: 'Public input', compiled_truth: 'Public material' });
+      const restricted = await engine.putPage(`notes/republication-restricted-${suffix}`, { type: 'note', title: 'Restricted input', compiled_truth: 'Restricted material', acl_subject_ids: ['user:owner'] });
+      const slug = `concepts/republication-${suffix}`;
+      const frontmatter = { synthesized_by: 'synthesize_concepts-v0.41', visibility: 'world' };
+      await importFromContent(engine, slug, serializeMarkdown(frontmatter, 'Public narrative', '', { type: 'concept', title: suffix, tags: [] }), { noEmbed: true });
+      const page = (await engine.getPage(slug))!;
+      await recordDerivationInputs(engine, { table: 'pages', id: page.id, sourceId: 'default' }, [{ table: 'pages', id: origin.id }]);
+      const outsider = { sourceId: 'default', aclSubjectIds: [], excludePrivate: false };
+      expect((await engine.getPage(slug, outsider))?.compiled_truth).toBe('Public narrative');
+      let afterImport: unknown;
+      const publication = publishClassicConcept(engine, slug, 'default', { ...frontmatter, visibility: 'private' }, 'Restricted narrative', 'Public narrative', {
+        writeThrough: false, members: [restricted.slug],
+        importPage: async (markdown, beforeCommit) => {
+          const result = await importFromContent(engine, slug, markdown, { noEmbed: true, beforeCommit });
+          afterImport = await engine.getPage(slug, outsider);
+          if (interrupted) throw new Error('Synthetic interruption after import');
+          return result;
+        },
+      });
+      if (interrupted) await expect(publication).rejects.toThrow('Synthetic interruption after import');
+      else await publication;
+      expect(afterImport).toBeNull();
+      expect(await engine.getPage(slug, outsider)).toBeNull();
+      expect((await engine.getPage(slug, { ...outsider, aclSubjectIds: ['user:owner'] }))?.compiled_truth).toBe('Restricted narrative');
+      expect((await engine.getPage(slug))?.compiled_truth).toBe('Restricted narrative');
+    }
+  });
+
   test('row-side rule matches the SQL rule', () => {
     for (const [, type, , frontmatter] of pages) {
       const slug = pages.find(p => p[3] === frontmatter)![0];
