@@ -138,6 +138,25 @@ test('atom sidecars and synthesized concepts retain the stable input boundary', 
     expect((await e.readPageSnapshotsBatch([{ slug: atom.slug, sourceId: 'default' }], scope('outsider'))).snapshots.size).toBe(0);
     expect(await e.getPage(concept.slug, scope('outsider'))).toBeNull();
     expect(await e.getPage(concept.slug, scope('owner'))).not.toBeNull();
+    const from = await e.putPage('notes/sidecar-link-from', { type: 'note', title: 'From', compiled_truth: 'Public endpoint' });
+    const to = await e.putPage('notes/sidecar-link-to', { type: 'note', title: 'To', compiled_truth: 'Public endpoint' });
+    const linkSource = 'derived-origin-fixture';
+    for (const derived of [undefined, atom, concept]) {
+      await e.addLink(from.slug, to.slug, derived?.slug ?? 'public control', derived?.type ?? 'mentions', linkSource, derived?.slug);
+    }
+    const checkLinks = async (user: string, expectedOrigins: Array<string | null>) => {
+      const expected = expectedOrigins.map(slug => slug ?? '').sort();
+      for (const links of [await e.getLinks(from.slug, scope(user)), await e.getBacklinks(to.slug, scope(user))]) {
+        expect(links.map(link => link.origin_slug ?? '').sort()).toEqual(expected);
+      }
+      expect((await e.listLinkSources(scope(user))).find(row => row.link_source === linkSource)?.count).toBe(expected.length);
+    };
+    await checkLinks('owner', [null, atom.slug, concept.slug]);
+    await checkLinks('outsider', [null]);
+    await e.executeRaw("UPDATE pages SET acl_subject_ids=ARRAY['user:outsider'] WHERE id=$1", [origin.id]);
+    await checkLinks('owner', [null]);
+    await checkLinks('outsider', [null, atom.slug, concept.slug]);
+    await e.executeRaw("UPDATE pages SET acl_subject_ids=ARRAY['user:owner'] WHERE id=$1", [origin.id]);
     await e.executeRaw('DELETE FROM pages WHERE id=$1', [atom.id]);
     expect(await e.getPage(concept.slug, scope('owner'))).toBeNull();
   }
@@ -218,7 +237,7 @@ test('a populated concept lineage resolves page inputs through the primary-key i
       return tx.executeRaw<Record<string, string>>(`EXPLAIN SELECT p.id FROM pages p WHERE p.id=$1::integer AND ${pageAclFilter('p', '$2')}`, [concept.id, ['user:owner']]);
     });
     const plan = rows.map(r => Object.values(r)[0]).join('\n');
-    expect(plan).toMatch(/Index Scan using pages_pkey on pages acl_input\b/);
+    expect(plan).toMatch(/Index Scan using pages_pkey on pages p_acl_input\b/);
     expect(plan).not.toMatch(/Seq Scan on pages\b/);
   }
 });
