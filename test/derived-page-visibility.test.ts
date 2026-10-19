@@ -14,6 +14,7 @@ import { authorizePageVisibility } from '../src/core/persistence/page-visibility
 import type { WriteAuthority } from '../src/core/persistence/model.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import { testBackends } from './helpers/test-backends.ts';
+import { recordDerivationInputs } from '../src/core/facts/derivation-inputs.ts';
 
 const backends = testBackends();
 const engines: BrainEngine[] = [];
@@ -108,11 +109,35 @@ describe('#5525 derived pages without visibility are private to remote readers',
     }
   });
 
+  // Value: protects=publication retains derived origin ACLs when remote private pages are explicitly visible;
+  // fails_when=privacy opt-out bypasses origin authorization or a publication recheck uses a stale grant;
+  // why_new=the existing publication fixture only exercises missing visibility with private-page filtering enabled;
+  // seam=none; no_claim=full write transaction atomicity or authenticated remote transport.
   test('remote publication rechecks treat unstamped derived pages as private', async () => {
     for (const engine of engines) {
       const authority = { remote: true, sourceId: 'default', excludePrivate: true } as unknown as WriteAuthority;
       for (const slug of hidden) await expect(authorizePageVisibility(engine, authority, slug)).rejects.toMatchObject({ code: 'page_not_found' });
       for (const slug of visible) await authorizePageVisibility(engine, authority, slug);
+      const origin = await engine.putPage('notes/publication-origin', { type: 'note', title: 'Publication origin', compiled_truth: 'Synthetic source', acl_subject_ids: ['user:owner'] });
+      const atom = await engine.putPage('atoms/publication', { type: 'atom', title: 'Publication atom', compiled_truth: 'Unchanged synthetic output', frontmatter: { source_slug: origin.slug, visibility: 'world' } });
+      await recordDerivationInputs(engine, { table: 'pages', id: atom.id, sourceId: 'default' }, [{ table: 'pages', id: origin.id }]);
+      const previous = await engine.getConfig('search.remote_private_pages');
+      await engine.setConfig('search.remote_private_pages', 'visible');
+      const remote = (subjects: string[]) => ({ remote: true, sourceId: 'default', excludePrivate: false, aclSubjectIds: subjects }) as unknown as WriteAuthority;
+      try {
+        await authorizePageVisibility(engine, remote(['user:owner']), atom.slug);
+        for (const subjects of [[], ['user:outsider']]) {
+          await expect(authorizePageVisibility(engine, remote(subjects), atom.slug)).rejects.toMatchObject({ code: 'page_not_found' });
+        }
+        await engine.executeRaw('UPDATE pages SET acl_subject_ids=$1::text[] WHERE id=$2', [['user:outsider'], origin.id]);
+        await expect(authorizePageVisibility(engine, remote(['user:owner']), atom.slug)).rejects.toMatchObject({ code: 'page_not_found' });
+        await authorizePageVisibility(engine, remote(['user:outsider']), atom.slug);
+        await authorizePageVisibility(engine, { ...remote([]), remote: false }, atom.slug);
+        expect((await engine.getPage(atom.slug))?.compiled_truth).toBe('Unchanged synthetic output');
+      } finally {
+        if (previous === null) await engine.unsetConfig('search.remote_private_pages');
+        else await engine.setConfig('search.remote_private_pages', previous);
+      }
     }
   });
 });

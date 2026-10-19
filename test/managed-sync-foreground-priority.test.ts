@@ -38,8 +38,8 @@ async function fixture(e: BrainEngine, count: number) {
   await e.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
   return id;
 }
-type Row = { id: string; request_id: string; created: number; grp: string | null; slug: string; sequence: string; state: string; kind: string | null; completed: number | null };
-const rows = (e: BrainEngine, source: string) => e.executeRaw<Row>(`SELECT id::text,request_id::text,intent->>'group' AS grp,slug,sequence::text,state,intent->>'kind' AS kind,
+type Row = { id: string; request_id: string; created: number; grp: string | null; slug: string; sequence: string; state: string; kind: string | null; page_id: number | null; error_code: string | null; completed: number | null };
+const rows = (e: BrainEngine, source: string) => e.executeRaw<Row>(`SELECT id::text,request_id::text,intent->>'group' AS grp,slug,sequence::text,state,intent->>'kind' AS kind,page_id,error_code,
   (extract(epoch FROM created_at)*1000)::float8 AS created,
   (extract(epoch FROM completed_at)*1000)::float8 AS completed FROM persistence_requests WHERE source_id=$1 ORDER BY sequence`, [source]);
 const until = async (check: () => Promise<boolean>, ms = 60_000) => {
@@ -219,10 +219,13 @@ test('a write to a page a queued group names waits for that group and settles af
   const sync = run.final.find(row => row.slug === run.target && row.kind === 'managed_sync_import')!;
   const put = run.final.find(row => row.slug === run.target && row.kind !== 'managed_sync_import')!;
   expect(sync.state).toBe('committed');
-  // The write was claimed after the import it names committed, so it met the imported page: a write that creates
-  // the page is refused because the page now exists, exactly as if it had arrived after the sync.
-  expect(run.written).toMatchObject({ state: 'error', error: expect.stringContaining('already exists') });
-  expect(['failed', 'conflict']).toContain(put.state);
+  // Admission saw no page; the queued import created one before this write could publish.
+  // The identity fence must reject the stale create and preserve the imported content.
+  expect(run.written).toMatchObject({ state: 'error', error: 'The accepted page identity changed.' });
+  expect(put).toMatchObject({ state: 'conflict', page_id: null, error_code: 'page_identity_changed' });
+  const imported = await engine.getPage(run.target, { sourceId: run.source });
+  expect(imported).not.toBeNull();
+  expect(imported!.compiled_truth.trim()).toBe(`A durable observation number ${Number(run.target.slice(-3))}.`);
   expect(sync.completed!).toBeLessThan(put.completed!);
   expect(run.claims.has(put.id) ? run.claims.get(put.id)! : put.completed!).toBeGreaterThanOrEqual(sync.completed! - 5);
   const lastSync = Math.max(...run.final.filter(row => row.kind === 'managed_sync_import').map(row => row.completed!));

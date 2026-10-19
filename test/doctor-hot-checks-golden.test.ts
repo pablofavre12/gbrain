@@ -28,7 +28,7 @@ type Captures = { first: GbrainRun; second: GbrainRun };
 const BOTH = defineNormalizer<Captures>(DOCTOR.name, (c) => ({ first: DOCTOR.apply(c.first), second: DOCTOR.apply(c.second) }));
 
 async function capture(): Promise<Captures> {
-  const h = makeDoctorHome('doctor-hot-checks', { clock: HOT_CHECK_CLOCK });
+  const h = makeDoctorHome('doctor-hot-checks', { clock: HOT_CHECK_CLOCK, pathBytes: 160 });
   homes.push(h);
   const init = await runGbrain(h, ['init', '--pglite', '--no-embedding']);
   if (init.exitCode !== 0) throw new Error(`gbrain init failed (${init.exitCode}): ${init.stderr}`);

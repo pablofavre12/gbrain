@@ -357,6 +357,8 @@ jobs:
       # timeout, self-skip) as one JUnit testcase; logs stay on failure.
       - run: bun run verify
         env:
+          # Avoid cold tsc competing with builds on the four-core fork runner.
+          GBRAIN_VERIFY_MAX_PARALLEL: '1'
           GBRAIN_TEST_RECEIPT_DIR: ${{ runner.temp }}/receipts
           GBRAIN_VERIFY_LOG_DIR: ${{ runner.temp }}/verify-logs
       - name: Upload verify logs

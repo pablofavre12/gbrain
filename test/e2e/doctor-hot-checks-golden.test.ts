@@ -58,7 +58,7 @@ async function capture(adminUrl: string): Promise<PgCaptures> {
       await admin.end();
     }
   });
-  const h = makeDoctorHome('doctor-hot-checks-pg');
+  const h = makeDoctorHome('doctor-hot-checks-pg', { pathBytes: 160 });
   homes.push(h);
   const init = await runGbrain(h, ['init', '--non-interactive', '--url', url, '--no-embedding']);
   if (init.exitCode !== 0) throw new Error(`gbrain init failed (${init.exitCode}): ${init.stderr}`);

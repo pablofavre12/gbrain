@@ -87,6 +87,10 @@ for (const managed of [false, true]) test(`real ${managed ? 'managed' : 'unmanag
 }, 60000);
 
 
+// Value: protects=an atom requires both its own ACL and exactly its authorized origin binding;
+// fails_when=own ACL or the extra-input rejection is removed while the origin remains authorized;
+// why_new=the existing cases only cover missing origins and atom chains, not conflicting ACLs or mixed bindings;
+// seam=none; no_claim=HTTP authentication or extractor correctness beyond the separately retained extraction test.
 test('unbound, chained and cyclic atoms fail closed for remote readers', async () => {
   for (const e of engines) {
     for (const [slug, origin] of [['atoms/unbound', 'notes/origin'], ['atoms/chained', 'atoms/derived'], ['atoms/cycle-a', 'atoms/cycle-b'], ['atoms/cycle-b', 'atoms/cycle-a']]) {
@@ -96,6 +100,21 @@ test('unbound, chained and cyclic atoms fail closed for remote readers', async (
     for (const slug of ['atoms/unbound', 'atoms/chained', 'atoms/cycle-a', 'atoms/cycle-b']) {
       expect(await e.getPage(slug, scope('owner'))).toBeNull();
       expect(await e.getPage(slug)).not.toBeNull();
+    }
+    const origin = await e.putPage('notes/mixed-origin', { type: 'note', title: 'Mixed origin', compiled_truth: 'Synthetic origin', acl_subject_ids: ['user:owner'] });
+    const extra = await e.putPage('notes/extra-input', { type: 'note', title: 'Extra input', compiled_truth: 'Synthetic input' });
+    const atom = await e.putPage('atoms/mixed-input', { type: 'atom', title: 'Mixed inputs', compiled_truth: 'Synthetic output', acl_subject_ids: ['user:outsider'], frontmatter: { source_slug: origin.slug, visibility: 'world' } });
+    await recordDerivationInputs(e, { table: 'pages', id: atom.id, sourceId: 'default' }, [{ table: 'pages', id: origin.id }]);
+    expect(await e.getPage(atom.slug, scope('owner'))).toBeNull();
+    expect(await e.getPage(atom.slug, scope('outsider'))).toBeNull();
+    await e.executeRaw('UPDATE pages SET acl_subject_ids=$1::text[] WHERE id=$2', [['user:owner'], atom.id]);
+    expect((await e.getPage(atom.slug, scope('owner')))?.id).toBe(atom.id);
+    for (const input of [{ table: 'pages', id: extra.id }, { table: 'facts', id: origin.id }]) {
+      await recordDerivationInputs(e, { table: 'pages', id: atom.id, sourceId: 'default' }, [input]);
+      expect(await e.getPage(atom.slug, scope('owner'))).toBeNull();
+      expect((await e.getPage(atom.slug))?.id).toBe(atom.id);
+      await e.executeRaw("DELETE FROM derivation_inputs WHERE derived_table='pages' AND derived_id=$1 AND input_table=$2 AND input_id=$3", [String(atom.id), input.table, String(input.id)]);
+      expect((await e.getPage(atom.slug, scope('owner')))?.id).toBe(atom.id);
     }
   }
 });
@@ -125,6 +144,10 @@ test('atom sidecars and synthesized concepts retain the stable input boundary', 
 });
 
 
+// Value: protects=concepts reject foreign-source and nested synthesized inputs, including mixed valid and invalid lineage;
+// fails_when=a valid local binding masks another disallowed input or lineage is matched by slug instead of source and identity;
+// why_new=existing malformed-ID cases do not exercise real readable pages in another source or synthesized concepts;
+// seam=none; no_claim=HTTP authentication, synthesis quality or arbitrary-depth lineage support.
 test('concept input IDs preserve canonical int32 identity and reject malformed or mixed bindings', async () => {
   for (const e of engines) {
     const input = await e.putPage('notes/id-input', { type: 'note', title: 'ID input', compiled_truth: 'Synthetic input', acl_subject_ids: ['user:owner'] });
@@ -137,6 +160,20 @@ test('concept input IDs preserve canonical int32 identity and reject malformed o
     await replaceInputs([valid]);
     expect(await e.getPage(concept.slug, scope('owner'))).not.toBeNull();
     expect(await e.getPage(concept.slug, scope('outsider'))).toBeNull();
+    const foreign = await e.putPage(input.slug, { type: 'note', title: 'Foreign input', compiled_truth: 'Public foreign input' }, { sourceId: 'other' });
+    const nested = await e.putPage('concepts/nested-input', { type: 'concept', title: 'Nested input', compiled_truth: 'Synthetic nested input', frontmatter: { synthesized_by: 'fixture', visibility: 'world' } });
+    await recordDerivationInputs(e, { table: 'pages', id: nested.id, sourceId: 'default' }, [valid]);
+    expect((await e.getPage(foreign.slug, { sourceId: 'other', aclSubjectIds: ['user:owner'] }))?.id).toBe(foreign.id);
+    expect((await e.getPage(nested.slug, scope('owner')))?.id).toBe(nested.id);
+    for (const denied of [foreign, nested]) {
+      for (const inputs of [[{ table: 'pages', id: denied.id }], [valid, { table: 'pages', id: denied.id }]]) {
+        await replaceInputs(inputs);
+        expect(await e.getPage(concept.slug, scope('owner'))).toBeNull();
+        expect((await e.getPage(concept.slug))?.id).toBe(concept.id);
+      }
+    }
+    await replaceInputs([valid]);
+    expect((await e.getPage(concept.slug, scope('owner')))?.id).toBe(concept.id);
     const invalidIds = [
       `0${input.id}`, `+${input.id}`, ` ${input.id}`, `${input.id} `, `${input.id}\n`,
       `${input.id}.0`, `${input.id}e0`, '-0', 'not-an-id',

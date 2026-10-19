@@ -91,7 +91,22 @@ function run(rows: string[][]): Promise<CliResult[]> {
 
 function normalizerFor(rows: string[][]) {
   return defineNormalizer('cli-thin-client-v1', (results: CliResult[]) =>
-    rows.map((argv, i) => ({ argv: argv.join(' '), ...normalizeCliResult(results[i]!, home) })),
+    rows.map((argv, i) => {
+      const normalized = normalizeCliResult(results[i]!, home);
+      // Bun 1.4.3 adds the native error code to this exact loopback refusal.
+      // Keep the error class, message, fix, exit code and every other line pinned.
+      normalized.stderr = normalized.stderr.map(line => line ===
+        'Error [unavailable]: OAuth discovery failed: OAuth discovery network error: ECONNREFUSED: Unable to connect. Is the computer able to access the url?'
+        ? 'Error [unavailable]: OAuth discovery failed: OAuth discovery network error: Unable to connect. Is the computer able to access the url?'
+        : line);
+      normalized.stdout = normalized.stdout.map(line => line ===
+        '  ! remote snapshot failed: OAuth discovery failed: OAuth discovery network error: ECONNREFUSED: Unable to connect. Is the computer able to access the url?'
+        ? '  ! remote snapshot failed: OAuth discovery failed: OAuth discovery network error: Unable to connect. Is the computer able to access the url?'
+        : line === '  [✗] oauth_discovery: OAuth discovery network error: ECONNREFUSED: Unable to connect. Is the computer able to access the url?'
+        ? '  [✗] oauth_discovery: OAuth discovery network error: Unable to connect. Is the computer able to access the url?'
+        : line);
+      return { argv: argv.join(' '), ...normalized };
+    }),
   );
 }
 
@@ -118,6 +133,23 @@ describe('A16b thin-client refusal matrix', () => {
 
   test('the normalizer is stable over the rows with timestamps and request ids', async () => {
     await expectNormalizerStable(() => run(VOLATILE_ROWS), normalizerFor(VOLATILE_ROWS));
+    const row = { exitCode: 1, stdout: '', stderr: 'Error [unavailable]: OAuth discovery failed: OAuth discovery network error: Unable to connect. Is the computer able to access the url?\n' } as CliResult;
+    const native = { ...row, stderr: row.stderr.replace('network error: ', 'network error: ECONNREFUSED: ') };
+    const normalize = normalizerFor([['get', 'alice-example']]);
+    expect(normalize.apply([native])).toEqual(normalize.apply([row]));
+    expect(normalize.apply([{ ...native, exitCode: 0 }])).not.toEqual(normalize.apply([row]));
+    expect(normalize.apply([{ ...native, stderr: native.stderr.replace('ECONNREFUSED', 'ENOTFOUND') }])).not.toEqual(normalize.apply([row]));
+    for (const [command, prefix] of [
+      ['status', '  ! remote snapshot failed: OAuth discovery failed: '],
+      ['doctor', '  [✗] oauth_discovery: '],
+    ] as const) {
+      const status = { exitCode: 0, stderr: '', stdout: `${prefix}OAuth discovery network error: Unable to connect. Is the computer able to access the url?\n` } as CliResult;
+      const nativeStatus = { ...status, stdout: status.stdout.replace('network error: ', 'network error: ECONNREFUSED: ') };
+      const normalizeStatus = normalizerFor([[command]]);
+      expect(normalizeStatus.apply([nativeStatus])).toEqual(normalizeStatus.apply([status]));
+      expect(normalizeStatus.apply([{ ...nativeStatus, exitCode: 1 }])).not.toEqual(normalizeStatus.apply([status]));
+      expect(normalizeStatus.apply([{ ...nativeStatus, stdout: nativeStatus.stdout.replace('ECONNREFUSED', 'ENOTFOUND') }])).not.toEqual(normalizeStatus.apply([status]));
+    }
   }, 120_000);
 
   test('no scratch store was created in the thin-client home', () => {

@@ -21,7 +21,7 @@
  * iteration is re-sorted). stderr lines are kept (normalized) because the
  * early-stop paths announce themselves there.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { defineNormalizer, mapStrings, scrubKeys, scrubPaths, scrubTimestamps } from './golden.ts';
@@ -47,8 +47,21 @@ export interface DoctorHome {
 }
 
 /** `opts.clock`: an ISO instant; the home's CLI processes share one clock that reads it now and moves forward from it. */
-export function makeDoctorHome(prefix: string, opts: { clock?: string } = {}): DoctorHome {
-  const home = mkdtempSync(join(tmpdir(), `gbrain-${prefix}-`));
+export function makeDoctorHome(prefix: string, opts: { clock?: string; pathBytes?: number } = {}): DoctorHome {
+  let homePrefix = join(tmpdir(), `gbrain-${prefix}-`);
+  if (opts.pathBytes !== undefined) {
+    // Receipts retain absolute source/import paths. Fix their input byte count,
+    // including canonical /tmp symlinks, instead of masking the quota counters.
+    homePrefix = join(realpathSync(tmpdir()), `gbrain-${prefix}-`);
+    const padding = opts.pathBytes - Buffer.byteLength(homePrefix) - 6;
+    if (!Number.isSafeInteger(padding) || padding < 0) throw new Error('Doctor home path exceeds the fixed byte length');
+    homePrefix += '_'.repeat(padding);
+  }
+  const home = mkdtempSync(homePrefix);
+  if (opts.pathBytes !== undefined && Buffer.byteLength(realpathSync(home)) !== opts.pathBytes) {
+    rmSync(home, { recursive: true, force: true });
+    throw new Error('Doctor home does not have the fixed byte length');
+  }
   const work = join(home, 'work');
   const skillsDir = join(home, 'skills');
   mkdirSync(work, { recursive: true });
