@@ -37,6 +37,7 @@ const FORK_LOCAL_NAMES = new Set([
   'independent_upstream_schema_cursor',
   'governed_write_base_revision',
   'authored_link_inventories',
+  'document_acl_generation',
 ]);
 
 describe('fork-band migration convention', () => {
