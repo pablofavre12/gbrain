@@ -1,4 +1,4 @@
-import { assertLegacyEngineMigration, assertUnmanagedCanonicalWriter } from '../core/persistence/maintenance.ts';
+import { assertLegacyEngineMigration, assertUnmanagedCanonicalWriter, legacyMigrationProtectedState } from '../core/persistence/maintenance.ts';
 /**
  * Engine migration: transfer brain data between PGLite and Postgres.
  *
@@ -875,15 +875,9 @@ export async function assertWindowsGraduationPlatform(sourceEngine: BrainEngine,
   if (platform !== 'win32' || sourceEngine.kind !== 'pglite' || opts.targetEngine !== 'postgres') return;
   const { graduationOptedOut } = await import('./migrate-graduation.ts');
   if (graduationOptedOut(loadConfig())) return;
-  const tables = ['persistence_requests', 'fact_withdrawals', 'persistence_worktrees'];
-  const present = await sourceEngine.executeRaw<{ name: string }>(
-    `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])`, [tables]);
-  for (const { name } of present) {
-    const [row] = await sourceEngine.executeRaw<{ present: boolean }>(`SELECT EXISTS(SELECT 1 FROM ${name}) AS present`);
-    if (row?.present) {
-      const { unsupportedPlatformError } = await import('../core/persistence/graduation-errors.ts');
-      throw unsupportedPlatformError({ platform: 'Windows' });
-    }
+  if (await legacyMigrationProtectedState(sourceEngine)) {
+    const { unsupportedPlatformError } = await import('../core/persistence/graduation-errors.ts');
+    throw unsupportedPlatformError({ platform: 'Windows' });
   }
 }
 

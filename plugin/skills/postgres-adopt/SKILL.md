@@ -134,8 +134,9 @@ It is read-only and names the next command for the state. Exit 75 or a
 run in progress → wait and poll. Interrupted → `gbrain migrate --resume`
 (or `gbrain migrate --rollback-to-source` if the user wants to stay on
 PGLite). Every refusal names its fix; the recovery table is in the guide.
-A rollback that lists data loss runs only with the user's
-`--rollback-to-source --yes --expect <hash>`.
+For a confirmable rollback, use `--rollback-to-source --yes --expect <hash>`
+after the user agrees to the listed data loss. If the refusal says to recover
+on Postgres, keep Postgres authoritative.
 
 ## The tradeoff (say it when recommending)
 

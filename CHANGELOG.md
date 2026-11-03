@@ -31,7 +31,7 @@ Derived outputs whose original identity has been retired can remain hidden, incl
 - Enforce live origin permissions on derived reads and use the authorized page identity for chunk results and counts.
 - Retain stable synthesis input IDs through publication and check each original input before returning a derived result.
 - Store the document permission generation and publication fence atomically, including retirement of a document with no current page.
-- Retain document permission fences, including retired document identities, when moving a brain from PGLite to PostgreSQL.
+- Retain document permission fences, including retired document identities, when moving a brain from PGLite to PostgreSQL. The move refuses rollback if publication or purge records changed after cutover. The legacy copier refuses brains with access controls or other protected state.
 
 ### Changed
 
