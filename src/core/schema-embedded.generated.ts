@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS pages (
   document_id                 TEXT,
   document_version_sequence   BIGINT,
   document_version_hash       TEXT,
+  document_acl_generation     BIGINT,
   -- v0.40.3.0 cache invalidation gate (migration v91). Monotonic per-page
   -- counter bumped by bump_page_generation_trg on INSERT (initial value =
   -- MAX(generation) + 1 so the bookmark fires for any cache row stored
@@ -172,6 +173,12 @@ CREATE TABLE IF NOT EXISTS pages (
   generation     BIGINT NOT NULL DEFAULT 1,
   CONSTRAINT pages_acl_nonempty_check
     CHECK (acl_subject_ids IS NULL OR cardinality(acl_subject_ids) > 0),
+  CONSTRAINT pages_document_acl_generation_check CHECK (
+    document_acl_generation IS NULL OR (
+      document_acl_generation BETWEEN 0 AND 9007199254740991
+      AND document_id IS NOT NULL AND document_version_sequence IS NOT NULL
+      AND document_version_hash IS NOT NULL AND acl_subject_ids IS NOT NULL)
+  ),
   CONSTRAINT pages_document_fence_shape_check CHECK (
     (document_id IS NULL AND document_version_sequence IS NULL AND document_version_hash IS NULL)
     OR
@@ -810,6 +817,17 @@ CREATE INDEX IF NOT EXISTS idx_oauth_clients_federated_write
 
 -- Governed native-knowledge writes: proposal payloads are durable but inert
 -- until the same server-authenticated actor confirms through put_page.
+CREATE TABLE IF NOT EXISTS document_publication_fences (
+  source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  document_id TEXT NOT NULL CHECK (char_length(document_id) BETWEEN 1 AND 200),
+  slug TEXT NOT NULL,
+  version_sequence BIGINT NOT NULL CHECK (version_sequence BETWEEN 1 AND 9007199254740991),
+  version_hash TEXT NOT NULL CHECK (version_hash ~ '^[a-f0-9]{64}\$'),
+  acl_generation BIGINT CHECK (acl_generation BETWEEN 0 AND 9007199254740991),
+  retired BOOLEAN NOT NULL CHECK (NOT retired OR acl_generation IS NOT NULL),
+  PRIMARY KEY (source_id, document_id)
+);
+
 CREATE TABLE IF NOT EXISTS page_write_proposals (
   base_revision            UUID,
   proposal_id               TEXT PRIMARY KEY,
@@ -822,6 +840,7 @@ CREATE TABLE IF NOT EXISTS page_write_proposals (
   document_id               TEXT,
   document_version_sequence BIGINT,
   document_version_hash     TEXT,
+  document_acl_generation   BIGINT,
   status                    TEXT NOT NULL DEFAULT 'pending'
                             CHECK (status IN ('pending', 'confirming', 'confirmed', 'cancelled', 'expired')),
   created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -831,6 +850,12 @@ CREATE TABLE IF NOT EXISTS page_write_proposals (
   cancelled_at              TIMESTAMPTZ,
   CONSTRAINT page_write_proposals_acl_nonempty_check
     CHECK (allowed_subject_ids IS NULL OR cardinality(allowed_subject_ids) > 0),
+  CONSTRAINT page_write_proposals_document_acl_generation_check CHECK (
+    document_acl_generation IS NULL OR (
+      document_acl_generation BETWEEN 0 AND 9007199254740991
+      AND document_id IS NOT NULL AND document_version_sequence IS NOT NULL
+      AND document_version_hash IS NOT NULL AND allowed_subject_ids IS NOT NULL)
+  ),
   CONSTRAINT page_write_proposals_document_fence_shape_check CHECK (
     (document_id IS NULL AND document_version_sequence IS NULL AND document_version_hash IS NULL)
     OR
@@ -1860,7 +1885,7 @@ BEGIN
     -- ACCESS EXCLUSIVE lock even when RLS is already on, so re-running this block on a live brain
     -- queued behind every open transaction; a table whose relrowsecurity is already set is skipped.
     FOREACH target IN ARRAY ARRAY[
-      'pages','content_chunks','links','wanted_links','authored_link_inventories','tags','raw_data','timeline_entries',
+      'pages','content_chunks','links','wanted_links','authored_link_inventories','document_publication_fences','tags','raw_data','timeline_entries',
       'page_versions','ingest_log','config','files','minion_jobs','sources','file_migration_ledger',
       'access_tokens','mcp_request_log','minion_inbox','minion_attachments','subagent_messages',
       'subagent_tool_executions','subagent_rate_leases','gbrain_cycle_locks','dream_verdicts',

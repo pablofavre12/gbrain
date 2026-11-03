@@ -44,6 +44,13 @@
       "decision_receipts.decision_receipts_pkey": "p PRIMARY KEY (id)",
       "derivation_inputs.derivation_inputs_pkey": "p PRIMARY KEY (derived_table, derived_id, input_table, input_id)",
       "derivation_inputs.derivation_inputs_source_id_fkey": "f FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE",
+      "document_publication_fences.document_publication_fences_acl_generation_check": "c CHECK (((acl_generation >= 0) AND (acl_generation <= '9007199254740991'::bigint)))",
+      "document_publication_fences.document_publication_fences_check": "c CHECK (((NOT retired) OR (acl_generation IS NOT NULL)))",
+      "document_publication_fences.document_publication_fences_document_id_check": "c CHECK (((char_length(document_id) >= 1) AND (char_length(document_id) <= 200)))",
+      "document_publication_fences.document_publication_fences_pkey": "p PRIMARY KEY (source_id, document_id)",
+      "document_publication_fences.document_publication_fences_source_id_fkey": "f FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE",
+      "document_publication_fences.document_publication_fences_version_hash_check": "c CHECK ((version_hash ~ '^[a-f0-9]{64}$'::text))",
+      "document_publication_fences.document_publication_fences_version_sequence_check": "c CHECK (((version_sequence >= 1) AND (version_sequence <= '9007199254740991'::bigint)))",
       "dream_synthesis_completions.dream_synthesis_completions_pkey": "p PRIMARY KEY (source_id, idempotency_key)",
       "dream_verdicts.dream_verdicts_pkey": "p PRIMARY KEY (file_path, content_hash)",
       "eval_candidates.eval_candidates_detail_check": "c CHECK (((detail IS NULL) OR (detail = ANY (ARRAY['low'::text, 'medium'::text, 'high'::text]))))",
@@ -168,11 +175,13 @@
       "page_write_guards.page_write_guards_source_incarnation_fkey": "f FOREIGN KEY (source_incarnation) REFERENCES sources(incarnation) ON DELETE CASCADE",
       "page_write_proposals.page_write_proposals_acl_nonempty_check": "c CHECK (((allowed_subject_ids IS NULL) OR (cardinality(allowed_subject_ids) > 0)))",
       "page_write_proposals.page_write_proposals_content_hash_check": "c CHECK ((content_hash ~ '^[a-f0-9]{64}$'::text))",
+      "page_write_proposals.page_write_proposals_document_acl_generation_check": "c CHECK (((document_acl_generation IS NULL) OR (((document_acl_generation >= 0) AND (document_acl_generation <= '9007199254740991'::bigint)) AND (document_id IS NOT NULL) AND (document_version_sequence IS NOT NULL) AND (document_version_hash IS NOT NULL) AND (allowed_subject_ids IS NOT NULL))))",
       "page_write_proposals.page_write_proposals_document_fence_shape_check": "c CHECK ((((document_id IS NULL) AND (document_version_sequence IS NULL) AND (document_version_hash IS NULL)) OR ((document_id IS NOT NULL) AND ((char_length(document_id) >= 1) AND (char_length(document_id) <= 200)) AND (document_version_sequence >= 1) AND (document_version_hash ~ '^[a-f0-9]{64}$'::text))))",
       "page_write_proposals.page_write_proposals_pkey": "p PRIMARY KEY (proposal_id)",
       "page_write_proposals.page_write_proposals_source_id_fkey": "f FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE",
       "page_write_proposals.page_write_proposals_status_check": "c CHECK ((status = ANY (ARRAY['pending'::text, 'confirming'::text, 'confirmed'::text, 'cancelled'::text, 'expired'::text])))",
       "pages.pages_acl_nonempty_check": "c CHECK (((acl_subject_ids IS NULL) OR (cardinality(acl_subject_ids) > 0)))",
+      "pages.pages_document_acl_generation_check": "c CHECK (((document_acl_generation IS NULL) OR (((document_acl_generation >= 0) AND (document_acl_generation <= '9007199254740991'::bigint)) AND (document_id IS NOT NULL) AND (document_version_sequence IS NOT NULL) AND (document_version_hash IS NOT NULL) AND (acl_subject_ids IS NOT NULL))))",
       "pages.pages_document_fence_shape_check": "c CHECK ((((document_id IS NULL) AND (document_version_sequence IS NULL) AND (document_version_hash IS NULL)) OR ((document_id IS NOT NULL) AND ((char_length(document_id) >= 1) AND (char_length(document_id) <= 200)) AND (document_version_sequence >= 1) AND (document_version_hash ~ '^[a-f0-9]{64}$'::text))))",
       "pages.pages_page_kind_check": "c CHECK ((page_kind = ANY (ARRAY['markdown'::text, 'code'::text, 'image'::text])))",
       "pages.pages_pkey": "p PRIMARY KEY (id)",
@@ -412,6 +421,9 @@
         "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
       ],
       "derivation_inputs": [
+        "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
+      ],
+      "document_publication_fences": [
         "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
       ],
       "dream_synthesis_completions": [
@@ -721,6 +733,7 @@
       "decision_receipts_pkey": "CREATE UNIQUE INDEX decision_receipts_pkey ON public.decision_receipts USING btree (id)",
       "decision_receipts_slot_created_idx": "CREATE INDEX decision_receipts_slot_created_idx ON public.decision_receipts USING btree (slot, created_at)",
       "derivation_inputs_pkey": "CREATE UNIQUE INDEX derivation_inputs_pkey ON public.derivation_inputs USING btree (derived_table, derived_id, input_table, input_id)",
+      "document_publication_fences_pkey": "CREATE UNIQUE INDEX document_publication_fences_pkey ON public.document_publication_fences USING btree (source_id, document_id)",
       "dream_synthesis_completions_pkey": "CREATE UNIQUE INDEX dream_synthesis_completions_pkey ON public.dream_synthesis_completions USING btree (source_id, idempotency_key)",
       "dream_verdicts_expires_idx": "CREATE INDEX dream_verdicts_expires_idx ON public.dream_verdicts USING btree (expires_at)",
       "dream_verdicts_pkey": "CREATE UNIQUE INDEX dream_verdicts_pkey ON public.dream_verdicts USING btree (file_path, content_hash)",
@@ -1391,6 +1404,18 @@
         ],
         "flags": "relkind=r rls=true force_rls=false"
       },
+      "document_publication_fences": {
+        "columns": [
+          "1 source_id text/text NOT NULL",
+          "2 document_id text/text NOT NULL",
+          "3 slug text/text NOT NULL",
+          "4 version_sequence bigint/int8 NOT NULL",
+          "5 version_hash text/text NOT NULL",
+          "6 acl_generation bigint/int8 NULL",
+          "7 retired boolean/bool NOT NULL"
+        ],
+        "flags": "relkind=r rls=true force_rls=false"
+      },
       "dream_synthesis_completions": {
         "columns": [
           "1 source_id text/text NOT NULL",
@@ -2013,12 +2038,13 @@
           "9 document_id text/text NULL",
           "10 document_version_sequence bigint/int8 NULL",
           "11 document_version_hash text/text NULL",
-          "12 status text/text NOT NULL DEFAULT 'pending'::text",
-          "13 created_at timestamp with time zone/timestamptz NOT NULL DEFAULT now()",
-          "14 expires_at timestamp with time zone/timestamptz NOT NULL",
-          "15 confirming_at timestamp with time zone/timestamptz NULL",
-          "16 confirmed_at timestamp with time zone/timestamptz NULL",
-          "17 cancelled_at timestamp with time zone/timestamptz NULL"
+          "12 document_acl_generation bigint/int8 NULL",
+          "13 status text/text NOT NULL DEFAULT 'pending'::text",
+          "14 created_at timestamp with time zone/timestamptz NOT NULL DEFAULT now()",
+          "15 expires_at timestamp with time zone/timestamptz NOT NULL",
+          "16 confirming_at timestamp with time zone/timestamptz NULL",
+          "17 confirmed_at timestamp with time zone/timestamptz NULL",
+          "18 cancelled_at timestamp with time zone/timestamptz NULL"
         ],
         "flags": "relkind=r rls=false force_rls=false"
       },
@@ -2051,10 +2077,11 @@
           "25 document_id text/text NULL",
           "26 document_version_sequence bigint/int8 NULL",
           "27 document_version_hash text/text NULL",
-          "28 generation bigint/int8 NOT NULL DEFAULT 1",
-          "29 search_vector tsvector/tsvector NULL",
-          "30 knowledge_revision uuid/uuid NOT NULL DEFAULT gen_random_uuid()",
-          "31 text_projection_revision uuid/uuid NULL"
+          "28 document_acl_generation bigint/int8 NULL",
+          "29 generation bigint/int8 NOT NULL DEFAULT 1",
+          "30 search_vector tsvector/tsvector NULL",
+          "31 knowledge_revision uuid/uuid NOT NULL DEFAULT gen_random_uuid()",
+          "32 text_projection_revision uuid/uuid NULL"
         ],
         "flags": "relkind=r rls=true force_rls=false"
       },

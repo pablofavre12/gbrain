@@ -467,6 +467,11 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
         "description": "Document version SHA-256.",
         "fullSurfaceOnly": true
       },
+      "document_acl_generation": {
+        "type": "number",
+        "description": "Nonnegative ACL generation within the document version.",
+        "fullSurfaceOnly": true
+      },
       "slug": {
         "type": "string",
         "description": "Page slug.",
@@ -529,7 +534,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "name": "delete_page",
     "idempotent": true,
     "outputRedaction": "no_stored_text",
-    "description": "Soft-delete a page and remove its markdown file from the source working tree (the source local_path, or sync.repo_path when the source has none). File removal is skipped when sync.write_through is off; the committed receipt reports the persistence mode and write_through outcome. Read the page revision first and pass expected_revision; retain request_id for replay. The row is hidden from search and from get_page/list_pages, but is recoverable via restore_page within 72h, which re-creates the file. The autopilot purge phase hard-deletes after the recovery window. Pass include_deleted: true to get_page to verify the soft-delete landed. A page whose file another live page of the source records is hidden without touching that file (receipt write_through.skipped: shared_origin): the file and the surviving page remain, nothing is erased, and the next sync imports the file's current content into the surviving page. purge: true is trusted-local CLI only and removes the row, chunks, links and raw data immediately after its recorded markdown artifact is removed. Purge uses the same revision, request_id and recovery protocol, including for existing tombstones. A removal failure preserves the prior row and never reports purge success; repair the artifact and submit a new request_id. A purge of a page whose file is shared refuses and names the soft delete. A committed purge warns that git history, synced copies, exports and derived rows may retain content; rotate exposed credentials.",
+    "description": "Soft-delete a page and remove its markdown file from the source working tree (the source local_path, or sync.repo_path when the source has none). File removal is skipped when sync.write_through is off; the committed receipt reports the persistence mode and write_through outcome. Read the page revision first and pass expected_revision; retain request_id for replay. The row is hidden from search and from get_page/list_pages, but is recoverable via restore_page within 72h, which re-creates the file. The autopilot purge phase hard-deletes after the recovery window. Pass include_deleted: true to get_page to verify the soft-delete landed. A page whose file another live page of the source records is hidden without touching that file (receipt write_through.skipped: shared_origin): the file and the surviving page remain, nothing is erased, and the next sync imports the file's current content into the surviving page. purge: true is trusted-local CLI only and removes the row, chunks, links and raw data immediately after its recorded markdown artifact is removed. Purge uses the same revision, request_id and recovery protocol, including for existing tombstones. A removal failure preserves the prior row and never reports purge success; repair the artifact and submit a new request_id. A purge of a page whose file is shared refuses and names the soft delete. A committed purge warns that git history, synced copies, exports and derived rows may retain content; rotate exposed credentials. A trusted local writer can retire a versioned document using its document identity, version, hash and ACL generation with expected_absent or expected_revision. A committed retirement blocks that version even after the page is purged.",
     "params": {
       "expected_absent": {
         "type": "boolean",
@@ -561,6 +566,26 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       "request_id": {
         "type": "string",
         "description": "Reuse only to retry."
+      },
+      "document_id": {
+        "type": "string",
+        "description": "Versioned document identity.",
+        "fullSurfaceOnly": true
+      },
+      "document_version_sequence": {
+        "type": "number",
+        "description": "Monotonic document version.",
+        "fullSurfaceOnly": true
+      },
+      "document_version_hash": {
+        "type": "string",
+        "description": "Document version SHA-256.",
+        "fullSurfaceOnly": true
+      },
+      "document_acl_generation": {
+        "type": "number",
+        "description": "Nonnegative ACL generation within the document version.",
+        "fullSurfaceOnly": true
       },
       "source": {
         "type": "string",
@@ -934,6 +959,11 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
         "type": "string",
         "required": false,
         "description": "Optional Platform document version hash."
+      },
+      "document_acl_generation": {
+        "type": "number",
+        "required": false,
+        "description": "Optional nonnegative ACL generation within the Platform document version."
       }
     },
     "mutating": true,

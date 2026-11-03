@@ -237,6 +237,7 @@ describe('governed native page writes', () => {
       document_id: 'platform-document-guarded',
       document_version_sequence: 1,
       document_version_hash: 'b'.repeat(64),
+      document_acl_generation: 0,
     };
 
     await expect(op('propose_page_write').handler(actorCtx('shared-bff', {
@@ -248,10 +249,15 @@ describe('governed native page writes', () => {
     );
     expect(Number(rows[0]?.count ?? 0)).toBe(0);
 
-    await expect(op('propose_page_write').handler(actorCtx('shared-bff', {
+    const authorized = actorCtx('shared-bff', {
       subjects: ['user:alice'],
       capabilities: ['versioned_document_write'],
-    }), params)).resolves.toMatchObject({ status: 'pending' });
+    });
+    const proposal = await op('propose_page_write').handler(authorized, params) as { proposal_id: string; status: string };
+    expect(proposal.status).toBe('pending');
+    await expect(op('confirm_page_write').handler(authorized, { proposal_id: proposal.proposal_id }))
+      .resolves.toMatchObject({ status: 'confirmed' });
+    expect(await engine.getPage(params.slug, { sourceId: 'campo' })).toMatchObject({ document_acl_generation: 0 });
   });
 });
 

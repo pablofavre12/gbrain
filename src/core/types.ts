@@ -169,6 +169,7 @@ export interface Page {
   document_version_sequence?: number | null;
   /** SHA-256 of the canonical Platform version source. */
   document_version_hash?: string | null;
+  document_acl_generation?: number | null;
 
   // v0.39.3.0 provenance read-path (WARN-8 + CV5). Migration v81 columns
   // surfaced through getPage / list_pages so `gbrain call get_page | jq
@@ -350,6 +351,7 @@ export interface PageInput {
   document_id?: string | null;
   document_version_sequence?: number | null;
   document_version_hash?: string | null;
+  document_acl_generation?: number | null;
 }
 
 export interface PageFilters {

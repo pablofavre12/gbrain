@@ -197,7 +197,7 @@ export function validateReconcileArtifact(value: unknown): ReconcileArtifact {
     'content_hash', 'source_path', 'knowledge_revision', 'text_projection_revision', 'emotional_weight', 'created_at', 'updated_at', 'updated_at_iso',
     'deleted_at', 'effective_date', 'effective_date_source', 'import_filename', 'salience_touched_at', 'source_kind', 'source_uri', 'ingested_via',
     'ingested_at', 'contextual_retrieval_mode', 'corpus_generation',
-    'last_write_client_id', 'last_write_client_name', 'acl_subject_ids', 'document_id', 'document_version_sequence', 'document_version_hash'], ['id', 'slug', 'source_id', 'type', 'title', 'compiled_truth', 'timeline', 'frontmatter']);
+    'last_write_client_id', 'last_write_client_name', 'acl_subject_ids', 'document_id', 'document_version_sequence', 'document_version_hash', 'document_acl_generation'], ['id', 'slug', 'source_id', 'type', 'title', 'compiled_truth', 'timeline', 'frontmatter']);
   strictReconcileKeys(value.preimages.stored_page, ['id', 'source_id', 'slug', 'type', 'title', 'compiled_truth', 'timeline', 'frontmatter',
     'content_hash', 'source_path', 'source_kind', 'source_uri', 'ingested_via', 'ingested_at', 'knowledge_revision', 'deleted_at']);
   strictReconcileKeys(value.result, ['type', 'title', 'compiled_truth', 'timeline', 'frontmatter', 'tags']);
