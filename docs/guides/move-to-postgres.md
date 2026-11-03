@@ -424,9 +424,10 @@ the agent reruns the command. Details:
 ## Other directions and the legacy copier
 
 - `gbrain config set migrate.graduation false` sends PGLite to Postgres
-  moves through the legacy copier, which refuses brains with write history.
+  moves through the legacy copier, which refuses brains with protected state.
 - Postgres to PGLite (`gbrain migrate --to pglite`) always uses the legacy
-  copier and refuses brains with history.
+  copier and refuses brains with protected state.
+- The legacy copier refuses a target that already has protected state.
 - Postgres to Postgres moves use `pg_dump` or the provider's tooling.
 
 ## Known limits

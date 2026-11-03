@@ -69,15 +69,31 @@ export async function assertUnmanagedCanonicalWriter(engine: SqlEngine, operatio
       user_message: `gbrain stopped ${operation} because your brain switched to managed writes while it ran. Nothing was written; running the same command again uses the managed path.` } });
 }
 
+const LEGACY_MIGRATION_STATE_TABLES = ['persistence_requests', 'fact_withdrawals', 'persistence_worktrees',
+  'document_publication_fences', 'page_purges', 'derivation_inputs'] as const;
+
+async function existingLegacyStateTables(engine: SqlEngine, tables: readonly string[] = LEGACY_MIGRATION_STATE_TABLES) {
+  const present = await engine.executeRaw<{ name: string }>(
+    'SELECT name FROM unnest($1::text[]) AS t(name) WHERE to_regclass(name) IS NOT NULL',
+    [tables]);
+  return tables.filter(table => present.some(row => row.name === table));
+}
+
+/** Call on a PostgreSQL transaction before checking or copying either side. */
+export async function lockLegacyMigrationState(tx: SqlEngine, side: 'source' | 'target'): Promise<void> {
+  const mode = side === 'source' ? 'SHARE' : 'SHARE ROW EXCLUSIVE';
+  await tx.executeRaw("SET LOCAL lock_timeout = '5s'");
+  await tx.executeRaw('SET LOCAL row_security = off');
+  await tx.executeRaw(`LOCK TABLE pages IN ${mode} MODE`);
+  for (const table of await existingLegacyStateTables(tx, ['sources', 'persistence_brain', ...LEGACY_MIGRATION_STATE_TABLES])) {
+    await tx.executeRaw(`LOCK TABLE ${table} IN ${mode} MODE`);
+  }
+}
+
 /** State the legacy copier cannot preserve with its reassigned page IDs. */
 export async function legacyMigrationProtectedState(engine: SqlEngine): Promise<string | undefined> {
-  const tables = ['persistence_requests', 'fact_withdrawals', 'persistence_worktrees',
-    'document_publication_fences', 'page_purges', 'derivation_inputs'] as const;
   // Older migration sources can predate these tables and the page ACL column.
-  const present = await engine.executeRaw<{ name: string }>(
-    'SELECT name FROM unnest($1::text[]) AS t(name) WHERE to_regclass(name) IS NOT NULL', [tables]);
-  for (const table of tables) {
-    if (!present.some(row => row.name === table)) continue;
+  for (const table of await existingLegacyStateTables(engine)) {
     const [row] = await engine.executeRaw<{ present: boolean }>(`SELECT EXISTS(SELECT 1 FROM ${table}) AS present`);
     if (row?.present) return table;
   }

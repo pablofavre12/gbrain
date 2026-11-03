@@ -338,8 +338,8 @@ export function targetUnsupportedError(opts: { requirement: keyof typeof REQUIRE
 /** `graduation_unsupported_platform`: Windows, brain with history. */
 export function unsupportedPlatformError(opts: { platform: string }): OperationError {
   const docs = GRADUATION_DOCS.graduation_unsupported_platform;
-  const why = `Graduating a brain with write history is not available on ${opts.platform} yet: its tombstone and crash protections are tested on macOS and Linux only. The brain stays on PGLite; \`gbrain mcp expose\` shares it with agents on other machines without moving it.`;
-  return opError('graduation_unsupported_platform', `Moving a brain with write history to Postgres is not available on ${opts.platform}.`,
+  const why = `Graduating a brain with protected state is not available on ${opts.platform} yet: its tombstone and crash protections are tested on macOS and Linux only. The brain stays on PGLite; \`gbrain mcp expose\` shares it with agents on other machines without moving it.`;
+  return opError('graduation_unsupported_platform', `Moving a brain with protected state to Postgres is not available on ${opts.platform}.`,
     'Ask the user whether to share the PGLite brain over MCP instead (fix); nothing changed.',
     { why, docs,
       fix: { argv: ['gbrain', 'mcp', 'expose'], consent: ['persistent_install', 'egress'], actor: 'agent', requires_exclusive: false, docs, verify: DOCTOR_VERIFY, why,

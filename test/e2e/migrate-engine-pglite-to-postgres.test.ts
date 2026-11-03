@@ -29,6 +29,7 @@ import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runMigrateEngine } from '../../src/commands/migrate-engine.ts';
+import { lockLegacyMigrationState } from '../../src/core/persistence/maintenance.ts';
 import { configureGateway, resetGateway } from '../../src/core/ai/gateway.ts';
 import type { BrainEngine } from '../../src/core/engine.ts';
 import { hasDatabase } from './helpers.ts';
@@ -274,6 +275,52 @@ describePg('migrate-engine whole-brain PGLite to Postgres (D2)', () => {
     expect(existsSync(manifestFile)).toBe(false);
   }, 120_000);
 
+  test.each(['source', 'target'] as const)('legacy %s lock blocks concurrent protected writes', async side => {
+    const engine = targetFixture!.engine;
+    await engine.transaction(async migration => {
+      await lockLegacyMigrationState(migration, side);
+      for (const write of [
+        "INSERT INTO pages(source_id,slug,type,title,acl_subject_ids) VALUES ('default','locked-acl','note','Locked ACL',ARRAY['reader'])",
+        "INSERT INTO document_publication_fences VALUES ('default','locked-doc','locked-doc',1,repeat('a',64),0,true)",
+        "INSERT INTO page_purges(source_id,content_hash,slug) VALUES ('default','locked-hash','locked-purge')",
+        "INSERT INTO derivation_inputs(derived_table,derived_id,input_table,input_id) VALUES ('pages','2','pages','1')",
+      ]) {
+        await expect(engine.transaction(async writer => {
+          await writer.executeRaw("SET LOCAL lock_timeout = '100ms'");
+          await writer.executeRaw(write);
+        })).rejects.toMatchObject({ code: '55P03' });
+      }
+    });
+  }, 10_000);
+
+  test('force cannot erase a protected target page or commit a partial copy', async () => {
+    const target = targetFixture!.engine;
+    const incoming = new PGLiteEngine();
+    await incoming.connect({ engine: 'pglite', database_path: pgliteDir });
+    await target.executeRaw("INSERT INTO pages(source_id,slug,type,title,acl_subject_ids) VALUES ('default','target-sentinel','note','Target sentinel',ARRAY['reader'])");
+    const args = ['--to', 'postgres', '--url', targetUrl, '--force'];
+    try {
+      await expect(runMigrateEngine(incoming, args)).rejects.toMatchObject({ code: 'writer_coordinator_required' });
+      expect((await target.getPage('target-sentinel'))?.acl_subject_ids).toEqual(['reader']);
+
+      await target.executeRaw("UPDATE pages SET acl_subject_ids = NULL WHERE slug = 'target-sentinel'");
+      await target.executeRaw(`CREATE FUNCTION refuse_test_page_copy() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN RAISE EXCEPTION 'synthetic copy failure'; END $$`);
+      await target.executeRaw(`CREATE TRIGGER refuse_test_page_copy BEFORE INSERT ON pages
+        FOR EACH STATEMENT EXECUTE FUNCTION refuse_test_page_copy()`);
+      await expect(runMigrateEngine(incoming, args)).rejects.toThrow('Postgres copy rolled back after a page copy failure');
+      expect((await target.getPage('target-sentinel'))?.title).toBe('Target sentinel');
+      expect((await target.getStats()).page_count).toBe(1);
+      expect(JSON.parse(readFileSync(configFile, 'utf-8')).engine).toBe('pglite');
+      expect(existsSync(manifestFile)).toBe(false);
+    } finally {
+      await target.executeRaw('DROP TRIGGER IF EXISTS refuse_test_page_copy ON pages');
+      await target.executeRaw('DROP FUNCTION IF EXISTS refuse_test_page_copy()');
+      await target.executeRaw("DELETE FROM pages WHERE slug = 'target-sentinel'");
+      await incoming.disconnect();
+    }
+  }, 30_000);
+
   test('happy arm: runMigrateEngine copies the whole brain, flips config, clears the manifest', async () => {
     // Reconnect the source and prove the failed arm left the PGLite brain intact.
     source = new PGLiteEngine();
@@ -397,4 +444,18 @@ describePg('migrate-engine whole-brain PGLite to Postgres (D2)', () => {
     // Denylisted engine-identity row was NOT overwritten with the source's.
     expect(await get('engine')).not.toBe('pglite');
   });
+
+  test('reverse legacy migration reads from the locked Postgres source and switches after copying', async () => {
+    const path = join(tmpBase, 'round-trip.pglite');
+    await runMigrateEngine(getEngine(), ['--to', 'pglite', '--path', path]);
+    expect(JSON.parse(readFileSync(configFile, 'utf-8'))).toMatchObject({ engine: 'pglite', database_path: path });
+    expect(existsSync(manifestFile)).toBe(false);
+    const roundTrip = new PGLiteEngine();
+    try {
+      await roundTrip.connect({ engine: 'pglite', database_path: path });
+      expect((await roundTrip.getStats()).page_count).toBe(seeded.pages);
+    } finally {
+      await roundTrip.disconnect();
+    }
+  }, 30_000);
 });
