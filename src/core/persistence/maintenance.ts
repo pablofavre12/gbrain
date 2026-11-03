@@ -85,7 +85,7 @@ export async function lockLegacyMigrationState(tx: SqlEngine, side: 'source' | '
   await tx.executeRaw("SET LOCAL lock_timeout = '5s'");
   await tx.executeRaw('SET LOCAL row_security = off');
   await tx.executeRaw(`LOCK TABLE pages IN ${mode} MODE`);
-  for (const table of await existingLegacyStateTables(tx, ['sources', 'persistence_brain', ...LEGACY_MIGRATION_STATE_TABLES])) {
+  for (const table of await existingLegacyStateTables(tx, ['sources', 'persistence_brain', 'facts', 'open_loops', 'loop_suppressions', ...LEGACY_MIGRATION_STATE_TABLES])) {
     await tx.executeRaw(`LOCK TABLE ${table} IN ${mode} MODE`);
   }
 }

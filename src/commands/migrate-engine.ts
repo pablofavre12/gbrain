@@ -251,6 +251,24 @@ export interface MigrateSimpleTableResult {
   table_missing: boolean;
 }
 
+async function restartCopiedSequence(target: BrainEngine, table: 'facts' | 'open_loops' | 'loop_suppressions'): Promise<void> {
+  if (target.kind === 'postgres') {
+    // ALTER SEQUENCE participates in the target copy transaction. setval
+    // would rewind the sequence even if a later failure restored old rows.
+    await target.executeRaw(`DO $migration_sequence$
+      DECLARE seq regclass := pg_get_serial_sequence('${table}', 'id')::regclass;
+      DECLARE next_id bigint;
+      BEGIN
+        IF seq IS NULL THEN RETURN; END IF;
+        SELECT COALESCE(MAX(id), 0) + 1 INTO next_id FROM ${table};
+        EXECUTE format('ALTER SEQUENCE %s RESTART WITH %s', seq, next_id);
+      END $migration_sequence$`);
+  } else {
+    await target.executeRaw(
+      `SELECT setval(pg_get_serial_sequence('${table}', 'id'), (SELECT COALESCE(MAX(id), 0) + 1 FROM ${table}), false)`);
+  }
+}
+
 export async function copyMigrationSimpleTable(
   source: BrainEngine,
   target: BrainEngine,
@@ -294,13 +312,13 @@ export async function copyMigrationSimpleTable(
   }
   // Explicit-id copy leaves the BIGSERIAL sequence at 1 — the first new
   // insert would collide with a copied row's PRIMARY KEY (and the ON
-  // CONFLICT dedup arbiter does NOT absorb a pkey 23505). Mirror the facts
-  // copy's setval.
+  // CONFLICT dedup arbiter does NOT absorb a pkey 23505).
   try {
-    await target.executeRaw(
-      `SELECT setval(pg_get_serial_sequence('${table}', 'id'), (SELECT COALESCE(MAX(id), 0) + 1 FROM ${table}), false)`,
-    );
-  } catch { /* sequence bump is best-effort on exotic schemas */ }
+    await restartCopiedSequence(target, table);
+  } catch (error) {
+    if (target.kind === 'postgres') throw error;
+    // Historical PGLite schemas may lack a serial sequence.
+  }
   return result;
 }
 
@@ -373,8 +391,7 @@ export async function copyMigrationFacts(
 
   // BIGSERIAL doesn't advance on explicit-id inserts; without this the first
   // post-migration insertFact would collide with a copied row's id.
-  await target.executeRaw(
-    `SELECT setval(pg_get_serial_sequence('facts', 'id'), (SELECT COALESCE(MAX(id), 0) + 1 FROM facts), false)`);
+  await restartCopiedSequence(target, 'facts');
 
   return result;
 }
@@ -1119,6 +1136,9 @@ async function copyLegacyBrain(
   const openLoopsResult = await copyMigrationSimpleTable(sourceEngine, targetEngine, 'open_loops', () => progress.tick(1));
   const loopSuppressionsResult = await copyMigrationSimpleTable(sourceEngine, targetEngine, 'loop_suppressions', () => progress.tick(1));
   progress.finish();
+  if (transactional && openLoopsResult.failed + loopSuppressionsResult.failed > 0) {
+    throw new Error('Postgres copy rolled back after an open-loop copy failure. The active engine was not switched.');
+  }
   if (factsResult.failed.length > 0) {
     console.error(`\n${factsResult.failed.length} fact row(s) FAILED to copy:`);
     for (const f of factsResult.failed.slice(0, 10)) {
@@ -1249,31 +1269,35 @@ async function copyLegacyBrain(
       console.log(`Original PGLite brain preserved at ${config.database_path} (backup).`);
     }
 
-    // Post-migrate verification: confirm the target is healthy before we
-    // leave the user. Catches incomplete copies, schema drift, and missing
-    // embeddings immediately instead of on next CLI use. Non-fatal — prints
-    // warnings and keeps going so the user sees the full picture.
-    console.log('\nVerifying target...');
-    try {
-      // #4485: compare timeline counts too — the LIMIT-100 truncation class of
-      // bug (a bounded read inside the copy) is invisible to the page-count
-      // check, so verify pins the row-level tables it can count cheaply on
-      // both sides. wave-g: counts are scoped to the COPIED page set (live
-      // pages), not the whole table — the copy iterates listPages() output,
-      // which excludes soft-deleted pages, so a soft-deleted source page that
-      // still owns timeline rows produced a false WARN under whole-table
-      // counts. Both sides use the identical predicate.
-      let sourceTimelineCount: number | undefined;
-      try {
-        const rows = await sourceEngine.executeRaw<{ count: string }>(COPIED_TIMELINE_COUNT_SQL);
-        sourceTimelineCount = Number(rows[0]?.count ?? NaN);
-        if (!Number.isFinite(sourceTimelineCount)) sourceTimelineCount = undefined;
-      } catch { /* older schema: skip the timeline parity check */ }
-      await verifyTarget(targetEngine, sourceStats.page_count, sourceTimelineCount);
-    } catch (e) {
-      console.warn(`  Verification could not complete: ${e instanceof Error ? e.message : String(e)}`);
-    }
+    await verifyLegacyCopy(sourceEngine, targetEngine, sourceStats.page_count);
   };
+}
+
+async function verifyLegacyCopy(sourceEngine: BrainEngine, targetEngine: BrainEngine, sourcePages: number): Promise<void> {
+  // Post-migrate verification: confirm the target is healthy before we
+  // leave the user. Catches incomplete copies, schema drift, and missing
+  // embeddings immediately instead of on next CLI use. Non-fatal — prints
+  // warnings and keeps going so the user sees the full picture.
+  console.log('\nVerifying target...');
+  try {
+    // #4485: compare timeline counts too — the LIMIT-100 truncation class of
+    // bug (a bounded read inside the copy) is invisible to the page-count
+    // check, so verify pins the row-level tables it can count cheaply on
+    // both sides. wave-g: counts are scoped to the COPIED page set (live
+    // pages), not the whole table — the copy iterates listPages() output,
+    // which excludes soft-deleted pages, so a soft-deleted source page that
+    // still owns timeline rows produced a false WARN under whole-table
+    // counts. Both sides use the identical predicate.
+    let sourceTimelineCount: number | undefined;
+    try {
+      const rows = await sourceEngine.executeRaw<{ count: string }>(COPIED_TIMELINE_COUNT_SQL);
+      sourceTimelineCount = Number(rows[0]?.count ?? NaN);
+      if (!Number.isFinite(sourceTimelineCount)) sourceTimelineCount = undefined;
+    } catch { /* older schema: skip the timeline parity check */ }
+    await verifyTarget(targetEngine, sourcePages, sourceTimelineCount);
+  } catch (e) {
+    console.warn(`  Verification could not complete: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 /**
