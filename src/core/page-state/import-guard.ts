@@ -1,9 +1,10 @@
-import type { BrainEngine } from '../engine.ts';
+import { DocumentVersionConflictError, type BrainEngine } from '../engine.ts';
 import type { Page } from '../types.ts';
 import type { ParsedPage } from '../import-file.ts';
 import { opError } from '../ops/contract.ts';
 import { readFix } from '../ops/op-fix.ts';
 import { stableJson } from '../persistence/digest.ts';
+import { forkMetadataChanges, type ForkPageMetadata } from './fork-metadata.ts';
 import { assertPageRevision, type PageSnapshot } from './types.ts';
 
 /** Imported bytes are prepared outside transactions; publication still needs CAS. */
@@ -22,6 +23,18 @@ export async function assertImportBase(tx: BrainEngine, slug: string, sourceId: 
       { fix: readFix('Reads the current page before retrying the import.', { argv: ['gbrain', 'get', '--source', sourceId, '--', slug], mcp: { tool: 'get_page', arguments: { slug, source_id: sourceId } } }) });
   }
   return current;
+}
+
+/** A prepared no-op still has to match live document metadata under the page lock. */
+export async function assertUnchangedImportBase(tx: BrainEngine, slug: string, sourceId: string, existing: Page | null, metadata?: ForkPageMetadata): Promise<void> {
+  const current = await assertImportBase(tx, slug, sourceId, existing);
+  if (current?.document_id && metadata?.document_id && forkMetadataChanges(current, metadata)) {
+    throw new DocumentVersionConflictError({
+      document_id: current.document_id,
+      document_version_sequence: current.document_version_sequence ?? null,
+      document_version_hash: current.document_version_hash ?? null,
+    });
+  }
 }
 const canonicalFields = (p: Page | ParsedPage) => ({ type: p.type, title: p.title, compiled_truth: p.compiled_truth,
   timeline: p.timeline ?? '', frontmatter: p.frontmatter });

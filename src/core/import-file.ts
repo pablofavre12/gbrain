@@ -2,14 +2,14 @@ import { forkMetadataChanges, type ForkPageMetadata } from './page-state/fork-me
 import { assertUnmanagedCanonicalWriter } from './persistence/maintenance.ts';
 import { suffixedFrontmatterSlugHold } from './persistence/suffixed-slug.ts';
 import { maintenanceTransaction, ownerSourceGateInput, suppliedTrustMarkerView, trustMarkerChanged, writeTrustOfGate } from './persistence/attribution.ts';
-import { assertImportBase, sameCanonicalImport, sameContentAnyKeyOrder } from './page-state/import-guard.ts';
+import { assertImportBase, assertUnchangedImportBase, sameCanonicalImport, sameContentAnyKeyOrder } from './page-state/import-guard.ts';
 import { stabilizeSafetyAssessments } from './persistence/reconcile-safety.ts';
 import { decideImportIdentity, collidingSlugOwner, fileOriginUri } from './import-identity.ts';
 import { readSourceFileSync } from './minions/source-filesystem.ts';
 import { readFileSync, statSync, lstatSync } from 'fs';
 import { basename, extname, resolve } from 'path';
 import { createHash } from 'crypto';
-import { DocumentVersionConflictError, type BrainEngine, type FileSpec } from './engine.ts';
+import type { BrainEngine, FileSpec } from './engine.ts';
 import { classifyImportHold, parseMarkdown, resolveParsedSubtype, type ParseOpts, type ParsedMarkdown } from './markdown.ts';
 import { MAX_FILE_SIZE, screenImportContent, settleContentDisposition, stripGateOwnedMarkers, type ContentRefusal, type FenceScreen } from './import-screen.ts';
 import type { WriteGateAssessment, WriteGateInput } from './write-gate.ts';
@@ -508,14 +508,7 @@ export async function importFromContent(
   const originUri = fileOriginUri(existing?.source_uri, opts.sourceRoot, opts.sourcePath);
   const persistUnchanged = async (refreshBody = false) => {
     await maintenanceTransaction(engine, async tx => {
-      const current = await assertImportBase(tx, slug, sourceId ?? 'default', existing);
-      if (current?.document_id && opts.forkMetadata?.document_id && forkMetadataChanges(current, opts.forkMetadata)) {
-        throw new DocumentVersionConflictError({
-          document_id: current.document_id,
-          document_version_sequence: current.document_version_sequence ?? null,
-          document_version_hash: current.document_version_hash ?? null,
-        });
-      }
+      await assertUnchangedImportBase(tx, slug, sourceId ?? 'default', existing, opts.forkMetadata);
       if (refreshBody) await tx.refreshPageBody(slug, sourceId ?? 'default', parsed.compiled_truth, parsed.timeline || '', hash);
       await refreshSourcePath(tx, slug, sourceId, opts.sourcePath, existing, originUri);
       if (opts.beforeCommit) await verifyPageReadable(tx, slug, refreshBody ? hash : existing?.content_hash ?? hash, sourceId, 'importFromContent');
