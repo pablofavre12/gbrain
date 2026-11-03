@@ -52,6 +52,7 @@ export const GRADUATION_INVENTORY: Inventory = {
     carry('decide_sweep_deferred', 'operational', 'Deferred System One sweep work with its schedule.'),
     carry('decision_receipts', 'user_data', 'Durable System One decision receipts.'),
     carry('derivation_inputs', 'user_data', 'Derivation dependency edges (#5575); purge needs them to find artifacts derived from purged content.'),
+    carry('document_publication_fences', 'security', 'Document version and ACL generation fences, including retirements without a page row.'),
     carry('dream_synthesis_completions', 'user_data', 'Dream synthesis idempotency ledger.'),
     carry('dream_verdicts', 'operational', 'Paid dream triage verdict cache.'),
     carry('drift_decisions', 'user_data', 'Take drift decisions and when they were applied.'),

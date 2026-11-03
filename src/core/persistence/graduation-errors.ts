@@ -261,13 +261,13 @@ export function rollbackWritesLostError(opts: { losses: readonly { relation: str
   const docs = GRADUATION_DOCS.graduation_rollback_writes_lost;
   const listed = opts.losses.map(l => `${l.relation} (${l.rows})`).join(', ');
   if (opts.final) {
-    const why = `The Postgres brain has security or withdrawal changes since the move (${listed}). Rolling back would resurrect withdrawn facts or revoked credentials, and nothing is written back to the source, so rollback refuses; the Postgres brain stays authoritative.`;
-    return opError('graduation_rollback_writes_lost', `Rollback refused: the target has withdrawals or credential changes since cutover (${listed}).`,
+    const why = `The Postgres brain has access, withdrawal or purge changes since the move (${listed}). Rolling back could reopen revoked access or restore withdrawn or purged content. Postgres stays authoritative.`;
+    return opError('graduation_rollback_writes_lost', `Rollback refused: the target has access, withdrawal or purge changes since cutover (${listed}).`,
       'Keep the Postgres brain and recover forward on it; report if rollback is still needed.',
       { why, reason: 'security_changes', docs,
         fix: { consent: [], actor: 'agent', requires_exclusive: false, docs, verify: STATUS_VERIFY,
-          why: `${why} Recover forward on Postgres (re-create what was revoked, re-withdraw what was withdrawn).`,
-          user_message: 'Your brain cannot go back to PGLite: since the move, facts were withdrawn or access was revoked on Postgres, and going back would undo that. Your brain keeps working on Postgres.' } });
+          why: `${why} Recover forward on Postgres.`,
+          user_message: 'Your brain cannot go back to PGLite: going back would undo access, withdrawal or purge changes made on Postgres since the move. Your brain keeps working on Postgres.' } });
   }
   const why = `Rolling back makes the PGLite brain authoritative again and drops what changed on Postgres since the move: ${listed}. Nothing is written back to PGLite.`;
   return opError('graduation_rollback_writes_lost', `Rollback would drop target-side writes: ${listed}.`,
