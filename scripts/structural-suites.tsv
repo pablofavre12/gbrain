@@ -532,7 +532,7 @@ test/skills-loop.test.ts	activate	22	readFileSync
 test/skills-loop.test.ts	skill loop review notes: per-folder history, diff, modes, the lock, file and folder swaps, the base record	23	readFileSync
 test/skills-refusal-honesty.test.ts	agent-loaded text reports refusals and asks for narrow access	3	readFileSync
 test/slug-move-keeps-trust-9735.test.ts	#9735 slug move census	2	readFileSync
-test/snapshot-inputs-closure.test.ts	pglite-snapshot CI cache keys (DX O7)	5	readFileSync
+test/snapshot-inputs-closure.test.ts	pglite-snapshot CI cache keys (DX O7)	6	readFileSync
 test/snapshot-shape-guard.test.ts	(file-level)	10	readFileSync
 test/sources-webhook.test.ts	Webhook sync job extraction contract	1	source-surface-helper
 test/spec-drain-lease-constants.test.ts	the TLA+ workflow runs when anything a mutant names changes	1	readFileSync

@@ -3,6 +3,10 @@
     "constraints": {
       "access_tokens.access_tokens_pkey": "p PRIMARY KEY (id)",
       "access_tokens.access_tokens_token_hash_key": "u UNIQUE (token_hash)",
+      "authored_link_inventories.authored_link_inventories_origin_page_id_fkey": "f FOREIGN KEY (origin_page_id) REFERENCES pages(id) ON DELETE CASCADE",
+      "authored_link_inventories.authored_link_inventories_pkey": "p PRIMARY KEY (origin_page_id)",
+      "authored_link_inventories.authored_link_inventories_refs_check": "c CHECK ((jsonb_typeof(refs) = 'array'::text))",
+      "authored_link_inventories.authored_link_inventories_source_id_fkey": "f FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE",
       "belief_commit_marks.belief_commit_marks_pkey": "p PRIMARY KEY (publication_id)",
       "belief_events.belief_events_event_key_key": "u UNIQUE (event_key)",
       "belief_events.belief_events_origin_check": "c CHECK ((origin = ANY (ARRAY['live'::text, 'unmanaged'::text, 'baseline'::text, 'backfill'::text, 'reconcile'::text])))",
@@ -66,6 +70,13 @@
       "derived_generations.derived_generations_pkey": "p PRIMARY KEY (id)",
       "derived_generations.derived_generations_source_id_fkey": "f FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE",
       "derived_generations.derived_generations_state_check": "c CHECK ((state = ANY (ARRAY['live'::text, 'held'::text, 'superseded'::text])))",
+      "document_publication_fences.document_publication_fences_acl_generation_check": "c CHECK (((acl_generation >= 0) AND (acl_generation <= '9007199254740991'::bigint)))",
+      "document_publication_fences.document_publication_fences_check": "c CHECK (((NOT retired) OR (acl_generation IS NOT NULL)))",
+      "document_publication_fences.document_publication_fences_document_id_check": "c CHECK (((char_length(document_id) >= 1) AND (char_length(document_id) <= 200)))",
+      "document_publication_fences.document_publication_fences_pkey": "p PRIMARY KEY (source_id, document_id)",
+      "document_publication_fences.document_publication_fences_source_id_fkey": "f FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE",
+      "document_publication_fences.document_publication_fences_version_hash_check": "c CHECK ((version_hash ~ '^[a-f0-9]{64}$'::text))",
+      "document_publication_fences.document_publication_fences_version_sequence_check": "c CHECK (((version_sequence >= 1) AND (version_sequence <= '9007199254740991'::bigint)))",
       "dream_synthesis_completions.dream_synthesis_completions_pkey": "p PRIMARY KEY (source_id, idempotency_key)",
       "dream_verdicts.dream_verdicts_pkey": "p PRIMARY KEY (file_path, content_hash)",
       "eval_candidates.eval_candidates_detail_check": "c CHECK (((detail IS NULL) OR (detail = ANY (ARRAY['low'::text, 'medium'::text, 'high'::text]))))",
@@ -267,6 +278,16 @@
       "page_view_digests.page_view_digests_view_check": "c CHECK ((view = ANY (ARRAY['read'::text, 'markdown'::text])))",
       "page_write_guards.page_write_guards_pkey": "p PRIMARY KEY (source_incarnation, slug)",
       "page_write_guards.page_write_guards_source_incarnation_fkey": "f FOREIGN KEY (source_incarnation) REFERENCES sources(incarnation) ON DELETE CASCADE",
+      "page_write_proposals.page_write_proposals_acl_nonempty_check": "c CHECK (((allowed_subject_ids IS NULL) OR (cardinality(allowed_subject_ids) > 0)))",
+      "page_write_proposals.page_write_proposals_content_hash_check": "c CHECK ((content_hash ~ '^[a-f0-9]{64}$'::text))",
+      "page_write_proposals.page_write_proposals_document_acl_generation_check": "c CHECK (((document_acl_generation IS NULL) OR (((document_acl_generation >= 0) AND (document_acl_generation <= '9007199254740991'::bigint)) AND (document_id IS NOT NULL) AND (document_version_sequence IS NOT NULL) AND (document_version_hash IS NOT NULL) AND (allowed_subject_ids IS NOT NULL))))",
+      "page_write_proposals.page_write_proposals_document_fence_shape_check": "c CHECK ((((document_id IS NULL) AND (document_version_sequence IS NULL) AND (document_version_hash IS NULL)) OR ((document_id IS NOT NULL) AND ((char_length(document_id) >= 1) AND (char_length(document_id) <= 200)) AND (document_version_sequence >= 1) AND (document_version_hash ~ '^[a-f0-9]{64}$'::text))))",
+      "page_write_proposals.page_write_proposals_pkey": "p PRIMARY KEY (proposal_id)",
+      "page_write_proposals.page_write_proposals_source_id_fkey": "f FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE",
+      "page_write_proposals.page_write_proposals_status_check": "c CHECK ((status = ANY (ARRAY['pending'::text, 'confirming'::text, 'confirmed'::text, 'cancelled'::text, 'expired'::text])))",
+      "pages.pages_acl_nonempty_check": "c CHECK (((acl_subject_ids IS NULL) OR (cardinality(acl_subject_ids) > 0)))",
+      "pages.pages_document_acl_generation_check": "c CHECK (((document_acl_generation IS NULL) OR (((document_acl_generation >= 0) AND (document_acl_generation <= '9007199254740991'::bigint)) AND (document_id IS NOT NULL) AND (document_version_sequence IS NOT NULL) AND (document_version_hash IS NOT NULL) AND (acl_subject_ids IS NOT NULL))))",
+      "pages.pages_document_fence_shape_check": "c CHECK ((((document_id IS NULL) AND (document_version_sequence IS NULL) AND (document_version_hash IS NULL)) OR ((document_id IS NOT NULL) AND ((char_length(document_id) >= 1) AND (char_length(document_id) <= 200)) AND (document_version_sequence >= 1) AND (document_version_hash ~ '^[a-f0-9]{64}$'::text))))",
       "pages.pages_page_kind_check": "c CHECK ((page_kind = ANY (ARRAY['markdown'::text, 'code'::text, 'image'::text])))",
       "pages.pages_pkey": "p PRIMARY KEY (id)",
       "pages.pages_source_id_fkey": "f FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE",
@@ -461,6 +482,9 @@
       "access_tokens": [
         "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
       ],
+      "authored_link_inventories": [
+        "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
+      ],
       "belief_commit_marks": [
         "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
       ],
@@ -546,6 +570,9 @@
         "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
       ],
       "derived_generations": [
+        "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
+      ],
+      "document_publication_fences": [
         "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
       ],
       "dream_synthesis_completions": [
@@ -722,6 +749,9 @@
       "page_write_guards": [
         "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
       ],
+      "page_write_proposals": [
+        "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
+      ],
       "pages": [
         "<current_role> -> <current_role> WITH GRANT OPTION: DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
       ],
@@ -876,6 +906,8 @@
     "indexes": {
       "access_tokens_pkey": "CREATE UNIQUE INDEX access_tokens_pkey ON public.access_tokens USING btree (id)",
       "access_tokens_token_hash_key": "CREATE UNIQUE INDEX access_tokens_token_hash_key ON public.access_tokens USING btree (token_hash)",
+      "authored_link_inventories_pkey": "CREATE UNIQUE INDEX authored_link_inventories_pkey ON public.authored_link_inventories USING btree (origin_page_id)",
+      "authored_link_inventories_source_idx": "CREATE INDEX authored_link_inventories_source_idx ON public.authored_link_inventories USING btree (source_id)",
       "belief_commit_marks_pkey": "CREATE UNIQUE INDEX belief_commit_marks_pkey ON public.belief_commit_marks USING btree (publication_id)",
       "belief_events_claim_fp": "CREATE INDEX belief_events_claim_fp ON public.belief_events USING btree (source_id, claim_fp) WHERE (claim_fp IS NOT NULL)",
       "belief_events_event_key_key": "CREATE UNIQUE INDEX belief_events_event_key_key ON public.belief_events USING btree (event_key)",
@@ -948,6 +980,7 @@
       "derived_generations_operation": "CREATE INDEX derived_generations_operation ON public.derived_generations USING btree (operation_id)",
       "derived_generations_pkey": "CREATE UNIQUE INDEX derived_generations_pkey ON public.derived_generations USING btree (id)",
       "derived_generations_state_created": "CREATE INDEX derived_generations_state_created ON public.derived_generations USING btree (state, created_at)",
+      "document_publication_fences_pkey": "CREATE UNIQUE INDEX document_publication_fences_pkey ON public.document_publication_fences USING btree (source_id, document_id)",
       "dream_synthesis_completions_pkey": "CREATE UNIQUE INDEX dream_synthesis_completions_pkey ON public.dream_synthesis_completions USING btree (source_id, idempotency_key)",
       "dream_verdicts_expires_idx": "CREATE INDEX dream_verdicts_expires_idx ON public.dream_verdicts USING btree (expires_at)",
       "dream_verdicts_pkey": "CREATE UNIQUE INDEX dream_verdicts_pkey ON public.dream_verdicts USING btree (file_path, content_hash)",
@@ -1025,6 +1058,7 @@
       "idx_minion_jobs_status": "CREATE INDEX idx_minion_jobs_status ON public.minion_jobs USING btree (status)",
       "idx_minion_jobs_timeout": "CREATE INDEX idx_minion_jobs_timeout ON public.minion_jobs USING btree (timeout_at) WHERE ((status = 'active'::text) AND (timeout_at IS NOT NULL))",
       "idx_oauth_clients_federated_read": "CREATE INDEX idx_oauth_clients_federated_read ON public.oauth_clients USING gin (federated_read)",
+      "idx_oauth_clients_federated_write": "CREATE INDEX idx_oauth_clients_federated_write ON public.oauth_clients USING gin (federated_write)",
       "idx_oauth_clients_source_id": "CREATE INDEX idx_oauth_clients_source_id ON public.oauth_clients USING btree (source_id) WHERE (source_id IS NOT NULL)",
       "idx_oauth_grant_audit_client": "CREATE INDEX idx_oauth_grant_audit_client ON public.oauth_grant_audit USING btree (client_id, created_at)",
       "idx_oauth_tokens_client": "CREATE INDEX idx_oauth_tokens_client ON public.oauth_tokens USING btree (client_id)",
@@ -1127,6 +1161,9 @@
       "page_versions_pkey": "CREATE UNIQUE INDEX page_versions_pkey ON public.page_versions USING btree (id)",
       "page_view_digests_pkey": "CREATE UNIQUE INDEX page_view_digests_pkey ON public.page_view_digests USING btree (page_id, revision, view, audience)",
       "page_write_guards_pkey": "CREATE UNIQUE INDEX page_write_guards_pkey ON public.page_write_guards USING btree (source_incarnation, slug)",
+      "page_write_proposals_actor_status_expires_idx": "CREATE INDEX page_write_proposals_actor_status_expires_idx ON public.page_write_proposals USING btree (actor_id, status, expires_at)",
+      "page_write_proposals_pkey": "CREATE UNIQUE INDEX page_write_proposals_pkey ON public.page_write_proposals USING btree (proposal_id)",
+      "pages_acl_subject_ids_idx": "CREATE INDEX pages_acl_subject_ids_idx ON public.pages USING gin (acl_subject_ids) WHERE (acl_subject_ids IS NOT NULL)",
       "pages_coalesce_date_idx": "CREATE INDEX pages_coalesce_date_idx ON public.pages USING btree (COALESCE(effective_date, updated_at))",
       "pages_deleted_at_purge_idx": "CREATE INDEX pages_deleted_at_purge_idx ON public.pages USING btree (deleted_at) WHERE (deleted_at IS NOT NULL)",
       "pages_generation_idx": "CREATE INDEX pages_generation_idx ON public.pages USING btree (generation)",
@@ -1311,6 +1348,16 @@
           "5 created_at timestamp with time zone/timestamptz NULL DEFAULT now()",
           "6 last_used_at timestamp with time zone/timestamptz NULL",
           "7 revoked_at timestamp with time zone/timestamptz NULL"
+        ],
+        "flags": "relkind=r rls=true force_rls=false"
+      },
+      "authored_link_inventories": {
+        "columns": [
+          "1 origin_page_id integer/int4 NOT NULL",
+          "2 source_id text/text NOT NULL",
+          "3 origin_revision uuid/uuid NOT NULL",
+          "4 refs jsonb/jsonb NOT NULL",
+          "5 checked_at timestamp with time zone/timestamptz NOT NULL DEFAULT now()"
         ],
         "flags": "relkind=r rls=true force_rls=false"
       },
@@ -1817,6 +1864,18 @@
         ],
         "flags": "relkind=r rls=false force_rls=false"
       },
+      "document_publication_fences": {
+        "columns": [
+          "1 source_id text/text NOT NULL",
+          "2 document_id text/text NOT NULL",
+          "3 slug text/text NOT NULL",
+          "4 version_sequence bigint/int8 NOT NULL",
+          "5 version_hash text/text NOT NULL",
+          "6 acl_generation bigint/int8 NULL",
+          "7 retired boolean/bool NOT NULL"
+        ],
+        "flags": "relkind=r rls=true force_rls=false"
+      },
       "dream_synthesis_completions": {
         "columns": [
           "1 source_id text/text NOT NULL",
@@ -2049,7 +2108,9 @@
           "7 created_at timestamp with time zone/timestamptz NOT NULL DEFAULT now()",
           "8 writer_version text/text NULL",
           "9 writer_host_id uuid/uuid NULL",
-          "10 writer_segment_reader boolean/bool NULL"
+          "10 writer_segment_reader boolean/bool NULL",
+          "11 last_write_client_id text/text NULL",
+          "12 last_write_client_name text/text NULL"
         ],
         "flags": "relkind=r rls=true force_rls=false"
       },
@@ -2361,23 +2422,24 @@
           "11 deleted_at timestamp with time zone/timestamptz NULL",
           "12 source_id text/text NULL",
           "13 federated_read ARRAY/_text NOT NULL DEFAULT '{}'::text[]",
-          "14 budget_usd_per_day numeric/numeric NULL",
-          "15 bound_tools ARRAY/_text NULL",
-          "16 bound_source_id text/text NULL",
-          "17 bound_brain_id text/text NULL",
-          "18 bound_slug_prefixes ARRAY/_text NULL",
-          "19 bound_max_concurrent integer/int4 NOT NULL DEFAULT 1",
-          "20 surface text/text NULL",
-          "21 surface_set_by text/text NULL",
-          "22 allowed_operations ARRAY/_text NULL",
-          "23 delegated_slug_prefixes ARRAY/_text NULL",
-          "24 delegated_namespace text/text NOT NULL DEFAULT 'prefixes'::text",
-          "25 grant_profile text/text NULL",
-          "26 grant_revision integer/int4 NOT NULL DEFAULT 0",
-          "27 grant_repair_reasons ARRAY/_text NOT NULL DEFAULT '{}'::text[]",
-          "28 created_at timestamp with time zone/timestamptz NOT NULL DEFAULT now()",
-          "29 source_grant text/text NULL",
-          "30 takes_holders ARRAY/_text NULL"
+          "14 federated_write ARRAY/_text NOT NULL DEFAULT '{}'::text[]",
+          "15 budget_usd_per_day numeric/numeric NULL",
+          "16 bound_tools ARRAY/_text NULL",
+          "17 bound_source_id text/text NULL",
+          "18 bound_brain_id text/text NULL",
+          "19 bound_slug_prefixes ARRAY/_text NULL",
+          "20 bound_max_concurrent integer/int4 NOT NULL DEFAULT 1",
+          "21 surface text/text NULL",
+          "22 surface_set_by text/text NULL",
+          "23 allowed_operations ARRAY/_text NULL",
+          "24 delegated_slug_prefixes ARRAY/_text NULL",
+          "25 delegated_namespace text/text NOT NULL DEFAULT 'prefixes'::text",
+          "26 grant_profile text/text NULL",
+          "27 grant_revision integer/int4 NOT NULL DEFAULT 0",
+          "28 grant_repair_reasons ARRAY/_text NOT NULL DEFAULT '{}'::text[]",
+          "29 created_at timestamp with time zone/timestamptz NOT NULL DEFAULT now()",
+          "30 source_grant text/text NULL",
+          "31 takes_holders ARRAY/_text NULL"
         ],
         "flags": "relkind=r rls=true force_rls=false"
       },
@@ -2705,6 +2767,29 @@
         ],
         "flags": "relkind=r rls=false force_rls=false"
       },
+      "page_write_proposals": {
+        "columns": [
+          "1 base_revision uuid/uuid NULL",
+          "2 proposal_id text/text NOT NULL",
+          "3 actor_id text/text NOT NULL",
+          "4 source_id text/text NOT NULL",
+          "5 slug text/text NOT NULL",
+          "6 content text/text NOT NULL",
+          "7 content_hash text/text NOT NULL",
+          "8 allowed_subject_ids ARRAY/_text NULL",
+          "9 document_id text/text NULL",
+          "10 document_version_sequence bigint/int8 NULL",
+          "11 document_version_hash text/text NULL",
+          "12 document_acl_generation bigint/int8 NULL",
+          "13 status text/text NOT NULL DEFAULT 'pending'::text",
+          "14 created_at timestamp with time zone/timestamptz NOT NULL DEFAULT now()",
+          "15 expires_at timestamp with time zone/timestamptz NOT NULL",
+          "16 confirming_at timestamp with time zone/timestamptz NULL",
+          "17 confirmed_at timestamp with time zone/timestamptz NULL",
+          "18 cancelled_at timestamp with time zone/timestamptz NULL"
+        ],
+        "flags": "relkind=r rls=false force_rls=false"
+      },
       "pages": {
         "columns": [
           "1 id integer/int4 NOT NULL DEFAULT nextval('pages_id_seq'::regclass)",
@@ -2730,10 +2815,17 @@
           "21 database_only_reason text/text NULL",
           "22 contextual_retrieval_mode text/text NULL",
           "23 corpus_generation text/text NULL",
-          "24 generation bigint/int8 NOT NULL DEFAULT 1",
-          "25 search_vector tsvector/tsvector NULL",
-          "26 knowledge_revision uuid/uuid NOT NULL DEFAULT gen_random_uuid()",
-          "27 text_projection_revision uuid/uuid NULL"
+          "24 acl_subject_ids ARRAY/_text NULL",
+          "25 document_id text/text NULL",
+          "26 document_version_sequence bigint/int8 NULL",
+          "27 document_version_hash text/text NULL",
+          "28 document_acl_generation bigint/int8 NULL",
+          "29 last_write_client_id text/text NULL",
+          "30 last_write_client_name text/text NULL",
+          "31 generation bigint/int8 NOT NULL DEFAULT 1",
+          "32 search_vector tsvector/tsvector NULL",
+          "33 knowledge_revision uuid/uuid NOT NULL DEFAULT gen_random_uuid()",
+          "34 text_projection_revision uuid/uuid NULL"
         ],
         "flags": "relkind=r rls=true force_rls=false"
       },

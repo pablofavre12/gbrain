@@ -18,7 +18,7 @@ Search and query rows are lean for remote callers by default; see [Search and qu
 | `verbs` | 7 | Frozen [MEMORY_VERBS v1](../protocol/MEMORY_VERBS_v1.md) quickstart verbs only. |
 | `core` | 25 | Pure memory tools (<5K tokens, Codex default; no `request_tools`). |
 | `starter` | 35 | Daily-driver memory tools plus `request_tools` discovery (documented below). |
-| `full` | 199 | Every non-localOnly operation, including `search_exact`, `append_page`, and upload sessions (see [MCP tool catalog](../TOOL_CATALOG.md)). |
+| `full` | 203 | Every non-localOnly operation, including `search_exact`, `append_page`, and upload sessions (see [MCP tool catalog](../TOOL_CATALOG.md)). |
 
 ## Opt-in packs
 
@@ -75,7 +75,10 @@ Capture a quick note into the brain — the "just remember this" write. Auto-der
 
 | Parameter | Type | Availability | Guidance |
 | --- | --- | --- | --- |
+| `expected_absent` | boolean | full only | Require the page to remain absent since preview; conflicts if another writer created it. |
 | `source_id` | string | starter | Source to mutate. Defaults to the selected source. Remote callers may only use their current write source. |
+| `expected_page_id` | number | full only | Exact page id observed with expected_content_hash. |
+| `expected_content_hash` | string | full only | SHA-256 content hash observed in the specified source. Atomic conditional write. |
 | `expected_revision` | string | full only | Revision returned by the page read. Required when replacing an existing page unless force is true. Omit both for create-only writes. Carry the read's `source_id` with it: if this revision is the current revision of the same slug in another source you can read, the `revision_conflict` refusal names that source and its fix re-reads the page there. |
 | `force` | boolean | full only | Explicitly overwrite the current revision. Mutually exclusive with expected_revision; does not bypass authorization or the empty-content guard. |
 | `request_id` | string | starter | Optional caller-generated UUID for this write. Reuse the same UUID and original arguments to recover its outcome after a timeout; a different intent requires a new UUID. |
@@ -263,7 +266,8 @@ Each link row and each `group: "page"` row carries `page_status`, the referring 
 
 | Parameter | Type | Availability | Guidance |
 | --- | --- | --- | --- |
-| `slug` (required) | string | starter | Slug of the page whose incoming links to list. |
+| `page_id` | number | full only | Exact authorized root page id; alternative to slug. |
+| `slug` | string | starter | Slug of the page whose incoming links to list. |
 | `status` | string (`live`, `all`) | starter | Default live. |
 | `as_of` | string | starter | YYYY-MM-DD |
 | `source_id` | string | starter | Scope the read to one source (a multi-source brain can hold the same slug in several sources). Omitted: your granted sources remotely (a connection with no grant reads every federated source); locally, the resolved source, or every federated source when no --source / GBRAIN_SOURCE / .gbrain-source pinned it. '__all__' spans every source for trusted local callers and only your readable sources for remote callers. |
@@ -292,7 +296,10 @@ Read a page by slug (supports optional fuzzy matching). Slug aliases left by ren
 
 | Parameter | Type | Availability | Guidance |
 | --- | --- | --- | --- |
-| `slug` (required) | string | starter | Page slug |
+| `slug` | string | starter | Page slug |
+| `page_id` | number | full only | Exact page identity within the read grant. |
+| `source` | string | full only | Alias for source_id. |
+| `include_layers` | boolean | full only | Read every authorized layer of this exact slug. |
 | `fuzzy` | boolean | full only | Enable fuzzy slug resolution (default: false) |
 | `include_content` | boolean | starter | Include the canonical serialized `content` field (frontmatter + body + timeline sentinel) for lossless get→edit→put_page round-trips. Default false — it roughly duplicates compiled_truth + timeline, so read-only callers should not pay for it. |
 | `content_only` | boolean | full only | With include_content: true, return only the round-trip fields: `slug`, `source_id`, `type`, `title`, `revision`, `tags` and `content` (plus `deleted_at`, `resolved_slug`, `content_flag`, `file_held` and `timeline_entries` when they apply), without the duplicate compiled_truth / timeline / frontmatter. Ignored without include_content. To write back, send `content` to put_page with this `source_id` and `revision` as expected_revision: on a multi-source brain the same slug can live in several sources, and a write without source_id goes to your default source. |
@@ -411,11 +418,20 @@ Replace a complete canonical Markdown page. Read get_page with include_content:t
 
 | Parameter | Type | Availability | Guidance |
 | --- | --- | --- | --- |
+| `expected_absent` | boolean | full only | Require the page to remain absent since preview; conflicts if another writer created it. |
 | `source_id` | string | starter | Source to mutate. Defaults to the selected source. Remote callers may only use their current write source. |
+| `expected_page_id` | number | full only | Exact page id observed with expected_content_hash. |
+| `expected_content_hash` | string | full only | SHA-256 content hash observed in the specified source. Atomic conditional write. |
 | `expected_revision` | string | starter | Revision returned by the page read. Required when replacing an existing page unless force is true. Omit both for create-only writes. |
 | `force` | boolean | starter | Explicitly overwrite the current revision. Mutually exclusive with expected_revision; does not bypass authorization or the empty-content guard. |
 | `request_id` | string | starter | Optional caller-generated UUID for this write. Reuse the same UUID and original arguments to recover its outcome after a timeout; a different intent requires a new UUID. |
 | `content_origin` | string (`user_said`, `tool_output`, `inferred`) | full only | Where the content came from. `tool_output` (web page, email, file or other tool text) stores the write as external, untrusted; `user_said` and `inferred` store it as written by an agent. Full surface only; a starter caller that passes it is refused (`param_not_on_surface`). |
+| `source` | string | full only | Source alias; must be within the write grant. |
+| `allowed_subject_ids` | string[] | full only | Page ACL subjects. |
+| `document_id` | string | full only | Versioned document identity. |
+| `document_version_sequence` | number | full only | Monotonic document version. |
+| `document_version_hash` | string | full only | Document version SHA-256. |
+| `document_acl_generation` | number | full only | Nonnegative ACL generation within the document version. |
 | `slug` (required) | string | starter | Page slug |
 | `content` (required) | string | starter | Complete markdown content with YAML frontmatter. REPLACES the entire page; this is not a partial edit. Read the canonical page first with `get_page include_content:true` before modifying it. |
 | `allow_empty` | boolean | full only | Allow overwriting an existing non-empty page with empty/whitespace-only content (default: false). Without it, put_page rejects the empty overwrite — the empty-stdin failure class. |
@@ -510,7 +526,10 @@ MEMORY VERB (v1): save one fact to durable agent memory — the protocol write v
 
 | Parameter | Type | Availability | Guidance |
 | --- | --- | --- | --- |
+| `expected_absent` | boolean | full only | Require the page to remain absent since preview; conflicts if another writer created it. |
 | `source_id` | string | starter | Source to mutate. Defaults to the selected source. Remote callers may only use their current write source. |
+| `expected_page_id` | number | full only | Exact page id observed with expected_content_hash. |
+| `expected_content_hash` | string | full only | SHA-256 content hash observed in the specified source. Atomic conditional write. |
 | `expected_revision` | string | full only | Revision returned by the page read. Required when replacing an existing page unless force is true. Omit both for create-only writes. |
 | `force` | boolean | full only | Explicitly overwrite the current revision. Mutually exclusive with expected_revision; does not bypass authorization or the empty-content guard. |
 | `request_id` | string | starter | Optional caller-generated UUID for this write. Reuse the same UUID and original arguments to recover its outcome after a timeout; a different intent requires a new UUID. |
@@ -624,7 +643,8 @@ Traverse link graph from a page. Remote callers default to bidirectional edges (
 
 | Parameter | Type | Availability | Guidance |
 | --- | --- | --- | --- |
-| `slug` (required) | string | starter | Slug of the page to start the traversal from, e.g. 'people/alice-example'. This is the start-node param — there is no `start` or `root` param. |
+| `page_id` | number | full only | Exact authorized root page id; alternative to slug. |
+| `slug` | string | starter | Slug of the page to start the traversal from, e.g. 'people/alice-example'. This is the start-node param — there is no `start` or `root` param. |
 | `depth` | number | starter | Max traversal depth (capped at 10). Default 5, except a remote call that lets direction default to 'both' uses 2 (a both-direction walk from a hub reaches much of the brain and fills the 5,000-edge cap); an explicit depth is always honored up to the cap. |
 | `link_type` | string | starter | Filter to one link type (per-edge filter, traversal only follows matching edges) |
 | `direction` | string (`in`, `out`, `both`) | starter | Traversal direction ('in', 'out', or 'both'). Remote callers default to 'both'; trusted local no-filter callers get the legacy outgoing-node output. |

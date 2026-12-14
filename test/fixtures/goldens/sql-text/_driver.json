@@ -2931,7 +2931,7 @@
             "via": "tagged"
           },
           {
-            "paramCount": 4,
+            "paramCount": 5,
             "unsafeOptions": {
               "prepare": true,
               "simple": false
@@ -3490,6 +3490,70 @@
         "sourceIds": [
           {
             "paramCount": 3,
+            "unsafeOptions": {
+              "prepare": true,
+              "simple": false
+            },
+            "via": "unsafe"
+          }
+        ]
+      },
+      "getPageById": {
+        "missing": [
+          {
+            "paramCount": 1,
+            "unsafeOptions": {
+              "cancelFence": false,
+              "prepare": true,
+              "simple": false
+            },
+            "via": "unsafe"
+          }
+        ],
+        "scopedAcl": [
+          {
+            "paramCount": 3,
+            "unsafeOptions": {
+              "cancelFence": false,
+              "prepare": true,
+              "simple": false
+            },
+            "via": "unsafe"
+          },
+          {
+            "paramCount": 5,
+            "unsafeOptions": {
+              "prepare": true,
+              "simple": false
+            },
+            "via": "unsafe"
+          }
+        ]
+      },
+      "getPageLayers": {
+        "missing": [
+          {
+            "paramCount": 1,
+            "unsafeOptions": {
+              "cancelFence": false,
+              "prepare": true,
+              "simple": false
+            },
+            "via": "unsafe"
+          }
+        ],
+        "scopedAcl": [
+          {
+            "paramCount": 4,
+            "unsafeOptions": {
+              "cancelFence": false,
+              "prepare": true,
+              "simple": false
+            },
+            "via": "unsafe"
+          },
+          {
+            "paramCount": 5,
             "unsafeOptions": {
               "prepare": true,
               "simple": false
@@ -4078,7 +4142,7 @@
             "via": "unsafe"
           },
           {
-            "paramCount": 22,
+            "paramCount": 29,
             "unsafeOptions": {
               "cancelFence": false,
               "prepare": true,
@@ -4134,7 +4198,7 @@
             "via": "unsafe"
           },
           {
-            "paramCount": 22,
+            "paramCount": 29,
             "unsafeOptions": {
               "cancelFence": false,
               "prepare": true,
@@ -4198,7 +4262,7 @@
             "via": "unsafe"
           },
           {
-            "paramCount": 22,
+            "paramCount": 29,
             "unsafeOptions": {
               "cancelFence": false,
               "prepare": true,
@@ -4233,7 +4297,7 @@
       "readPageSnapshotsBatch": {
         "default": [
           {
-            "paramCount": 4,
+            "paramCount": 5,
             "unsafeOptions": {
               "prepare": true,
               "simple": false
@@ -6023,6 +6087,19 @@
         "default": [
           {
             "paramCount": 6,
+            "unsafeOptions": {
+              "cancelFence": false,
+              "prepare": true,
+              "simple": false
+            },
+            "via": "unsafe"
+          }
+        ]
+      },
+      "applyTimelineBaseline": {
+        "empty": [
+          {
+            "paramCount": 1,
             "unsafeOptions": {
               "cancelFence": false,
               "prepare": true,

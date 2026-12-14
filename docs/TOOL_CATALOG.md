@@ -4,7 +4,7 @@
 <!-- Regenerate: bun run scripts/generate-tool-catalog.ts -->
 <!-- Freshness-guarded by scripts/check-tool-catalog-fresh.sh (bun run verify). -->
 
-Every non-localOnly operation on the MCP surface: 199 tools across 32 areas. **Starter** marks membership in the ~35-op `starter` surface (`src/mcp/surface.ts`); **Gate** names the config key that must be true before remote callers see/call the op (`gbrain config set <key> true`). What a given token actually sees is further filtered per request by scope, bound-client fence, publish gates, and the per-client surface — see `docs/operations/mcp-surface-runbook.md`. Area names are non-contractual groupings.
+Every non-localOnly operation on the MCP surface: 203 tools across 32 areas. **Starter** marks membership in the ~35-op `starter` surface (`src/mcp/surface.ts`); **Gate** names the config key that must be true before remote callers see/call the op (`gbrain config set <key> true`). What a given token actually sees is further filtered per request by scope, bound-client fence, publish gates, and the per-client surface — see `docs/operations/mcp-surface-runbook.md`. Area names are non-contractual groupings.
 
 ## action-ledger
 
@@ -225,9 +225,11 @@ Every non-localOnly operation on the MCP surface: 199 tools across 32 areas. **S
 | `abort_page_upload` | Discard an uncommitted upload session: its staged parts are deleted and its quota is freed. | write |  |  |
 | `append_page` | Add text to the end of a page, in time proportional to the text: use it for logs and conversations instead of re-putting a large page. | write |  |  |
 | `begin_page_upload` | Start writing a page too large for one request: then upload_page_part from part 0 and commit_page_upload. | write |  |  |
+| `cancel_page_write` | Cancel a pending native-knowledge page write proposal. | write |  |  |
 | `cancel_write_request` | Cancel your accepted write before it publishes; returns the receipt. | write | yes |  |
 | `capture` | Quick note ("just remember this"): slugged under inbox/ by date + hash (idempotent). | write | yes |  |
 | `commit_page_upload` | Write an upload's page once every part is sent; returns put_page's receipt. | write |  |  |
+| `confirm_page_write` | Confirm one durable native-knowledge write proposal. | write |  |  |
 | `delete_page` | Soft-delete a page and remove its markdown file from the source working tree (the source local_path, or sync.repo_path when the source has none). | write |  |  |
 | `edit_page` | Partial edit: prefer this over put_page for small changes. | write | yes |  |
 | `fetch` | Fetch the full text of one search result by its opaque, source-qualified `id` (OpenAI deep-research contract: the search/fetch pair). | read |  |  |
@@ -244,6 +246,7 @@ Every non-localOnly operation on the MCP surface: 199 tools across 32 areas. **S
 | `list_write_conflicts` | Pages whose writes keep ending in a source_changed conflict, grouped by slug. | read |  |  |
 | `list_write_requests` | Your write receipts in one source, newest first (for a lost request_id). | write | yes |  |
 | `promote_guest_note` | Owner only: keep a guest note (a page in a guest source, origin "guest") as an owner page. | write |  |  |
+| `propose_page_write` | Create a durable, expiring preview for a native knowledge page write. | write |  |  |
 | `put_page` | Complete content REPLACES the whole page: read get_page include_content:true; its revision is expected_revision. | write | yes |  |
 | `put_pages` | Write up to 50 complete Markdown pages (8 MB total) in one call; use instead of put_page for more than 3 pages. | write |  |  |
 | `put_raw_data` | Store a raw provider payload (API response JSON) alongside a page, keyed by source. | write |  |  |
@@ -361,6 +364,7 @@ Every non-localOnly operation on the MCP surface: 199 tools across 32 areas. **S
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
 | `add_timeline_entry` | Append a dated timeline entry (replays no-op; Timeline section needs no call). | write | yes |  |
+| `apply_timeline_from_contradictions` | Materialize the temporal findings from the most recent `gbrain eval suspected-contradictions` probe run as timeline entries. | write |  |  |
 | `entity_timeline` | Zero-LLM dated history of one entity: timeline entries, mentions on other pages, and dated facts (superseded/ended marked), oldest first with citations. | read | yes |  |
 | `find_conflicts` | Zero-LLM conflict view of one entity: attributes where notes or facts give 2+ values, newest first with page#paragraph or fact citations. | read | yes |  |
 | `get_timeline` | Get timeline entries for a page, optionally filtered by date window. | read |  |  |

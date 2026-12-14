@@ -1,5 +1,5 @@
 // Generated from full legacy PGLite replays. Regenerate with bun run build:pglite-fresh-schema.
-export const PGLITE_FRESH_SCHEMA_VERSION = 350;
+export const PGLITE_FRESH_SCHEMA_VERSION = 9011;
 export const PGLITE_FRESH_SCHEMA_TEMPLATE = `SET LOCAL check_function_bodies = off;
 
 CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
@@ -2281,6 +2281,16 @@ CREATE TABLE public."access_tokens" (
   read_shared_revision integer
 );
 
+CREATE TABLE public."authored_link_inventories" (
+  origin_page_id integer NOT NULL,
+  source_id text NOT NULL,
+  origin_revision uuid NOT NULL,
+  refs jsonb NOT NULL,
+  checked_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+ALTER TABLE public."authored_link_inventories" ENABLE ROW LEVEL SECURITY;
+
 CREATE TABLE public."belief_commit_marks" (
   publication_id uuid NOT NULL,
   observed_at timestamp with time zone NOT NULL
@@ -2812,6 +2822,18 @@ CREATE TABLE public."derived_generations" (
   activation_id text
 );
 
+CREATE TABLE public."document_publication_fences" (
+  source_id text NOT NULL,
+  document_id text NOT NULL,
+  slug text NOT NULL,
+  version_sequence bigint NOT NULL,
+  version_hash text NOT NULL,
+  acl_generation bigint,
+  retired boolean NOT NULL
+);
+
+ALTER TABLE public."document_publication_fences" ENABLE ROW LEVEL SECURITY;
+
 CREATE TABLE public."dream_synthesis_completions" (
   source_id text NOT NULL,
   idempotency_key text NOT NULL,
@@ -3195,7 +3217,9 @@ CREATE TABLE public."ingest_log" (
   created_at timestamp with time zone DEFAULT now() NOT NULL,
   writer_version text,
   writer_host_id uuid,
-  writer_segment_reader boolean
+  writer_segment_reader boolean,
+  last_write_client_id text,
+  last_write_client_name text
 );
 
 CREATE TABLE public."learning_items" (
@@ -3626,6 +3650,7 @@ CREATE TABLE public."oauth_clients" (
   deleted_at timestamp with time zone,
   source_id text,
   federated_read text[] DEFAULT '{}'::text[] NOT NULL,
+  federated_write text[] DEFAULT '{}'::text[] NOT NULL,
   budget_usd_per_day numeric(10,2),
   bound_tools text[],
   bound_source_id text,
@@ -4024,6 +4049,28 @@ CREATE TABLE public."page_write_guards" (
   slug text NOT NULL
 );
 
+CREATE TABLE public."page_write_proposals" (
+  base_revision uuid,
+  proposal_id text NOT NULL,
+  actor_id text NOT NULL,
+  source_id text NOT NULL,
+  slug text NOT NULL,
+  content text NOT NULL,
+  content_hash text NOT NULL,
+  allowed_subject_ids text[],
+  document_id text,
+  document_version_sequence bigint,
+  document_version_hash text,
+  document_acl_generation bigint,
+  status text DEFAULT 'pending'::text NOT NULL,
+  created_at timestamp with time zone DEFAULT now() NOT NULL,
+  expires_at timestamp with time zone NOT NULL,
+  confirming_at timestamp with time zone,
+  confirmed_at timestamp with time zone,
+  cancelled_at timestamp with time zone,
+  confirming_client_id text
+);
+
 CREATE TABLE public."pages" (
   id integer DEFAULT nextval('pages_id_seq'::regclass) NOT NULL,
   source_id text DEFAULT 'default'::text NOT NULL,
@@ -4048,6 +4095,13 @@ CREATE TABLE public."pages" (
   database_only_reason text,
   contextual_retrieval_mode text,
   corpus_generation text,
+  acl_subject_ids text[],
+  document_id text,
+  document_version_sequence bigint,
+  document_version_hash text,
+  document_acl_generation bigint,
+  last_write_client_id text,
+  last_write_client_name text,
   generation bigint DEFAULT 1 NOT NULL,
   search_vector tsvector,
   knowledge_revision uuid DEFAULT gen_random_uuid() NOT NULL,
@@ -5355,9 +5409,11 @@ INSERT INTO public.config (key, value) VALUES ('embedding_model', '__EMBEDDING_M
 
 INSERT INTO public.config (key, value) VALUES ('engine', 'pglite');
 
+INSERT INTO public.config (key, value) VALUES ('schema.upstream_version', '350');
+
 INSERT INTO public.config (key, value) VALUES ('trust.backfill_completed_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'));
 
-INSERT INTO public.config (key, value) VALUES ('version', '350');
+INSERT INTO public.config (key, value) VALUES ('version', '9011');
 
 INSERT INTO public.config (key, value) VALUES ('write_gate.scan_baseline', jsonb_set('{"until":{"facts":0,"pages":0,"takes":0,"timeline_entries":0}}'::jsonb, '{detector_version}', to_jsonb(__WRITE_GATE_DETECTOR_VERSION__))::text);
 
@@ -5426,6 +5482,10 @@ ALTER TABLE public.access_tokens ADD CONSTRAINT access_tokens_private_pages_chec
 ALTER TABLE public.access_tokens ADD CONSTRAINT access_tokens_source_grant_check CHECK ((source_grant = ANY (ARRAY['default'::text, 'scalar'::text, 'federated'::text, 'none'::text])));
 
 ALTER TABLE public.access_tokens ADD CONSTRAINT access_tokens_token_hash_key UNIQUE (token_hash);
+
+ALTER TABLE public.authored_link_inventories ADD CONSTRAINT authored_link_inventories_pkey PRIMARY KEY (origin_page_id);
+
+ALTER TABLE public.authored_link_inventories ADD CONSTRAINT authored_link_inventories_refs_check CHECK ((jsonb_typeof(refs) = 'array'::text));
 
 ALTER TABLE public.belief_commit_marks ADD CONSTRAINT belief_commit_marks_pkey PRIMARY KEY (publication_id);
 
@@ -5530,6 +5590,18 @@ ALTER TABLE public.derived_generations ADD CONSTRAINT derived_generations_held_r
 ALTER TABLE public.derived_generations ADD CONSTRAINT derived_generations_pkey PRIMARY KEY (id);
 
 ALTER TABLE public.derived_generations ADD CONSTRAINT derived_generations_state_check CHECK ((state = ANY (ARRAY['live'::text, 'held'::text, 'superseded'::text])));
+
+ALTER TABLE public.document_publication_fences ADD CONSTRAINT document_publication_fences_acl_generation_check CHECK (((acl_generation >= 0) AND (acl_generation <= '9007199254740991'::bigint)));
+
+ALTER TABLE public.document_publication_fences ADD CONSTRAINT document_publication_fences_check CHECK (((NOT retired) OR (acl_generation IS NOT NULL)));
+
+ALTER TABLE public.document_publication_fences ADD CONSTRAINT document_publication_fences_document_id_check CHECK (((char_length(document_id) >= 1) AND (char_length(document_id) <= 200)));
+
+ALTER TABLE public.document_publication_fences ADD CONSTRAINT document_publication_fences_pkey PRIMARY KEY (source_id, document_id);
+
+ALTER TABLE public.document_publication_fences ADD CONSTRAINT document_publication_fences_version_hash_check CHECK ((version_hash ~ '^[a-f0-9]{64}\$'::text));
+
+ALTER TABLE public.document_publication_fences ADD CONSTRAINT document_publication_fences_version_sequence_check CHECK (((version_sequence >= 1) AND (version_sequence <= '9007199254740991'::bigint)));
 
 ALTER TABLE public.dream_synthesis_completions ADD CONSTRAINT dream_synthesis_completions_pkey PRIMARY KEY (source_id, idempotency_key);
 
@@ -5935,7 +6007,25 @@ ALTER TABLE public.page_view_digests ADD CONSTRAINT page_view_digests_view_check
 
 ALTER TABLE public.page_write_guards ADD CONSTRAINT page_write_guards_pkey PRIMARY KEY (source_incarnation, slug);
 
+ALTER TABLE public.page_write_proposals ADD CONSTRAINT page_write_proposals_acl_nonempty_check CHECK (((allowed_subject_ids IS NULL) OR (cardinality(allowed_subject_ids) > 0)));
+
+ALTER TABLE public.page_write_proposals ADD CONSTRAINT page_write_proposals_content_hash_check CHECK ((content_hash ~ '^[a-f0-9]{64}\$'::text));
+
+ALTER TABLE public.page_write_proposals ADD CONSTRAINT page_write_proposals_document_acl_generation_check CHECK (((document_acl_generation IS NULL) OR (((document_acl_generation >= 0) AND (document_acl_generation <= '9007199254740991'::bigint)) AND (document_id IS NOT NULL) AND (document_version_sequence IS NOT NULL) AND (document_version_hash IS NOT NULL) AND (allowed_subject_ids IS NOT NULL))));
+
+ALTER TABLE public.page_write_proposals ADD CONSTRAINT page_write_proposals_document_fence_shape_check CHECK ((((document_id IS NULL) AND (document_version_sequence IS NULL) AND (document_version_hash IS NULL)) OR ((document_id IS NOT NULL) AND ((char_length(document_id) >= 1) AND (char_length(document_id) <= 200)) AND (document_version_sequence >= 1) AND (document_version_hash ~ '^[a-f0-9]{64}\$'::text))));
+
+ALTER TABLE public.page_write_proposals ADD CONSTRAINT page_write_proposals_pkey PRIMARY KEY (proposal_id);
+
+ALTER TABLE public.page_write_proposals ADD CONSTRAINT page_write_proposals_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'confirming'::text, 'confirmed'::text, 'cancelled'::text, 'expired'::text, 'failed'::text])));
+
+ALTER TABLE public.pages ADD CONSTRAINT pages_acl_nonempty_check CHECK (((acl_subject_ids IS NULL) OR (cardinality(acl_subject_ids) > 0)));
+
 ALTER TABLE public.pages ADD CONSTRAINT pages_body_storage_chk CHECK ((((body_storage = 'inline'::text) AND (compiled_truth IS NOT NULL) AND (timeline IS NOT NULL) AND (truth_lead IS NULL)) OR ((body_storage = 'segmented'::text) AND (compiled_truth IS NULL) AND (timeline IS NULL) AND (body_bytes IS NOT NULL))));
+
+ALTER TABLE public.pages ADD CONSTRAINT pages_document_acl_generation_check CHECK (((document_acl_generation IS NULL) OR (((document_acl_generation >= 0) AND (document_acl_generation <= '9007199254740991'::bigint)) AND (document_id IS NOT NULL) AND (document_version_sequence IS NOT NULL) AND (document_version_hash IS NOT NULL) AND (acl_subject_ids IS NOT NULL))));
+
+ALTER TABLE public.pages ADD CONSTRAINT pages_document_fence_shape_check CHECK ((((document_id IS NULL) AND (document_version_sequence IS NULL) AND (document_version_hash IS NULL)) OR ((document_id IS NOT NULL) AND ((char_length(document_id) >= 1) AND (char_length(document_id) <= 200)) AND (document_version_sequence >= 1) AND (document_version_hash ~ '^[a-f0-9]{64}\$'::text))));
 
 ALTER TABLE public.pages ADD CONSTRAINT pages_page_kind_check CHECK ((page_kind = ANY (ARRAY['markdown'::text, 'code'::text, 'image'::text])));
 
@@ -6355,6 +6445,8 @@ CREATE UNIQUE INDEX access_members_email_key ON public.access_members USING btre
 
 CREATE UNIQUE INDEX access_policy_revisions_operation_idx ON public.access_policy_revisions USING btree (operation_id) WHERE (operation_id IS NOT NULL);
 
+CREATE INDEX authored_link_inventories_source_idx ON public.authored_link_inventories USING btree (source_id);
+
 CREATE INDEX belief_events_claim_fp ON public.belief_events USING btree (source_id, claim_fp) WHERE (claim_fp IS NOT NULL);
 
 CREATE INDEX belief_events_lifetime ON public.belief_events USING btree (page_lifetime, id) WHERE (page_lifetime IS NOT NULL);
@@ -6655,6 +6747,8 @@ CREATE INDEX idx_minion_jobs_timeout ON public.minion_jobs USING btree (timeout_
 
 CREATE INDEX idx_oauth_clients_federated_read ON public.oauth_clients USING gin (federated_read);
 
+CREATE INDEX idx_oauth_clients_federated_write ON public.oauth_clients USING gin (federated_write);
+
 CREATE INDEX idx_oauth_clients_source_id ON public.oauth_clients USING btree (source_id) WHERE (source_id IS NOT NULL);
 
 CREATE INDEX idx_oauth_grant_audit_client ON public.oauth_grant_audit USING btree (client_id, created_at);
@@ -6844,6 +6938,10 @@ CREATE INDEX page_mention_state_source_idx ON public.page_mention_state USING bt
 CREATE INDEX page_segment_derivation_purges_source ON public.page_segment_derivation_purges USING btree (source_id, created_at);
 
 CREATE INDEX page_segment_derivations_unsettled ON public.page_segment_derivations USING btree (pipeline, page_id) WHERE (state = ANY (ARRAY['partial'::text, 'failed'::text]));
+
+CREATE INDEX page_write_proposals_actor_status_expires_idx ON public.page_write_proposals USING btree (actor_id, status, expires_at);
+
+CREATE INDEX pages_acl_subject_ids_idx ON public.pages USING gin (acl_subject_ids) WHERE (acl_subject_ids IS NOT NULL);
 
 CREATE INDEX pages_atom_source_hash_idx ON public.pages USING btree (((frontmatter ->> 'source_hash'::text))) WHERE ((type = 'atom'::text) AND (deleted_at IS NULL));
 
@@ -7059,6 +7157,10 @@ ALTER TABLE public.access_policy_state ADD CONSTRAINT access_policy_state_source
 
 ALTER TABLE public.access_rules ADD CONSTRAINT access_rules_source_id_fkey FOREIGN KEY (source_id) REFERENCES access_policy_state(source_id) ON DELETE CASCADE;
 
+ALTER TABLE public.authored_link_inventories ADD CONSTRAINT authored_link_inventories_origin_page_id_fkey FOREIGN KEY (origin_page_id) REFERENCES pages(id) ON DELETE CASCADE;
+
+ALTER TABLE public.authored_link_inventories ADD CONSTRAINT authored_link_inventories_source_id_fkey FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE;
+
 ALTER TABLE public.calibration_profiles ADD CONSTRAINT calibration_profiles_source_id_fkey FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE;
 
 ALTER TABLE public.chronicle_page_state ADD CONSTRAINT chronicle_page_state_page_id_fkey FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE;
@@ -7090,6 +7192,8 @@ ALTER TABLE public.derived_generation_items ADD CONSTRAINT derived_generation_it
 ALTER TABLE public.derived_generation_valve ADD CONSTRAINT derived_generation_valve_source_id_fkey FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE;
 
 ALTER TABLE public.derived_generations ADD CONSTRAINT derived_generations_source_id_fkey FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE;
+
+ALTER TABLE public.document_publication_fences ADD CONSTRAINT document_publication_fences_source_id_fkey FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE;
 
 ALTER TABLE public.drift_decisions ADD CONSTRAINT drift_decisions_take_id_fkey FOREIGN KEY (take_id) REFERENCES takes(id) ON DELETE CASCADE;
 
@@ -7238,6 +7342,8 @@ ALTER TABLE public.page_versions ADD CONSTRAINT page_versions_page_id_fkey FOREI
 ALTER TABLE public.page_view_digests ADD CONSTRAINT page_view_digests_page_id_fkey FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE;
 
 ALTER TABLE public.page_write_guards ADD CONSTRAINT page_write_guards_source_incarnation_fkey FOREIGN KEY (source_incarnation) REFERENCES sources(incarnation) ON DELETE CASCADE;
+
+ALTER TABLE public.page_write_proposals ADD CONSTRAINT page_write_proposals_source_id_fkey FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE;
 
 ALTER TABLE public.pages ADD CONSTRAINT pages_source_id_fkey FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE;
 

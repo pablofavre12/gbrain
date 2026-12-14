@@ -5,7 +5,7 @@
 <!-- Regenerate: bun run build:cli-reference (or bun run regen:all) -->
 <!-- Freshness-guarded by bun run check:cli-reference (scripts/ci-doc-checks.sh and bun run verify). -->
 
-Contracted CLI surface generated from [`docs/contracts/public-surface.json`](contracts/public-surface.json): **279 commands**, **801 flags**, **4 `--json` fields**, **580 config keys**, and **1004 registered error exit codes** (see [stability policy](STABILITY.md#what-stays-the-same-on-stable)).
+Contracted CLI surface generated from [`docs/contracts/public-surface.json`](contracts/public-surface.json): **284 commands**, **859 flags**, **4 `--json` fields**, **580 config keys**, and **1012 registered error exit codes** (see [stability policy](STABILITY.md#what-stays-the-same-on-stable)).
 
 Run `gbrain <command> --help` for full usage, subcommands, and examples. For MCP tools, see [MCP tool reference](mcp/TOOL_REFERENCE.md) (starter surface) and [MCP tool catalog](TOOL_CATALOG.md) (full MCP catalog).
 
@@ -41,7 +41,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | Command | Flags | Summary |
 | --- | --- | --- |
 | `gbrain backfill` | — | v0.30.1: run a registered backfill (effective-date, ...) |
-| `gbrain backlinks` | `--all`, `--all-sources`, `--as-of`, `--cursor`, `--group`, `--limit`, `--slug`, `--source-id`, `--status`, `--type` | Links to a page, ≤500/call; group:"page" by referrer, newest first. |
+| `gbrain backlinks` | `--all`, `--all-sources`, `--as-of`, `--cursor`, `--group`, `--limit`, `--page-id`, `--slug`, `--source-id`, `--status`, `--type` | Links to a page, ≤500/call; group:"page" by referrer, newest first. |
 | `gbrain backup` | — | Run `gbrain backup --help`. |
 | `gbrain batch` | — | Subcommands: status, pickup, release, allow — Opt-in Anthropic batches for atom extraction (half the per-token price) |
 | `gbrain beliefs` | — | Belief ledger coverage: enable, disable, status, reconcile, backfill |
@@ -59,6 +59,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | `gbrain cache` | — | Run `gbrain cache --help`. |
 | `gbrain calibration` | — | Run `gbrain calibration --help`. |
 | `gbrain call` | — | Raw tool invocation |
+| `gbrain cancel-page-write` | `--proposal-id` | Cancel a pending native-knowledge page write proposal. |
 | `gbrain cancel-write-request` | `--request-id` | Cancel your accepted write before it publishes; returns the receipt. |
 | `gbrain capabilities` | `--ops` | Which gbrain ops this installation serves and this connection can call now, listed or not, with the fix for each one that is not callable. |
 | `gbrain capture` | — | Single entrypoint for getting content into the brain (a page; a fact to recall later is `remember`) |
@@ -74,6 +75,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | `gbrain code-refs` | — | Find all references to a symbol (JSON-first) |
 | `gbrain compile-context` | — | Compile a deterministic, scanned, budgeted context |
 | `gbrain config` | — | Brain config |
+| `gbrain confirm-page-write` | `--proposal-id` | Confirm one durable native-knowledge write proposal. |
 | `gbrain conflicts` | `--limit`, `--slug`, `--source-id` | Zero-LLM conflict view of one entity: attributes where notes or facts give 2+ values, newest first with page#paragraph or fact citations. |
 | `gbrain connect` | — | Wire Claude Code to a remote gbrain (bearer token) |
 | `gbrain connectors` | — | Run `gbrain connectors --help`. |
@@ -91,7 +93,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | `gbrain db-repair` | — | Diagnose/fix Postgres access, engine-free (--yes --apply-rewrites for config rewrites) |
 | `gbrain decide` | — | System One decision support (Jev); every slot off by default |
 | `gbrain dedupe` | — | Likely duplicate person and company pages, with evidence; read-only |
-| `gbrain delete` | `--approval-id`, `--expected-revision`, `--force`, `--purge`, `--request-id`, `--slug`, `--source-id` | Soft-delete a page and remove its markdown file from the source working tree (the source local_path, or sync.repo_path when the source has none). |
+| `gbrain delete` | `--approval-id`, `--document-acl-generation`, `--document-id`, `--document-version-hash`, `--document-version-sequence`, `--expected-absent`, `--expected-content-hash`, `--expected-page-id`, `--expected-revision`, `--force`, `--purge`, `--request-id`, `--slug`, `--source`, `--source-id` | Soft-delete a page and remove its markdown file from the source working tree (the source local_path, or sync.repo_path when the source has none). |
 | `gbrain delete-skill` | `--expected-revision`, `--name`, `--pack-id`, `--request-id`, `--source-id`, `--source-incarnation` | CAS-delete a canonical shared skill and revoke future managed activation. |
 | `gbrain delta` | `--beliefs`, `--budget-tokens`, `--cursor`, `--entities`, `--include-private`, `--min-trust`, `--session-id`, `--since`, `--since-slug` | Pages, facts, thread events changed since a cursor, zero LLM. |
 | `gbrain diag` | `--budget-ms`, `--json`, `--query` | One bounded diagnostic bundle: version and build skew, each source's freshness and HEAD lag, held files by code, database connections, and the stage timing of one search. |
@@ -144,11 +146,11 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 
 | Command | Flags | Summary |
 | --- | --- | --- |
-| `gbrain get` | `--around-chunk-id`, `--as-of`, `--body`, `--bytes`, `--content-only`, `--context`, `--context-lines`, `--cursor`, `--fuzzy`, `--grammar-diagnostics`, `--grep`, `--include-content`, `--include-deleted`, `--include-quarantined`, `--include-timeline-entries`, `--known-as-of`, `--lines`, `--max-bytes`, `--min-trust`, `--outline-from`, `--section`, `--slug`, `--source-id`, `--view` | Read a page; `section`/`grep` reads one part. |
-| `gbrain get_links` | `--all`, `--all-sources`, `--as-of`, `--cursor`, `--during`, `--limit`, `--link-type`, `--slug`, `--source-id`, `--status` | Alias for `gbrain links`. List a page's outgoing links (typed edges to other pages). |
+| `gbrain get` | `--around-chunk-id`, `--as-of`, `--body`, `--bytes`, `--content-only`, `--context`, `--context-lines`, `--cursor`, `--fuzzy`, `--grammar-diagnostics`, `--grep`, `--include-content`, `--include-deleted`, `--include-layers`, `--include-quarantined`, `--include-timeline-entries`, `--known-as-of`, `--lines`, `--max-bytes`, `--min-trust`, `--outline-from`, `--page-id`, `--section`, `--slug`, `--source`, `--source-id`, `--view` | Read a page; `section`/`grep` reads one part. |
+| `gbrain get_links` | `--all`, `--all-sources`, `--as-of`, `--cursor`, `--during`, `--limit`, `--link-type`, `--page-id`, `--slug`, `--source-id`, `--status` | Alias for `gbrain links`. List a page's outgoing links (typed edges to other pages). |
 | `gbrain git` | — | Subcommands: commit-push — Commit + push only those paths in a shared checkout (lock, in-memory merge, no rebase/stash); --pull, --push-only |
 | `gbrain google` | — | Subcommands: setup, connect, status, disconnect. |
-| `gbrain graph` | `--all-sources`, `--depth`, `--direction`, `--hops`, `--link-type`, `--slug`, `--source-id` | Walk the link graph from a page. |
+| `gbrain graph` | `--all-sources`, `--depth`, `--direction`, `--hops`, `--link-type`, `--page-id`, `--slug`, `--source-id` | Walk the link graph from a page. |
 | `gbrain graph-query` | — | Edge-based traversal with type/direction filters |
 | `gbrain guests` | — | Subcommands: init — Set up a guest source for outside guests' notes |
 
@@ -194,11 +196,11 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | `gbrain learned-undo` | `--ids`, `--reason` | Undo items from the learned note through the operation that owns each change: a new fact is forgotten (withdrawn; history kept), a promise is dropped, a filled-in page is reverted to the version before it was filled (refused when the page was edited since, with the commands to choose a version). |
 | `gbrain leave-brain` | `--enrollment-epoch`, `--installation-id` | Stop only this principal’s enrollment. |
 | `gbrain ledger` | — | What your agents did outside the brain, with evidence and totals |
-| `gbrain link` | `--context`, `--from`, `--link-source`, `--link-type`, `--request-id`, `--to`, `--valid-from`, `--valid-until` | Create a typed link (edge) from one page to another in the same source. |
-| `gbrain link-add` | `--context`, `--from`, `--link-source`, `--link-type`, `--request-id`, `--to`, `--valid-from`, `--valid-until` | Alias for `gbrain link`. Create a typed link (edge) from one page to another in the same source. |
-| `gbrain link-rm` | `--from`, `--link-source`, `--link-type`, `--request-id`, `--to` | Alias for `gbrain unlink`. Remove a link between two pages (optionally only one link_type or link_source). |
+| `gbrain link` | `--context`, `--from`, `--link-source`, `--link-type`, `--request-id`, `--source`, `--source-id`, `--to`, `--valid-from`, `--valid-until` | Create a typed link (edge) from one page to another in the same source. |
+| `gbrain link-add` | `--context`, `--from`, `--link-source`, `--link-type`, `--request-id`, `--source`, `--source-id`, `--to`, `--valid-from`, `--valid-until` | Alias for `gbrain link`. Create a typed link (edge) from one page to another in the same source. |
+| `gbrain link-rm` | `--from`, `--link-source`, `--link-type`, `--request-id`, `--source`, `--source-id`, `--to` | Alias for `gbrain unlink`. Remove a link between two pages (optionally only one link_type or link_source). |
 | `gbrain link-sources` | — | Link provenances (e.g. markdown, manual) with their edge counts. |
-| `gbrain links` | `--all`, `--all-sources`, `--as-of`, `--cursor`, `--during`, `--limit`, `--link-type`, `--slug`, `--source-id`, `--status` | List a page's outgoing links (typed edges to other pages). |
+| `gbrain links` | `--all`, `--all-sources`, `--as-of`, `--cursor`, `--during`, `--limit`, `--link-type`, `--page-id`, `--slug`, `--source-id`, `--status` | List a page's outgoing links (typed edges to other pages). |
 | `gbrain lint` | — | Catch LLM artifacts, placeholder dates, bad frontmatter |
 | `gbrain list` | `--include-deleted`, `--limit`, `--offset`, `--slug-prefix`, `--sort`, `--source-id`, `--source-ids`, `--tag`, `--type`, `--updated-after`, `--updated-after-slug`, `--where` | List pages by type, slug_prefix, frontmatter where; what did I touch this week: sort=updated_desc. |
 | `gbrain loops` | — | Subcommands: list, show, done, drop, mute — Inspect and manage open loops (mute sender <email>) |
@@ -250,11 +252,12 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | `gbrain profile` | — | Your own profile: facts saved with remember --facet |
 | `gbrain projections` | — | Subcommands: drain — Rebuild queued text projections now [--json] |
 | `gbrain propose` | — | Jobs your agent could take on, from what is already in the brain |
+| `gbrain propose-page-write` | `--allowed-subject-ids`, `--content`, `--document-acl-generation`, `--document-id`, `--document-version-hash`, `--document-version-sequence`, `--slug`, `--source` | Create a durable, expiring preview for a native knowledge page write. |
 | `gbrain protocol` | — | MEMORY_VERBS v1: schemas, conformance certification, local usage stats + TTHW |
 | `gbrain providers` | — | Run `gbrain providers --help`. |
 | `gbrain prune-skill-revisions` | `--source-id` | Prune one bounded batch of expired shared-skill history. |
 | `gbrain publish` | — | Shareable HTML (strips private data, optional AES-256) |
-| `gbrain put` | `--allow-empty`, `--allow-shrink`, `--content`, `--content-origin`, `--drop-timeline`, `--expected-revision`, `--force`, `--ingested-via`, `--reason`, `--refuse-lowering`, `--request-id`, `--slug`, `--source-id`, `--source-kind`, `--source-uri`, `--wait-ms` | Complete content REPLACES the whole page: read get_page include_content:true; its revision is expected_revision. |
+| `gbrain put` | `--allow-empty`, `--allow-shrink`, `--allowed-subject-ids`, `--content`, `--content-origin`, `--document-acl-generation`, `--document-id`, `--document-version-hash`, `--document-version-sequence`, `--drop-timeline`, `--expected-absent`, `--expected-content-hash`, `--expected-page-id`, `--expected-revision`, `--force`, `--ingested-via`, `--reason`, `--refuse-lowering`, `--request-id`, `--slug`, `--source`, `--source-id`, `--source-kind`, `--source-uri`, `--wait-ms` | Complete content REPLACES the whole page: read get_page include_content:true; its revision is expected_revision. |
 | `gbrain put-pages` | `--pages`, `--refuse-lowering`, `--request-id`, `--source-id`, `--wait-ms` | Write up to 50 complete Markdown pages (8 MB total) in one call; use instead of put_page for more than 3 pages. |
 | `gbrain put-skill` | `--description`, `--expected-revision`, `--files`, `--name`, `--pack-id`, `--private`, `--request-id`, `--requirements`, `--source-id`, `--source-incarnation`, `--triggers` | Publish a complete file-canonical skill revision with CAS and a durable receipt. |
 
@@ -280,17 +283,17 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | `gbrain reindex-search-vector` | — | Recreate FTS triggers + backfill under $GBRAIN_FTS_LANGUAGE (default 'english') |
 | `gbrain reinit-pglite` | — | Run `gbrain reinit-pglite --help`. |
 | `gbrain relay` | — | Standalone isolated MCP relay surfaces (v1 & v2) |
-| `gbrain remember` | `--claim-metric`, `--claim-period`, `--claim-unit`, `--claim-value`, `--content-origin`, `--entity`, `--expected-revision`, `--facet`, `--fact`, `--force`, `--infer-entity`, `--items`, `--kind`, `--provenance`, `--replaces`, `--request-id`, `--share`, `--source-id`, `--ttl`, `--valid-from`, `--visibility` | Save {fact, provenance (required), `entity` (subject; recall needs it)} or items[]. |
+| `gbrain remember` | `--claim-metric`, `--claim-period`, `--claim-unit`, `--claim-value`, `--content-origin`, `--entity`, `--expected-absent`, `--expected-content-hash`, `--expected-page-id`, `--expected-revision`, `--facet`, `--fact`, `--force`, `--infer-entity`, `--items`, `--kind`, `--provenance`, `--replaces`, `--request-id`, `--share`, `--source-id`, `--ttl`, `--valid-from`, `--visibility` | Save {fact, provenance (required), `entity` (subject; recall needs it)} or items[]. |
 | `gbrain remote` | — | Run `gbrain remote --help`. |
 | `gbrain repair` | — | Preview/apply residual repairs (timeline, visibility, safe-chunks) |
 | `gbrain repair-jsonb` | — | Run `gbrain repair-jsonb --help`. |
 | `gbrain report` | — | Save timestamped report to brain/reports/ |
 | `gbrain repos` | — | DEPRECATED alias for 'sources' (v0.19.0) |
 | `gbrain resolvers` | — | Run `gbrain resolvers --help`. |
-| `gbrain restore` | `--detach`, `--expected-revision`, `--force`, `--request-id`, `--slug`, `--source-id` | Restore a soft-deleted page (clear deleted_at) and re-create its markdown file on disk (the counterpart to delete_page removing it; the result write_through field reports the outcome). |
+| `gbrain restore` | `--detach`, `--expected-absent`, `--expected-content-hash`, `--expected-page-id`, `--expected-revision`, `--force`, `--request-id`, `--slug`, `--source`, `--source-id` | Restore a soft-deleted page (clear deleted_at) and re-create its markdown file on disk (the counterpart to delete_page removing it; the result write_through field reports the outcome). |
 | `gbrain retain-skill-revision` | `--hours`, `--name`, `--pack-id`, `--revision`, `--source-id`, `--source-incarnation` | Pin an exact shared-skill revision for up to 24 hours under a bounded operator quota. |
 | `gbrain retrieval-upgrade` | — | Run `gbrain retrieval-upgrade --help`. |
-| `gbrain revert` | `--expected-revision`, `--force`, `--reason`, `--request-id`, `--slug`, `--source-id`, `--version-id` | Restore a page to an earlier version from its history (a new revision; history is kept). |
+| `gbrain revert` | `--expected-absent`, `--expected-content-hash`, `--expected-page-id`, `--expected-revision`, `--force`, `--reason`, `--request-id`, `--slug`, `--source-id`, `--version-id` | Restore a page to an earlier version from its history (a new revision; history is kept). |
 | `gbrain routing-eval` | — | Run `gbrain routing-eval --help`. |
 | `gbrain rules` | — | Subcommands: list, show, approve, check — Standing rules your agents load (also retire) |
 
@@ -368,7 +371,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 
 | Command | Flags | Summary |
 | --- | --- | --- |
-| `gbrain tag` | `--expected-revision`, `--force`, `--request-id`, `--slug`, `--tag` | Add one tag to a page (idempotent). |
+| `gbrain tag` | `--expected-revision`, `--force`, `--request-id`, `--slug`, `--source`, `--source-id`, `--tag` | Add one tag to a page (idempotent). |
 | `gbrain tags` | `--slug` | List the tags on one page. |
 | `gbrain takes` | — | Run `gbrain takes --help`. |
 | `gbrain takes-calibration` | `--bucket-size`, `--holder` | Calibration curve: resolved correct/incorrect bets binned by stated weight; observed vs predicted per bucket. |
@@ -379,6 +382,8 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | `gbrain think` | — | Multi-hop cited synthesis across pages + takes + graph |
 | `gbrain timeline` | `--after`, `--before`, `--limit`, `--min-trust`, `--since`, `--slug`, `--source-id`, `--source-ids`, `--until` | Get timeline entries for a page, optionally filtered by date window. |
 | `gbrain timeline-add` | `--date`, `--detail`, `--expected-revision`, `--force`, `--request-id`, `--slug`, `--source`, `--summary` | Append a dated timeline entry (replays no-op; Timeline section needs no call). |
+| `gbrain timeline-apply` | `--days`, `--dry-run` | Materialize the temporal findings from the most recent `gbrain eval suspected-contradictions` probe run as timeline entries. |
+| `gbrain timeline-baseline` | — | Backfill a creation-date "Page created" baseline timeline entry for every entity page (person/company) that has no timeline yet. |
 | `gbrain transcripts` | — | v0.46: import agent session logs + chat exports (local-only) |
 | `gbrain trust` | — | Run `gbrain trust --help`. |
 
@@ -386,8 +391,8 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 
 | Command | Flags | Summary |
 | --- | --- | --- |
-| `gbrain unlink` | `--from`, `--link-source`, `--link-type`, `--request-id`, `--to` | Remove a link between two pages (optionally only one link_type or link_source). |
-| `gbrain untag` | `--expected-revision`, `--force`, `--request-id`, `--slug`, `--tag` | Remove one tag from a page. |
+| `gbrain unlink` | `--from`, `--link-source`, `--link-type`, `--request-id`, `--source`, `--source-id`, `--to` | Remove a link between two pages (optionally only one link_type or link_source). |
+| `gbrain untag` | `--expected-revision`, `--force`, `--request-id`, `--slug`, `--source`, `--source-id`, `--tag` | Remove one tag from a page. |
 | `gbrain upgrade` | — | Self-update |
 | `gbrain usage` | — | Box-local multi-harness usage, spend, and prompt-cache ledger (~/.gbrain/usage.sqlite) |
 
@@ -518,12 +523,12 @@ All 580 contracted configuration keys grouped by namespace (read/write via `gbra
 
 ## Exit codes
 
-Summary of all 1004 registered error codes in [`docs/contracts/public-surface.json`](contracts/public-surface.json). See [error codes guide](guides/error-codes.md) and [error codes catalog](reference/error-codes-catalog.md) for per-code recovery guidance.
+Summary of all 1012 registered error codes in [`docs/contracts/public-surface.json`](contracts/public-surface.json). See [error codes guide](guides/error-codes.md) and [error codes catalog](reference/error-codes-catalog.md) for per-code recovery guidance.
 
 | Exit code | Count | Registered codes |
 | ---: | ---: | --- |
 | 0 | 3 | `maintenance_disabled`, `maintenance_owned_by_autopilot`, `maintenance_owned_by_serve` |
-| 1 | 923 | `absent_from_worktree`, `access_command_failed`, `access_denied_test_user`, `access_env_missing`, `access_identity_unavailable`, +918 more |
+| 1 | 931 | `absent_from_worktree`, `access_command_failed`, `access_denied_test_user`, `access_env_missing`, `access_identity_unavailable`, +926 more |
 | 2 | 36 | `creds_already_exists`, `creds_env_missing`, `creds_input_invalid`, `creds_secret_empty`, `creds_stdin_tty`, +31 more |
 | 3 | 21 | `access_labelled_only_owner`, `bulk_purge_aborted`, `confirmation_required`, `downgrade_blocked_deferred_writes`, `enforced_member_refused`, +16 more |
 | 4 | 1 | `push_unconfirmed` |

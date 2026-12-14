@@ -24,6 +24,7 @@ const load_facts = () => import('./ops/facts.ts') as Promise<Record<string, unkn
 const load_feedback = () => import('./ops/feedback.ts') as Promise<Record<string, unknown>>;
 const load_files = () => import('./ops/files.ts') as Promise<Record<string, unknown>>;
 const load_find_pages = () => import('./ops/find-pages.ts') as Promise<Record<string, unknown>>;
+const load_governed_writes = () => import('./ops/governed-writes.ts') as Promise<Record<string, unknown>>;
 const load_graph_rank = () => import('./ops/graph-rank.ts') as Promise<Record<string, unknown>>;
 const load_household = () => import('./ops/household.ts') as Promise<Record<string, unknown>>;
 const load_image = () => import('./ops/image.ts') as Promise<Record<string, unknown>>;
@@ -87,6 +88,9 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "capture": [load_pages, "pagesOperations"],
   "fetch": [load_pages, "pagesOperations"],
   "find_pages": [load_find_pages, "findPagesOperations"],
+  "propose_page_write": [load_governed_writes, "governedWriteOperations"],
+  "confirm_page_write": [load_governed_writes, "governedWriteOperations"],
+  "cancel_page_write": [load_governed_writes, "governedWriteOperations"],
   "edit_page": [load_page_edit, "pageEditOperations"],
   "append_page": [load_page_append, "pageAppendOperations"],
   "put_pages": [load_page_batch, "pageBatchOperations"],
@@ -119,6 +123,8 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "list_link_sources": [load_links, "linksOperations"],
   "traverse_graph": [load_links, "linksOperations"],
   "wanted_pages": [load_links, "linksOperations"],
+  "apply_timeline_baseline": [load_timeline, "timelineOperations"],
+  "apply_timeline_from_contradictions": [load_timeline, "timelineOperations"],
   "add_timeline_entry": [load_timeline, "timelineOperations"],
   "get_timeline": [load_timeline, "timelineOperations"],
   "find_conflicts": [load_views, "viewsOperations"],

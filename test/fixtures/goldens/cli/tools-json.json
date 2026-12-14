@@ -2,8 +2,8 @@
   "golden": {
     "exitCode": 0,
     "stderr": "",
-    "stdoutBytes": 352361,
-    "stdoutSha256": "ff63fbfbb0c43894236b966485dd21af991b9db163bd9dfa789ce4d8c637dd6e",
+    "stdoutBytes": 366345,
+    "stdoutSha256": "08e8aa866d8fc90bd5629febdcbccf1ac1c7d37cd0b5b14c8e790052ee54276a",
     "toolNames": [
       "remember",
       "entity",
@@ -18,6 +18,9 @@
       "capture",
       "fetch",
       "find_pages",
+      "propose_page_write",
+      "confirm_page_write",
+      "cancel_page_write",
       "edit_page",
       "append_page",
       "put_pages",
@@ -50,6 +53,8 @@
       "list_link_sources",
       "traverse_graph",
       "wanted_pages",
+      "apply_timeline_baseline",
+      "apply_timeline_from_contradictions",
       "add_timeline_entry",
       "get_timeline",
       "find_conflicts",
@@ -251,6 +256,9 @@
           "claim_value": "number?",
           "content_origin": "string?",
           "entity": "string?",
+          "expected_absent": "boolean?",
+          "expected_content_hash": "string?",
+          "expected_page_id": "number?",
           "expected_revision": "string?",
           "facet": "string?",
           "fact": "string?",
@@ -298,6 +306,18 @@
             "entity": {
               "description": "Name or slug.",
               "type": "string"
+            },
+            "expected_absent": {
+              "description": "Require the page to remain absent since preview; conflicts if another writer created it.",
+              "type": "boolean"
+            },
+            "expected_content_hash": {
+              "description": "SHA-256 content hash observed in the specified source. Atomic conditional write.",
+              "type": "string"
+            },
+            "expected_page_id": {
+              "description": "Exact page id observed with expected_content_hash.",
+              "type": "number"
             },
             "expected_revision": {
               "description": "Revision read; omit to create.",
@@ -525,6 +545,7 @@
           "grep": "string?",
           "include_content": "boolean?",
           "include_deleted": "boolean?",
+          "include_layers": "boolean?",
           "include_quarantined": "boolean?",
           "include_timeline_entries": "boolean?",
           "known_as_of": "string?",
@@ -532,8 +553,10 @@
           "max_bytes": "number?",
           "min_trust": "string?",
           "outline_from": "number?",
+          "page_id": "number?",
           "section": "string?",
-          "slug": "string",
+          "slug": "string?",
+          "source": "string?",
           "source_id": "string?",
           "view": "string?"
         },
@@ -612,6 +635,10 @@
               "description": "Soft-deleted too.",
               "type": "boolean"
             },
+            "include_layers": {
+              "description": "Read every authorized layer of this exact slug.",
+              "type": "boolean"
+            },
             "include_quarantined": {
               "description": "Admin: quarantined body.",
               "type": "boolean"
@@ -661,12 +688,20 @@
               "description": "Outline next_from_index.",
               "type": "number"
             },
+            "page_id": {
+              "description": "Exact page identity within the read grant.",
+              "type": "number"
+            },
             "section": {
               "description": "Heading section (first match), with heading_path and edit_target.",
               "type": "string"
             },
             "slug": {
-              "description": "Page slug.",
+              "description": "Slug, or use page_id.",
+              "type": "string"
+            },
+            "source": {
+              "description": "Alias for source_id.",
               "type": "string"
             },
             "source_id": {
@@ -682,9 +717,7 @@
               "type": "string"
             }
           },
-          "required": [
-            "slug"
-          ],
+          "required": [],
           "type": "object"
         },
         "scope": "read"
@@ -698,9 +731,17 @@
         "parameters": {
           "allow_empty": "boolean?",
           "allow_shrink": "boolean?",
+          "allowed_subject_ids": "array?",
           "content": "string",
           "content_origin": "string?",
+          "document_acl_generation": "number?",
+          "document_id": "string?",
+          "document_version_hash": "string?",
+          "document_version_sequence": "number?",
           "drop_timeline": "boolean?",
+          "expected_absent": "boolean?",
+          "expected_content_hash": "string?",
+          "expected_page_id": "number?",
           "expected_revision": "string?",
           "force": "boolean?",
           "ingested_via": "string?",
@@ -708,6 +749,7 @@
           "refuse_lowering": "boolean?",
           "request_id": "string?",
           "slug": "string",
+          "source": "string?",
           "source_id": "string?",
           "source_kind": "string?",
           "source_uri": "string?",
@@ -724,6 +766,13 @@
               "description": "Allow content under half a >256 KB page. To add text use append_page, not a re-put; a page over one request goes by begin_page_upload.",
               "type": "boolean"
             },
+            "allowed_subject_ids": {
+              "description": "Page ACL subjects.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "content": {
               "description": "Complete markdown (get_page include_content:true).",
               "type": "string"
@@ -737,9 +786,37 @@
               ],
               "type": "string"
             },
+            "document_acl_generation": {
+              "description": "Nonnegative ACL generation within the document version.",
+              "type": "number"
+            },
+            "document_id": {
+              "description": "Versioned document identity.",
+              "type": "string"
+            },
+            "document_version_hash": {
+              "description": "Document version SHA-256.",
+              "type": "string"
+            },
+            "document_version_sequence": {
+              "description": "Monotonic document version.",
+              "type": "number"
+            },
             "drop_timeline": {
               "description": "No Timeline in content: delete its entries.",
               "type": "boolean"
+            },
+            "expected_absent": {
+              "description": "Require the page to remain absent since preview; conflicts if another writer created it.",
+              "type": "boolean"
+            },
+            "expected_content_hash": {
+              "description": "SHA-256 content hash observed in the specified source. Atomic conditional write.",
+              "type": "string"
+            },
+            "expected_page_id": {
+              "description": "Exact page id observed with expected_content_hash.",
+              "type": "number"
             },
             "expected_revision": {
               "description": "Revision read; omit to create.",
@@ -769,6 +846,10 @@
               "description": "Page slug.",
               "type": "string"
             },
+            "source": {
+              "description": "Source alias; must be within the write grant.",
+              "type": "string"
+            },
             "source_id": {
               "description": "Write source.",
               "type": "string"
@@ -795,18 +876,26 @@
         "scope": "write"
       },
       {
-        "description": "Soft-delete a page and remove its markdown file from the source working tree (the source local_path, or sync.repo_path when the source has none). File removal is skipped when sync.write_through is off; the committed receipt reports the persistence mode and write_through outcome. Read the page revision first and pass expected_revision; retain request_id for replay. The row is hidden from search and from get_page/list_pages, but is recoverable via restore_page within 72h, which re-creates the file. The autopilot purge phase hard-deletes after the recovery window. Pass include_deleted: true to get_page to verify the soft-delete landed. A page whose file another live page of the source records is hidden without touching that file (receipt write_through.skipped: shared_origin): the file and the surviving page remain, nothing is erased, and the warning names gbrain repair file-drift --prefer file, which imports the file's current content into the surviving page (sync holds that page file_drift rather than overwrite it). purge: true is trusted-local CLI only and removes the row, chunks, links and raw data immediately after its recorded markdown artifact is removed. Purge uses the same revision, request_id and recovery protocol, including for existing tombstones. A removal failure preserves the prior row and never reports purge success; repair the artifact and submit a new request_id. A purge of a page whose file is shared refuses and names the soft delete. A committed purge warns that git history, synced copies, exports and derived rows may retain content; rotate exposed credentials. Before the row is removed, pages that are private only through this page get their own visibility: private; a purge that cannot label them soft-deletes the page instead and returns purge_held (doctor derived_origin_parked).",
+        "description": "Soft-delete a page and remove its markdown file from the source working tree (the source local_path, or sync.repo_path when the source has none). File removal is skipped when sync.write_through is off; the committed receipt reports the persistence mode and write_through outcome. Read the page revision first and pass expected_revision; retain request_id for replay. The row is hidden from search and from get_page/list_pages, but is recoverable via restore_page within 72h, which re-creates the file. The autopilot purge phase hard-deletes after the recovery window. Pass include_deleted: true to get_page to verify the soft-delete landed. A page whose file another live page of the source records is hidden without touching that file (receipt write_through.skipped: shared_origin): the file and the surviving page remain, nothing is erased, and the warning names gbrain repair file-drift --prefer file, which imports the file's current content into the surviving page (sync holds that page file_drift rather than overwrite it). purge: true is trusted-local CLI only and removes the row, chunks, links and raw data immediately after its recorded markdown artifact is removed. Purge uses the same revision, request_id and recovery protocol, including for existing tombstones. A removal failure preserves the prior row and never reports purge success; repair the artifact and submit a new request_id. A purge of a page whose file is shared refuses and names the soft delete. A committed purge warns that git history, synced copies, exports and derived rows may retain content; rotate exposed credentials. Before the row is removed, pages that are private only through this page get their own visibility: private; a purge that cannot label them soft-deletes the page instead and returns purge_held (doctor derived_origin_parked). A trusted local writer can retire a versioned document using its document identity, version, hash and ACL generation with expected_absent or expected_revision. A committed retirement blocks that version even after the page is purged.",
         "idempotent": true,
         "local_only": false,
         "mutating": true,
         "name": "delete_page",
         "parameters": {
           "approval_id": "string?",
+          "document_acl_generation": "number?",
+          "document_id": "string?",
+          "document_version_hash": "string?",
+          "document_version_sequence": "number?",
+          "expected_absent": "boolean?",
+          "expected_content_hash": "string?",
+          "expected_page_id": "number?",
           "expected_revision": "string?",
           "force": "boolean?",
           "purge": "boolean?",
           "request_id": "string?",
           "slug": "string",
+          "source": "string?",
           "source_id": "string?"
         },
         "required_scopes": [],
@@ -815,6 +904,34 @@
             "approval_id": {
               "description": "After policy_approval_required and the owner's approval: the approval id, on the same call.",
               "type": "string"
+            },
+            "document_acl_generation": {
+              "description": "Nonnegative ACL generation within the document version.",
+              "type": "number"
+            },
+            "document_id": {
+              "description": "Versioned document identity.",
+              "type": "string"
+            },
+            "document_version_hash": {
+              "description": "Document version SHA-256.",
+              "type": "string"
+            },
+            "document_version_sequence": {
+              "description": "Monotonic document version.",
+              "type": "number"
+            },
+            "expected_absent": {
+              "description": "Require the page to remain absent since preview; conflicts if another writer created it.",
+              "type": "boolean"
+            },
+            "expected_content_hash": {
+              "description": "SHA-256 content hash observed in the specified source. Atomic conditional write.",
+              "type": "string"
+            },
+            "expected_page_id": {
+              "description": "Exact page id observed with expected_content_hash.",
+              "type": "number"
             },
             "expected_revision": {
               "description": "Revision read; required unless force.",
@@ -834,6 +951,10 @@
             },
             "slug": {
               "description": "Slug of the page to soft-delete, e.g. 'people/alice-example'.",
+              "type": "string"
+            },
+            "source": {
+              "description": "Alias for source_id; must be within the write grant.",
               "type": "string"
             },
             "source_id": {
@@ -942,10 +1063,14 @@
         "name": "restore_page",
         "parameters": {
           "detach": "boolean?",
+          "expected_absent": "boolean?",
+          "expected_content_hash": "string?",
+          "expected_page_id": "number?",
           "expected_revision": "string?",
           "force": "boolean?",
           "request_id": "string?",
           "slug": "string",
+          "source": "string?",
           "source_id": "string?"
         },
         "required_scopes": [],
@@ -954,6 +1079,18 @@
             "detach": {
               "description": "Restore a page whose recorded canonical file is gone from the checkout as a database-only page: it forgets the file, so sync never deletes it again. Only accepted when a plain restore refuses with canonical_file_absent, or for a page under a declared storage.db_only dir whose recorded file left the checkout; ask the user first.",
               "type": "boolean"
+            },
+            "expected_absent": {
+              "description": "Require the page to remain absent since preview; conflicts if another writer created it.",
+              "type": "boolean"
+            },
+            "expected_content_hash": {
+              "description": "SHA-256 content hash observed in the specified source. Atomic conditional write.",
+              "type": "string"
+            },
+            "expected_page_id": {
+              "description": "Exact page id observed with expected_content_hash.",
+              "type": "number"
             },
             "expected_revision": {
               "description": "Revision read; omit to create.",
@@ -969,6 +1106,10 @@
             },
             "slug": {
               "description": "Slug of the soft-deleted page to restore, e.g. 'people/alice-example'.",
+              "type": "string"
+            },
+            "source": {
+              "description": "Alias for source_id; must be within the write grant.",
               "type": "string"
             },
             "source_id": {
@@ -1025,6 +1166,9 @@
           "content": "string",
           "content_origin": "string?",
           "depth": "string?",
+          "expected_absent": "boolean?",
+          "expected_content_hash": "string?",
+          "expected_page_id": "number?",
           "expected_revision": "string?",
           "force": "boolean?",
           "ingested_via": "string?",
@@ -1059,6 +1203,18 @@
             "depth": {
               "description": "Event depth page to link.",
               "type": "string"
+            },
+            "expected_absent": {
+              "description": "Require the page to remain absent since preview; conflicts if another writer created it.",
+              "type": "boolean"
+            },
+            "expected_content_hash": {
+              "description": "SHA-256 content hash observed in the specified source. Atomic conditional write.",
+              "type": "string"
+            },
+            "expected_page_id": {
+              "description": "Exact page id observed with expected_content_hash.",
+              "type": "number"
             },
             "expected_revision": {
               "description": "Revision read; omit to create.",
@@ -1212,6 +1368,117 @@
           "type": "object"
         },
         "scope": "read"
+      },
+      {
+        "description": "Create a durable, expiring preview for a native knowledge page write. This never writes the page; call confirm_page_write with the returned proposal_id to apply the exact slug/source/content/hash payload.",
+        "idempotent": false,
+        "local_only": false,
+        "mutating": true,
+        "name": "propose_page_write",
+        "parameters": {
+          "allowed_subject_ids": "array?",
+          "content": "string",
+          "document_acl_generation": "number?",
+          "document_id": "string?",
+          "document_version_hash": "string?",
+          "document_version_sequence": "number?",
+          "slug": "string",
+          "source": "string?"
+        },
+        "required_scopes": [],
+        "schema": {
+          "properties": {
+            "allowed_subject_ids": {
+              "description": "Optional page ACL to pass unchanged to the confirmed write.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "content": {
+              "description": "Exact markdown content to preview and later write.",
+              "type": "string"
+            },
+            "document_acl_generation": {
+              "description": "Optional nonnegative ACL generation within the Platform document version.",
+              "type": "number"
+            },
+            "document_id": {
+              "description": "Optional Platform document fence; must be supplied with version sequence and hash.",
+              "type": "string"
+            },
+            "document_version_hash": {
+              "description": "Optional Platform document version hash.",
+              "type": "string"
+            },
+            "document_version_sequence": {
+              "description": "Optional Platform document version sequence.",
+              "type": "number"
+            },
+            "slug": {
+              "description": "Page slug to write after confirmation.",
+              "type": "string"
+            },
+            "source": {
+              "description": "Target source/sala. Must be the authenticated actor's source_id or federated_write grant.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "slug",
+            "content"
+          ],
+          "type": "object"
+        },
+        "scope": "write"
+      },
+      {
+        "description": "Confirm one durable native-knowledge write proposal. The same authenticated actor may repeat this call safely: a confirmed proposal returns its prior confirmation without rewriting the page.",
+        "idempotent": true,
+        "local_only": false,
+        "mutating": true,
+        "name": "confirm_page_write",
+        "parameters": {
+          "proposal_id": "string"
+        },
+        "required_scopes": [],
+        "schema": {
+          "properties": {
+            "proposal_id": {
+              "description": "Proposal id returned by propose_page_write.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "proposal_id"
+          ],
+          "type": "object"
+        },
+        "scope": "write"
+      },
+      {
+        "description": "Cancel a pending native-knowledge page write proposal. Cancellation is actor-bound and never writes the proposed page.",
+        "idempotent": true,
+        "local_only": false,
+        "mutating": true,
+        "name": "cancel_page_write",
+        "parameters": {
+          "proposal_id": "string"
+        },
+        "required_scopes": [],
+        "schema": {
+          "properties": {
+            "proposal_id": {
+              "description": "Proposal id returned by propose_page_write.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "proposal_id"
+          ],
+          "type": "object"
+        },
+        "scope": "write"
       },
       {
         "description": "Partial edit: prefer this over put_page for small changes. Pass edits (each old_text matches exactly once, all or none) or section. expected_revision: from get_page. Stale: revision_conflict.",
@@ -2540,6 +2807,8 @@
           "force": "boolean?",
           "request_id": "string?",
           "slug": "string",
+          "source": "string?",
+          "source_id": "string?",
           "tag": "string"
         },
         "required_scopes": [],
@@ -2559,6 +2828,14 @@
             },
             "slug": {
               "description": "Slug of the page to tag, e.g. 'people/alice-example'.",
+              "type": "string"
+            },
+            "source": {
+              "description": "Alias for source_id.",
+              "type": "string"
+            },
+            "source_id": {
+              "description": "Write source within the current grant.",
               "type": "string"
             },
             "tag": {
@@ -2585,6 +2862,8 @@
           "force": "boolean?",
           "request_id": "string?",
           "slug": "string",
+          "source": "string?",
+          "source_id": "string?",
           "tag": "string"
         },
         "required_scopes": [],
@@ -2604,6 +2883,14 @@
             },
             "slug": {
               "description": "Slug of the page to untag.",
+              "type": "string"
+            },
+            "source": {
+              "description": "Alias for source_id.",
+              "type": "string"
+            },
+            "source_id": {
+              "description": "Write source within the current grant.",
               "type": "string"
             },
             "tag": {
@@ -2655,6 +2942,8 @@
           "link_source": "string?",
           "link_type": "string?",
           "request_id": "string?",
+          "source": "string?",
+          "source_id": "string?",
           "to": "string",
           "valid_from": "string?",
           "valid_until": "string?"
@@ -2680,6 +2969,14 @@
             },
             "request_id": {
               "description": "Reuse only to retry.",
+              "type": "string"
+            },
+            "source": {
+              "description": "Alias for source_id.",
+              "type": "string"
+            },
+            "source_id": {
+              "description": "Write source for both endpoints, within the current grant.",
               "type": "string"
             },
             "to": {
@@ -2714,6 +3011,8 @@
           "link_source": "string?",
           "link_type": "string?",
           "request_id": "string?",
+          "source": "string?",
+          "source_id": "string?",
           "to": "string"
         },
         "required_scopes": [],
@@ -2733,6 +3032,14 @@
             },
             "request_id": {
               "description": "Reuse only to retry.",
+              "type": "string"
+            },
+            "source": {
+              "description": "Alias for source_id.",
+              "type": "string"
+            },
+            "source_id": {
+              "description": "Write source for both endpoints, within the current grant.",
               "type": "string"
             },
             "to": {
@@ -2762,7 +3069,8 @@
           "during": "string?",
           "limit": "number?",
           "link_type": "string?",
-          "slug": "string",
+          "page_id": "number?",
+          "slug": "string?",
           "source_id": "string?",
           "status": "string?"
         },
@@ -2797,6 +3105,10 @@
               "description": "Only this type.",
               "type": "string"
             },
+            "page_id": {
+              "description": "Exact authorized root page id; alternative to slug.",
+              "type": "number"
+            },
             "slug": {
               "description": "Slug of the page whose outgoing links to list.",
               "type": "string"
@@ -2815,9 +3127,7 @@
               "type": "string"
             }
           },
-          "required": [
-            "slug"
-          ],
+          "required": [],
           "type": "object"
         },
         "scope": "read"
@@ -2835,7 +3145,8 @@
           "cursor": "string?",
           "group": "string?",
           "limit": "number?",
-          "slug": "string",
+          "page_id": "number?",
+          "slug": "string?",
           "source_id": "string?",
           "status": "string?",
           "type": "string?"
@@ -2870,6 +3181,10 @@
               "description": "≤5000",
               "type": "number"
             },
+            "page_id": {
+              "description": "Exact authorized root page id; alternative to slug.",
+              "type": "number"
+            },
             "slug": {
               "description": "Page slug.",
               "type": "string"
@@ -2891,9 +3206,7 @@
               "type": "string"
             }
           },
-          "required": [
-            "slug"
-          ],
+          "required": [],
           "type": "object"
         },
         "scope": "read"
@@ -2925,7 +3238,8 @@
           "direction": "string?",
           "hops": "array?",
           "link_type": "string?",
-          "slug": "string",
+          "page_id": "number?",
+          "slug": "string?",
           "source_id": "string?"
         },
         "required_scopes": [],
@@ -2969,6 +3283,10 @@
               "description": "Only this link type.",
               "type": "string"
             },
+            "page_id": {
+              "description": "Exact authorized root page id; alternative to slug.",
+              "type": "number"
+            },
             "slug": {
               "description": "Start page slug.",
               "type": "string"
@@ -2978,9 +3296,7 @@
               "type": "string"
             }
           },
-          "required": [
-            "slug"
-          ],
+          "required": [],
           "type": "object"
         },
         "scope": "read"
@@ -3021,6 +3337,48 @@
           "type": "object"
         },
         "scope": "read"
+      },
+      {
+        "description": "Backfill a creation-date \"Page created\" baseline timeline entry for every entity page (person/company) that has no timeline yet. Idempotent; lifts timeline_coverage without fabricating content. Synthetic entries carry source=\"baseline\" so they stay distinguishable from substantive ones. Run after a sync/import or on a schedule.",
+        "idempotent": true,
+        "local_only": true,
+        "mutating": true,
+        "name": "apply_timeline_baseline",
+        "parameters": {},
+        "required_scopes": [],
+        "schema": {
+          "properties": {},
+          "required": [],
+          "type": "object"
+        },
+        "scope": "write"
+      },
+      {
+        "description": "Materialize the temporal findings from the most recent `gbrain eval suspected-contradictions` probe run as timeline entries. For each temporal_evolution / temporal_supersession finding it writes one idempotent row onto the later-dated (current-state) page, dated at the change point. This is the writer the probe's `log_timeline_change` resolution hints point at. Use when the user asks to 'record the temporal changes in the timeline', 'apply the contradiction probe's timeline suggestions', or wants to raise timeline coverage from detected evolutions. Idempotent: re-runs are no-ops via the (page_id, date, summary, source) dedup key. Reads the cached run row — does NOT trigger a new probe. Returns {run_id, ran_at, considered, skipped_no_date, skipped_no_slug, created, entries, no_run, dry_run}.",
+        "idempotent": true,
+        "local_only": false,
+        "mutating": true,
+        "name": "apply_timeline_from_contradictions",
+        "parameters": {
+          "days": "number?",
+          "dry_run": "boolean?"
+        },
+        "required_scopes": [],
+        "schema": {
+          "properties": {
+            "days": {
+              "description": "Look back N days for the latest probe run. Default 30.",
+              "type": "number"
+            },
+            "dry_run": {
+              "description": "Build entries and report counts without writing.",
+              "type": "boolean"
+            }
+          },
+          "required": [],
+          "type": "object"
+        },
+        "scope": "write"
       },
       {
         "description": "Append a dated timeline entry (replays no-op; Timeline section needs no call). To change or remove, edit its bullet via edit_page with expected_revision.",
@@ -3387,6 +3745,9 @@
         "mutating": true,
         "name": "revert_version",
         "parameters": {
+          "expected_absent": "boolean?",
+          "expected_content_hash": "string?",
+          "expected_page_id": "number?",
           "expected_revision": "string?",
           "force": "boolean?",
           "reason": "string?",
@@ -3398,6 +3759,18 @@
         "required_scopes": [],
         "schema": {
           "properties": {
+            "expected_absent": {
+              "description": "Require the page to remain absent since preview; conflicts if another writer created it.",
+              "type": "boolean"
+            },
+            "expected_content_hash": {
+              "description": "SHA-256 content hash observed in the specified source. Atomic conditional write.",
+              "type": "string"
+            },
+            "expected_page_id": {
+              "description": "Exact page id observed with expected_content_hash.",
+              "type": "number"
+            },
             "expected_revision": {
               "description": "Revision read; omit to create.",
               "type": "string"
@@ -4352,7 +4725,8 @@
         "parameters": {
           "data": "object",
           "slug": "string",
-          "source": "string"
+          "source": "string",
+          "write_source": "string?"
         },
         "required_scopes": [],
         "schema": {
@@ -4367,6 +4741,10 @@
             },
             "source": {
               "description": "Data source (e.g., crustdata, happenstance)",
+              "type": "string"
+            },
+            "write_source": {
+              "description": "Target room within the write grant; distinct from the data provider source.",
               "type": "string"
             }
           },

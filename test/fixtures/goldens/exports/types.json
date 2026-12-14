@@ -19,6 +19,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "lookback_days?: number | undefined",
           "minTrust?: \"user_confirmed\" | \"operator_curated\" | \"tool_observed\" | \"agent_written\" | \"unknown\" | \"external_untrusted\" | undefined",
@@ -83,6 +84,7 @@
           "applyDecideSweepDeferred: (sourceId: string, op: SweepDeferredOp) => Promise<number>",
           "applyIdentityDecisions: (input: ApplyIdentityDecisionsInput) => Promise<ApplyIdentityDecisionsResult>",
           "applyRetrievalRatings: (args: RetrievalRatingBatch) => Promise<AppliedRatingRow[]>",
+          "applyTimelineBaseline: (opts?: { sourceId?: string; }) => Promise<{ created: number; }>",
           "applyTransactionSettings: (names: readonly string[], values: readonly string[]) => Promise<void>",
           "approveAccessPolicyRevision: (sourceId: string, revision: number, actor: string) => Promise<void>",
           "archiveSource: (sourceId: string, ttlHours: number) => Promise<ArchivedSourceRow | null>",
@@ -234,7 +236,7 @@
           "detachFenceFactRows: (ids: readonly number[]) => Promise<void>",
           "detachFenceRowFacts: (sourceId: string, slug: string, rowNum: number) => Promise<number[]>",
           "disconnect: () => Promise<void>",
-          "discoverOntologyDimensions: (opts?: { sourceId?: string; sourceIds?: string[]; }) => Promise<OntologyDimensionStat[]>",
+          "discoverOntologyDimensions: (opts?: PageReadScope & { visibility?: OntologyReadOpts[\"visibility\"]; }) => Promise<OntologyDimensionStat[]>",
           "edgeValidityCounts: (opts: { sourceIds?: readonly string[]; staleLimit: number; }) => Promise<EdgeValidityCounts | null>",
           "endBeliefLifetime: (lifetime: string) => Promise<void>",
           "endWakeWatches: (spec: EndWakeWatches) => Promise<EndedWakeWatch[]>",
@@ -263,7 +265,7 @@
           "failEffectRow: (claim: EffectClaimRef & { reason: string; }) => Promise<void>",
           "filterUnarchivedSourceIds: (ids: readonly string[]) => Promise<string[]>",
           "findAnomalies: (opts: AnomaliesOpts) => Promise<AnomalyResult[]>",
-          "findByTitleFuzzy: (name: string, dirPrefix?: string, minSimilarity?: number, sourceId?: string) => Promise<{ slug: string; similarity: number; } | null>",
+          "findByTitleFuzzy: (name: string, dirPrefix?: string, minSimilarity?: number, sourceId?: string, readScope?: PageReadScope) => Promise<{ slug: string; similarity: number; } | null>",
           "findCandidateDuplicates: (source_id: string, entitySlug: string, factText: string, opts?: { k?: number; embedding?: Float32Array; embeddingModel?: string | null; arm?: \"keyword\"; attributedTo?: FactAttribution | null; excludeMemberPages?: boolean; onlyPage?: string; }) => Promise<FactRow[]>",
           "findDuplicatePage?: ((sourceId: string, opts: { hash: string; frontmatterId?: string | null; excludeSlug?: string; }) => Promise<{ slug: string; id: number; } | null>) | undefined",
           "findDuplicatePages?: ((sourceId: string, inputs: ReadonlyArray<{ hash: string; frontmatterId?: string | null; excludeSlug?: string; }>) => Promise<Array<{ slug: string; id: number; } | null>>) | undefined",
@@ -316,6 +318,8 @@
           "getOnThisDay: (opts?: PageReadScope & { date?: string; limit?: number; }) => Promise<ChronicleTimelineRow[]>",
           "getOntology: (entitySlug: string, opts?: OntologyReadOpts) => Promise<OntologyValue[]>",
           "getPage: (slug: string, opts?: GetPageOpts) => Promise<Page | null>",
+          "getPageById: (pageId: number, opts?: GetPageOpts) => Promise<Page | null>",
+          "getPageLayers: (slug: string, opts?: PageReferenceOpts & { includeDeleted?: boolean; }) => Promise<Page[]>",
           "getPageSealState: (pageId: number) => Promise<{ chunker_version: number | null; } | null>",
           "getPageTimestamps: (slugs: string[]) => Promise<Map<string, Date>>",
           "getRawData: (slug: string, source?: string, opts?: PageReadScope & { includeDeleted?: boolean; }) => Promise<RawData[]>",
@@ -326,7 +330,7 @@
           "getSource: (sourceId: string, opts?: { timeoutMs?: number; }) => Promise<SourceDetailRow | null>",
           "getSourceStrictness: (sourceId: string) => Promise<boolean>",
           "getStats: (opts?: { sourceId?: string; sourceIds?: string[]; }) => Promise<BrainStats>",
-          "getTags: (slug: string, opts?: { sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; liveOnly?: boolean; }) => Promise<string[]>",
+          "getTags: (slug: string, opts?: { sourceId?: string; sourceIds?: string[]; aclSubjectIds?: string[]; excludePrivate?: boolean; liveOnly?: boolean; }) => Promise<string[]>",
           "getTakeEmbeddings: (ids: number[]) => Promise<Map<number, Float32Array>>",
           "getTimeline: (slug: string, opts?: TimelineOpts) => Promise<TimelineEntry[]>",
           "getTimelineForDate: (date: string, opts?: ChronicleTimelineOpts) => Promise<ChronicleTimelineRow[]>",
@@ -526,7 +530,7 @@
           "listKnownNames: (opts: KnownNamesStatementOpts) => Promise<KnownNamesRow[]>",
           "listLexicalContestCandidates: (opts: { sourceId: string; entitySlug: string; kind: string; visibility: string; pageSlug?: string; writer: TrustTier; }) => Promise<Array<{ id: number; fact: string; trust_tier: string; }>>",
           "listLifetimeClaimEvents: (sourceId: string, lifetimes: readonly string[], after: number) => Promise<Array<{ id: number; claim: string | null; claim_fp: string | null; }>>",
-          "listLinkSources: (opts?: { sourceId?: string; sourceIds?: string[]; }) => Promise<{ link_source: string | null; count: number; }[]>",
+          "listLinkSources: (opts?: PageReadScope) => Promise<{ link_source: string | null; count: number; }[]>",
           "listLiveChunksByIds: (ids: number[], policy: PageReadPolicy, floor: TrustTier | undefined) => Promise<LiveChunkRow[]>",
           "listLiveEmbedSegments: (pageId: number) => Promise<LiveEmbedSegmentRow[]>",
           "listLiveFencePageIds: (pageIds: readonly number[]) => Promise<number[]>",
@@ -637,7 +641,7 @@
           "listStoredTimelineRows: (sourceId: string, slug: string) => Promise<StoredTimelineRow[]>",
           "listStoredTimelineRowsOrdered: (pageId: number) => Promise<OwnTimelineRow[]>",
           "listStuckActiveJobsByName: () => Promise<Array<{ name: string; n: number; }>>",
-          "listSupersessions: (source_id: string, opts?: { since?: Date; limit?: number; visibility?: FactVisibility[]; eligibility?: FactListOpts[\"eligibility\"]; excludePrivate?: boolean; }) => Promise<FactRow[]>",
+          "listSupersessions: (source_id: string, opts?: { since?: Date; limit?: number; visibility?: FactVisibility[]; eligibility?: FactListOpts[\"eligibility\"]; excludePrivate?: boolean; aclSubjectIds?: string[]; }) => Promise<FactRow[]>",
           "listSynopsisSourceIds: () => Promise<string[]>",
           "listTakeIdsLeavingFence: (pageId: number, fence: TakesLeavingFence) => Promise<number[]>",
           "listTakeRowsForPage: (pageId: number) => Promise<Array<{ row_num: number; claim: string; }>>",
@@ -925,7 +929,7 @@
           "readPageReferenceDate: (sourceId: string, slug: string) => Promise<string | null>",
           "readPageSizeRows: (sourceId: string, maxBytes: number, slugs: readonly string[] | null) => Promise<PageSizeRow[]>",
           "readPageSnapshot: (slug: string, opts?: PageSnapshotOptions) => Promise<PageSnapshot | null>",
-          "readPageSnapshotsBatch: (refs: ReadonlyArray<{ slug: string; sourceId: string; }>, opts?: { maxBytes?: number; includeDeleted?: boolean; absentIsNull?: boolean; }) => Promise<PageSnapshotBatch>",
+          "readPageSnapshotsBatch: (refs: ReadonlyArray<{ slug: string; sourceId: string; }>, opts?: { maxBytes?: number; includeDeleted?: boolean; absentIsNull?: boolean; aclSubjectIds?: string[]; excludePrivate?: boolean; }) => Promise<PageSnapshotBatch>",
           "readPageStampTimes: (slugs: string[], sourceIds: string[]) => Promise<PageStampTimeRow[]>",
           "readPageTierRef: (pageId: number) => Promise<PageTierRef | null>",
           "readPageTierRows: (ids: readonly number[]) => Promise<Array<PageTierRef & { id: number; }>>",
@@ -1215,7 +1219,7 @@
           "transitionDecideProposal: (id: number, from: ProposalStatus, to: ProposalStatus, state?: { before?: string | null; after?: string | null; }) => Promise<boolean>",
           "transitionDecideReviewProposal: (id: number, from: string, to: string) => Promise<boolean>",
           "traverseGraph: (slug: string, depth?: number, opts?: TraverseGraphOpts) => Promise<GraphNode[]>",
-          "traversePaths: (slug: string, opts?: PageReadScope & { depth?: number; linkType?: string; direction?: \"in\" | \"out\" | \"both\"; }) => Promise<GraphPath[]>",
+          "traversePaths: (slug: string, opts?: LinkReadScope & { depth?: number; linkType?: string; direction?: \"both\" | \"in\" | \"out\"; }) => Promise<GraphPath[]>",
           "traversePathsDetailed: (slug: string, opts?: LinkReadScope & { depth?: number; linkType?: string; direction?: \"in\" | \"out\" | \"both\"; }) => Promise<{ paths: GraphPath[]; truncated: boolean; }>",
           "unsetConfig: (key: string) => Promise<number>",
           "updateFenceFactCells: (sourceId: string, id: number | string, cells: FenceFactCells) => Promise<void>",
@@ -1298,6 +1302,15 @@
       {
         "kind": "interface",
         "members": [
+          "page_id: number",
+          "slug: string",
+          "source_id: string"
+        ],
+        "name": "BrainPageRef"
+      },
+      {
+        "kind": "interface",
+        "members": [
           "chunk_count: number",
           "embedded_count: number",
           "link_count: number",
@@ -1347,6 +1360,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "degreeLinkTypes: string[]",
           "excludePrivate?: boolean | undefined",
           "linkTypes: string[]",
@@ -1367,6 +1381,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "kind?: string | undefined",
           "limit?: number | undefined",
@@ -1741,6 +1756,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "includeDeleted?: boolean | undefined",
           "minTrust?: \"user_confirmed\" | \"operator_curated\" | \"tool_observed\" | \"agent_written\" | \"unknown\" | \"external_untrusted\" | undefined",
@@ -1755,7 +1771,9 @@
         "kind": "interface",
         "members": [
           "depth: number",
-          "links: { to_slug: string; link_type: string; }[]",
+          "links: { to: BrainPageRef; to_slug: string; to_source_id: string; to_page_id: number; link_type: string; }[]",
+          "page_id: number",
+          "ref: BrainPageRef",
           "slug: string",
           "source_id: string",
           "title: string",
@@ -1768,9 +1786,11 @@
         "members": [
           "context: string",
           "depth: number",
+          "from: BrainPageRef",
           "from_slug: string",
           "from_source_id: string",
           "link_type: string",
+          "to: BrainPageRef",
           "to_slug: string",
           "to_source_id: string"
         ],
@@ -1815,6 +1835,8 @@
         "members": [
           "created_at: Date",
           "id: number",
+          "last_write_client_id?: string | null | undefined",
+          "last_write_client_name?: string | null | undefined",
           "pages_updated: string[]",
           "source_id: string",
           "source_ref: string",
@@ -1826,6 +1848,8 @@
       {
         "kind": "interface",
         "members": [
+          "last_write_client_id?: string | null | undefined",
+          "last_write_client_name?: string | null | undefined",
           "pages_updated: string[]",
           "source_id?: string | undefined",
           "source_ref: string",
@@ -1848,6 +1872,8 @@
         "kind": "interface",
         "members": [
           "context: string",
+          "from: BrainPageRef",
+          "from_page_id: number",
           "from_slug: string",
           "from_source_id: string",
           "link_source?: string | null | undefined",
@@ -1855,6 +1881,8 @@
           "origin_field?: string | null | undefined",
           "origin_slug?: string | null | undefined",
           "origin_source_id?: string | null | undefined",
+          "to: BrainPageRef",
+          "to_page_id: number",
           "to_slug: string",
           "to_source_id: string"
         ],
@@ -1913,6 +1941,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "asof?: string | undefined",
           "excludeDiary?: boolean | undefined",
           "excludePrivate?: boolean | undefined",
@@ -1951,6 +1980,7 @@
       {
         "kind": "interface",
         "members": [
+          "acl_subject_ids?: string[] | null | undefined",
           "body_bytes?: number | null | undefined",
           "body_storage?: BodyStorage | undefined",
           "compiled_truth: string",
@@ -1959,6 +1989,10 @@
           "corpus_generation?: string | null | undefined",
           "created_at: Date",
           "deleted_at?: Date | null | undefined",
+          "document_acl_generation?: number | null | undefined",
+          "document_id?: string | null | undefined",
+          "document_version_hash?: string | null | undefined",
+          "document_version_sequence?: number | null | undefined",
           "effective_date?: Date | null | undefined",
           "effective_date_source?: EffectiveDateSource | null | undefined",
           "emotional_weight?: number | undefined",
@@ -1968,6 +2002,8 @@
           "ingested_at?: Date | null | undefined",
           "ingested_via?: string | null | undefined",
           "knowledge_revision?: string | undefined",
+          "last_write_client_id?: string | null | undefined",
+          "last_write_client_name?: string | null | undefined",
           "salience_touched_at?: Date | null | undefined",
           "slug: string",
           "source_id: string",
@@ -1987,6 +2023,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "effective_after?: string | undefined",
           "effective_before?: string | undefined",
           "excludePrivate?: boolean | undefined",
@@ -2013,16 +2050,23 @@
       {
         "kind": "interface",
         "members": [
+          "acl_subject_ids?: string[] | null | undefined",
           "chunker_version?: number | null | undefined",
           "compiled_truth: string",
           "content_author?: string | null | undefined",
           "content_hash?: string | undefined",
+          "document_acl_generation?: number | null | undefined",
+          "document_id?: string | null | undefined",
+          "document_version_hash?: string | null | undefined",
+          "document_version_sequence?: number | null | undefined",
           "effective_date?: Date | null | undefined",
           "effective_date_source?: EffectiveDateSource | null | undefined",
           "frontmatter?: Record<string, unknown> | undefined",
           "import_filename?: string | null | undefined",
           "ingested_at?: Date | null | undefined",
           "ingested_via?: string | null | undefined",
+          "last_write_client_id?: string | null | undefined",
+          "last_write_client_name?: string | null | undefined",
           "page_kind?: PageKind | undefined",
           "source_kind?: string | null | undefined",
           "source_path?: string | null | undefined",
@@ -2044,6 +2088,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "minTrust?: \"user_confirmed\" | \"operator_curated\" | \"tool_observed\" | \"agent_written\" | \"unknown\" | \"external_untrusted\" | undefined",
           "requireSafeChunks?: boolean | undefined",
@@ -2057,6 +2102,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "minTrust?: \"user_confirmed\" | \"operator_curated\" | \"tool_observed\" | \"agent_written\" | \"unknown\" | \"external_untrusted\" | undefined",
           "requireSafeChunks?: boolean | undefined",
@@ -2130,6 +2176,7 @@
           "applyDecideSweepDeferred: (sourceId: string, op: SweepDeferredOp) => Promise<number>",
           "applyIdentityDecisions: (input: ApplyIdentityDecisionsInput) => Promise<ApplyIdentityDecisionsResult>",
           "applyRetrievalRatings: (args: RetrievalRatingBatch) => Promise<AppliedRatingRow[]>",
+          "applyTimelineBaseline: (opts?: { sourceId?: string; }) => Promise<{ created: number; }>",
           "applyTransactionSettings: (names: readonly string[], values: readonly string[]) => Promise<void>",
           "approveAccessPolicyRevision: (sourceId: string, revision: number, actor: string) => Promise<void>",
           "archiveSource: (sourceId: string, ttlHours: number) => Promise<ArchivedSourceRow | null>",
@@ -2283,7 +2330,7 @@
           "detachFenceFactRows: (ids: readonly number[]) => Promise<void>",
           "detachFenceRowFacts: (sourceId: string, slug: string, rowNum: number) => Promise<number[]>",
           "disconnect: () => Promise<void>",
-          "discoverOntologyDimensions: (opts?: { sourceId?: string; sourceIds?: string[]; }) => Promise<OntologyDimensionStat[]>",
+          "discoverOntologyDimensions: (opts?: (PageReadScope & { visibility?: OntologyReadOpts[\"visibility\"]; })) => Promise<OntologyDimensionStat[]>",
           "edgeValidityCounts: (opts: { sourceIds?: readonly string[]; staleLimit: number; }) => Promise<EdgeValidityCounts | null>",
           "endBeliefLifetime: (lifetime: string) => Promise<void>",
           "endWakeWatches: (spec: EndWakeWatches) => Promise<EndedWakeWatch[]>",
@@ -2313,13 +2360,13 @@
           "failEffectRow: (claim: EffectClaimRef & { reason: string; }) => Promise<void>",
           "filterUnarchivedSourceIds: (ids: readonly string[]) => Promise<string[]>",
           "findAnomalies: (opts: AnomaliesOpts) => Promise<AnomalyResult[]>",
-          "findByTitleFuzzy: (name: string, dirPrefix?: string, minSimilarity?: number, sourceId?: string) => Promise<{ slug: string; similarity: number; } | null>",
+          "findByTitleFuzzy: (name: string, dirPrefix?: string, minSimilarity?: number, sourceId?: string, readScope?: PageReadScope) => Promise<{ slug: string; similarity: number; } | null>",
           "findCandidateDuplicates: (source_id: string, entitySlug: string, factText: string, opts?: { k?: number; embedding?: Float32Array; embeddingModel?: string | null; arm?: \"keyword\"; attributedTo?: FactAttribution | null; excludeMemberPages?: boolean; onlyPage?: string; }) => Promise<FactRow[]>",
           "findDuplicatePage: (sourceId: string, opts: { hash: string; frontmatterId?: string | null; excludeSlug?: string; }) => Promise<{ slug: string; id: number; } | null>",
           "findDuplicatePages: (sourceId: string, inputs: Parameters<typeof findDuplicatePages>[2]) => Promise<({ slug: string; id: number; } | null)[]>",
           "findExactSlug: (sourceId: string, slugs: readonly string[], opts?: { retired?: boolean; }) => Promise<string | null>",
           "findOntologyConflicts: (opts?: PageReadScope & Pick<OntologyReadOpts, \"minConfidence\" | \"visibility\" | \"excludeDiary\">) => Promise<OntologyConflict[]>",
-          "findOrphanPages: (opts?: { sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; mode?: \"inbound\" | \"islanded\"; scopeInbound?: boolean; }) => Promise<Array<{ slug: string; title: string; domain: string | null; type?: string | null; quarantined?: boolean; source_id?: string; }>>",
+          "findOrphanPages: (opts?: (PageReadScope & { mode?: \"inbound\" | \"islanded\"; scopeInbound?: boolean; })) => Promise<{ slug: string; title: string; domain: string | null; type?: string | null; quarantined?: boolean; source_id?: string; }[]>",
           "findPages: (query: FindPagesQuery) => Promise<FoundPages>",
           "findPagesByTitles: (titleNorms: readonly string[], sourceIds: readonly string[], types: readonly string[], opts?: { excludePrivate?: boolean; }) => Promise<TitleHitRow[]>",
           "findPurgeBlockedPublication: (sourceId: string, slugs: string[], ownRequest: string) => Promise<PurgeBlockedPublication | null>",
@@ -2339,10 +2386,10 @@
           "getCalibrationCurve: (opts: CalibrationCurveOpts, allowList: string[] | undefined) => Promise<CalibrationBucket[]>",
           "getCalleesOf: (qualifiedName: string, opts?: { sourceId?: string; allSources?: boolean; limit?: number; bareFallback?: boolean; chunkId?: number; }) => Promise<CodeEdgeResult[]>",
           "getCallersOf: (qualifiedName: string, opts?: { sourceId?: string; allSources?: boolean; limit?: number; chunkId?: number; }) => Promise<CodeEdgeResult[]>",
-          "getChunkPage: (slug: string, opts: { sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; requireSafeChunks?: boolean; fromIndex: number; limit: number; }) => Promise<{ chunks: Chunk[]; total_chunks: number; max_chunk_index: number | null; }>",
+          "getChunkPage: (slug: string, opts: { aclSubjectIds?: string[]; sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; requireSafeChunks?: boolean; fromIndex: number; limit: number; }) => Promise<{ chunks: Chunk[]; total_chunks: number; max_chunk_index: number | null; }>",
           "getChunkReuseRows: (slug: string, opts?: { sourceId?: string; }) => Promise<ChunkReuseRow[]>",
           "getChunkWindows: (requests: ChunkWindowRequest[], opts: ChunkWindowOpts) => Promise<ChunkWindowPage[]>",
-          "getChunks: (slug: string, opts?: { sourceId?: string; sourceIds?: string[]; includeEmbedding?: boolean; excludePrivate?: boolean; requireSafeChunks?: boolean; includeUnsealed?: boolean; }) => Promise<Chunk[]>",
+          "getChunks: (slug: string, opts?: { aclSubjectIds?: string[]; sourceId?: string; sourceIds?: string[]; includeEmbedding?: boolean; excludePrivate?: boolean; requireSafeChunks?: boolean; includeUnsealed?: boolean; }) => Promise<Chunk[]>",
           "getChunksWithEmbeddings: (slug: string, opts?: { sourceId?: string; includeUnsealed?: boolean; }) => Promise<Chunk[]>",
           "getCodeTraversalCache: (key: CodeTraversalCacheKey) => Promise<CodeTraversalCacheRow | null>",
           "getConfig: (key: string, opts?: { timeoutMs?: number; }) => Promise<string | null>",
@@ -2366,6 +2413,8 @@
           "getOnThisDay: (opts?: PageReadScope & { date?: string; limit?: number; }) => Promise<ChronicleTimelineRow[]>",
           "getOntology: (entitySlug: string, opts?: OntologyReadOpts) => Promise<OntologyValue[]>",
           "getPage: (slug: string, opts?: PageSnapshotOptions) => Promise<Page | null>",
+          "getPageById: (pageId: number, opts?: (PageReferenceOpts & { includeDeleted?: boolean; })) => Promise<Page | null>",
+          "getPageLayers: (slug: string, opts?: (PageReferenceOpts & { includeDeleted?: boolean; })) => Promise<Page[]>",
           "getPageSealState: (pageId: number) => Promise<{ chunker_version: number | null; } | null>",
           "getPageTimestamps: (slugs: string[]) => Promise<Map<string, Date>>",
           "getPoolDiagnostics: () => { tracked: PoolGaugeSnapshot; poolMax: number | null; poisonedDiscards: number; stuckDiscards: number; buildFailures: number; desyncDiscards: number; recovered: number; recoveryFailed: number; pool: DriverPoolStats | null; prepare: boolean | null; } | null",
@@ -2377,7 +2426,7 @@
           "getSource: (sourceId: string, opts?: { timeoutMs?: number; }) => Promise<SourceDetailRow | null>",
           "getSourceStrictness: (sourceId: string) => Promise<boolean>",
           "getStats: (opts?: { sourceId?: string; sourceIds?: string[]; }) => Promise<BrainStats>",
-          "getTags: (slug: string, opts?: { sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; liveOnly?: boolean; }) => Promise<string[]>",
+          "getTags: (slug: string, opts?: { sourceId?: string; sourceIds?: string[]; aclSubjectIds?: string[]; excludePrivate?: boolean; liveOnly?: boolean; }) => Promise<string[]>",
           "getTakeEmbeddings: (ids: number[]) => Promise<Map<number, Float32Array>>",
           "getTimeline: (slug: string, opts?: TimelineOpts) => Promise<TimelineEntry[]>",
           "getTimelineForDate: (date: string, opts?: ChronicleTimelineOpts) => Promise<ChronicleTimelineRow[]>",
@@ -2577,7 +2626,7 @@
           "listKnownNames: (opts: KnownNamesStatementOpts) => Promise<KnownNamesRow[]>",
           "listLexicalContestCandidates: (opts: { sourceId: string; entitySlug: string; kind: string; visibility: string; pageSlug?: string; writer: TrustTier; }) => Promise<{ id: number; fact: string; trust_tier: string; }[]>",
           "listLifetimeClaimEvents: (sourceId: string, lifetimes: readonly string[], after: number) => Promise<{ id: number; claim: string | null; claim_fp: string | null; }[]>",
-          "listLinkSources: (opts?: { sourceId?: string; sourceIds?: string[]; }) => Promise<{ link_source: string | null; count: number; }[]>",
+          "listLinkSources: (opts?: PageReadScope) => Promise<{ link_source: string | null; count: number; }[]>",
           "listLiveChunksByIds: (ids: number[], policy: PageReadPolicy, floor: TrustTier | undefined) => Promise<LiveChunkRow[]>",
           "listLiveEmbedSegments: (pageId: number) => Promise<LiveEmbedSegmentRow[]>",
           "listLiveFencePageIds: (pageIds: readonly number[]) => Promise<number[]>",
@@ -2688,7 +2737,7 @@
           "listStoredTimelineRows: (sourceId: string, slug: string) => Promise<StoredTimelineRow[]>",
           "listStoredTimelineRowsOrdered: (pageId: number) => Promise<OwnTimelineRow[]>",
           "listStuckActiveJobsByName: () => Promise<{ name: string; n: number; }[]>",
-          "listSupersessions: (source_id: string, opts?: { since?: Date; limit?: number; visibility?: (\"private\" | \"world\")[]; eligibility?: FactListOpts[\"eligibility\"]; excludePrivate?: boolean; }) => Promise<FactRow[]>",
+          "listSupersessions: (source_id: string, opts?: { since?: Date; limit?: number; visibility?: (\"private\" | \"world\")[]; eligibility?: FactListOpts[\"eligibility\"]; excludePrivate?: boolean; aclSubjectIds?: string[]; }) => Promise<FactRow[]>",
           "listSynopsisSourceIds: () => Promise<string[]>",
           "listTakeIdsLeavingFence: (pageId: number, fence: TakesLeavingFence) => Promise<number[]>",
           "listTakeRowsForPage: (pageId: number) => Promise<Array<{ row_num: number; claim: string; }>>",
@@ -3038,7 +3087,7 @@
           "readPageReferenceDate: (sourceId: string, slug: string) => Promise<string | null>",
           "readPageSizeRows: (sourceId: string, maxBytes: number, slugs: readonly string[] | null) => Promise<PageSizeRow[]>",
           "readPageSnapshot: (slug: string, opts?: PageSnapshotOptions) => Promise<PageSnapshot | null>",
-          "readPageSnapshotsBatch: (refs: ReadonlyArray<{ slug: string; sourceId: string; }>, opts?: { maxBytes?: number; includeDeleted?: boolean; absentIsNull?: boolean; }) => Promise<PageSnapshotBatch>",
+          "readPageSnapshotsBatch: (refs: readonly { slug: string; sourceId: string; }[], opts?: { maxBytes?: number; includeDeleted?: boolean; absentIsNull?: boolean; aclSubjectIds?: string[]; excludePrivate?: boolean; }) => Promise<PageSnapshotBatch>",
           "readPageStampTimes: (slugs: string[], sourceIds: string[]) => Promise<PageStampTimeRow[]>",
           "readPageTierRef: (pageId: number) => Promise<PageTierRef | null>",
           "readPageTierRows: (ids: readonly number[]) => Promise<(PageTierRef & { id: number; })[]>",
@@ -3330,8 +3379,8 @@
           "transitionDecideProposal: (id: number, from: ProposalStatus, to: ProposalStatus, state?: { before?: string | null; after?: string | null; }) => Promise<boolean>",
           "transitionDecideReviewProposal: (id: number, from: string, to: string) => Promise<boolean>",
           "traverseGraph: (slug: string, depth?: number, opts?: TraverseGraphOpts) => Promise<GraphNode[]>",
-          "traversePaths: (slug: string, opts?: { depth?: number; linkType?: string; direction?: \"in\" | \"out\" | \"both\"; sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; }) => Promise<GraphPath[]>",
-          "traversePathsDetailed: (slug: string, opts?: { depth?: number; linkType?: string; direction?: \"in\" | \"out\" | \"both\"; sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; }) => Promise<{ paths: GraphPath[]; truncated: boolean; }>",
+          "traversePaths: (slug: string, opts?: (LinkReadScope & { depth?: number; linkType?: string; direction?: \"both\" | \"in\" | \"out\"; })) => Promise<GraphPath[]>",
+          "traversePathsDetailed: (slug: string, opts?: (LinkReadScope & { depth?: number; linkType?: string; direction?: \"both\" | \"in\" | \"out\"; })) => Promise<{ paths: GraphPath[]; truncated: boolean; }>",
           "unsetConfig: (key: string) => Promise<number>",
           "updateFenceFactCells: (sourceId: string, id: number | string, cells: FenceFactCells) => Promise<void>",
           "updatePageBodyForPurge: (sourceId: string, pageId: number, compiled: string, timeline: string, hash: string) => Promise<void>",
@@ -3418,6 +3467,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "depth?: number | undefined",
           "direction?: \"both\" | \"in\" | \"out\" | undefined",
           "excludePrivate?: boolean | undefined",
@@ -3472,6 +3522,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "days?: number | undefined",
           "excludePrivate?: boolean | undefined",
           "limit?: number | undefined",
@@ -3505,6 +3556,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "adaptiveReturn?: AdaptiveReturnInput",
           "afterDate?: string | undefined",
           "afterDateInclusive?: boolean | undefined",
@@ -3721,6 +3773,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "after?: string | undefined",
           "before?: string | undefined",
           "eligibility?: ReadEligibility | undefined",
@@ -4899,7 +4952,7 @@
         "kind": "interface",
         "members": [
           "anthropic_api_key?: string | undefined",
-          "autopilot?: { nightly_quality_probe?: { enabled?: boolean; max_usd?: number; }; conversation_parser_probe?: { enabled?: boolean; }; auto_drain?: { enabled?: boolean; window_seconds?: number; threshold?: number; max_usd_per_day?: number; }; incremental_extract_include_frontmatter?: boolean; } | undefined",
+          "autopilot?: { nightly_quality_probe?: { enabled?: boolean; max_usd?: number; }; conversation_parser_probe?: { enabled?: boolean; }; auto_drain?: { enabled?: boolean; window_seconds?: number; threshold?: number; max_usd_per_day?: number; }; incremental_extract_include_frontmatter?: boolean; nightly_contradiction_probe?: { enabled?: boolean; cadence_days?: number; max_usd?: number; max_queries?: number; top_k?: number; }; } | undefined",
           "azure_openai_api_key?: string | undefined",
           "azure_openai_deployment?: string | undefined",
           "azure_openai_endpoint?: string | undefined",
@@ -5778,7 +5831,7 @@
       {
         "kind": "interface",
         "members": [
-          "auditSite?: \"addLinksBatch\" | \"addTimelineEntriesBatch\" | \"addTakesBatch\" | \"updateTakeEmbeddings\" | \"upsertChunks\" | \"extract.links_inc\" | \"extract.timeline_inc\" | \"extract.links_fs\" | \"extract.timeline_fs\" | \"extract.links_db\" | \"extract.timeline_db\" | \"extract.by_mention\" | \"extract.by_mention.rebuild\" | \"extract.mentions\" | \"extract.stale\" | \"cycle.extract_atoms.provenance\" | \"cycle.synthesize_concepts.provenance\" | \"mcp.put_page.autolink\" | \"sync.import_file\" | \"reindex.markdown\" | \"reindex.multimodal\" | \"backfill.outer\" | \"minion-lock\" | undefined",
+          "auditSite?: \"addLinksBatch\" | \"addTakesBatch\" | \"addTimelineEntriesBatch\" | \"backfill.outer\" | \"cycle.extract_atoms.provenance\" | \"cycle.synthesize_concepts.provenance\" | \"extract.by_mention\" | \"extract.by_mention.rebuild\" | \"extract.links_db\" | \"extract.links_fs\" | \"extract.links_inc\" | \"extract.mentions\" | \"extract.stale\" | \"extract.timeline_db\" | \"extract.timeline_fs\" | \"extract.timeline_inc\" | \"mcp.put_page.autolink\" | \"minion-lock\" | \"reindex.markdown\" | \"reindex.multimodal\" | \"sync.import_file\" | \"timeline-writer.contradictions\" | \"updateTakeEmbeddings\" | \"upsertChunks\" | undefined",
           "signal?: AbortSignal | undefined"
         ],
         "name": "BatchOpts"
@@ -5815,6 +5868,7 @@
           "applyDecideSweepDeferred: (sourceId: string, op: DecideProposalsSql.SweepDeferredOp) => Promise<number>",
           "applyIdentityDecisions: (input: ApplyIdentityDecisionsInput) => Promise<ApplyIdentityDecisionsResult>",
           "applyRetrievalRatings: (args: RetrievalRatingBatch) => Promise<AppliedRatingRow[]>",
+          "applyTimelineBaseline: (opts?: { sourceId?: string; }) => Promise<{ created: number; }>",
           "applyTransactionSettings: (names: readonly string[], values: readonly string[]) => Promise<void>",
           "approveAccessPolicyRevision: (sourceId: string, revision: number, actor: string) => Promise<void>",
           "archiveSource: (sourceId: string, ttlHours: number) => Promise<ArchivedSourceRow | null>",
@@ -5966,7 +6020,7 @@
           "detachFenceFactRows: (ids: readonly number[]) => Promise<void>",
           "detachFenceRowFacts: (sourceId: string, slug: string, rowNum: number) => Promise<number[]>",
           "disconnect: () => Promise<void>",
-          "discoverOntologyDimensions: (opts?: { sourceId?: string; sourceIds?: string[]; }) => Promise<OntologyDimensionStat[]>",
+          "discoverOntologyDimensions: (opts?: PageReadScope & { visibility?: OntologyReadOpts[\"visibility\"]; }) => Promise<OntologyDimensionStat[]>",
           "edgeValidityCounts: (opts: { sourceIds?: readonly string[]; staleLimit: number; }) => Promise<EdgeValidityCounts | null>",
           "endBeliefLifetime: (lifetime: string) => Promise<void>",
           "endWakeWatches: (spec: EndWakeWatches) => Promise<EndedWakeWatch[]>",
@@ -5995,7 +6049,7 @@
           "failEffectRow: (claim: EffectClaimRef & { reason: string; }) => Promise<void>",
           "filterUnarchivedSourceIds: (ids: readonly string[]) => Promise<string[]>",
           "findAnomalies: (opts: AnomaliesOpts) => Promise<AnomalyResult[]>",
-          "findByTitleFuzzy: (name: string, dirPrefix?: string, minSimilarity?: number, sourceId?: string) => Promise<{ slug: string; similarity: number; } | null>",
+          "findByTitleFuzzy: (name: string, dirPrefix?: string, minSimilarity?: number, sourceId?: string, readScope?: PageReadScope) => Promise<{ slug: string; similarity: number; } | null>",
           "findCandidateDuplicates: (source_id: string, entitySlug: string, factText: string, opts?: { k?: number; embedding?: Float32Array; embeddingModel?: string | null; arm?: \"keyword\"; attributedTo?: FactAttribution | null; excludeMemberPages?: boolean; onlyPage?: string; }) => Promise<FactRow[]>",
           "findDuplicatePage?: ((sourceId: string, opts: { hash: string; frontmatterId?: string | null; excludeSlug?: string; }) => Promise<{ slug: string; id: number; } | null>) | undefined",
           "findDuplicatePages?: ((sourceId: string, inputs: ReadonlyArray<{ hash: string; frontmatterId?: string | null; excludeSlug?: string; }>) => Promise<Array<{ slug: string; id: number; } | null>>) | undefined",
@@ -6048,6 +6102,8 @@
           "getOnThisDay: (opts?: PageReadScope & { date?: string; limit?: number; }) => Promise<ChronicleTimelineRow[]>",
           "getOntology: (entitySlug: string, opts?: OntologyReadOpts) => Promise<OntologyValue[]>",
           "getPage: (slug: string, opts?: GetPageOpts) => Promise<Page | null>",
+          "getPageById: (pageId: number, opts?: GetPageOpts) => Promise<Page | null>",
+          "getPageLayers: (slug: string, opts?: PageReferenceOpts & { includeDeleted?: boolean; }) => Promise<Page[]>",
           "getPageSealState: (pageId: number) => Promise<{ chunker_version: number | null; } | null>",
           "getPageTimestamps: (slugs: string[]) => Promise<Map<string, Date>>",
           "getRawData: (slug: string, source?: string, opts?: PageReadScope & { includeDeleted?: boolean; }) => Promise<RawData[]>",
@@ -6058,7 +6114,7 @@
           "getSource: (sourceId: string, opts?: { timeoutMs?: number; }) => Promise<SourceDetailRow | null>",
           "getSourceStrictness: (sourceId: string) => Promise<boolean>",
           "getStats: (opts?: { sourceId?: string; sourceIds?: string[]; }) => Promise<BrainStats>",
-          "getTags: (slug: string, opts?: { sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; liveOnly?: boolean; }) => Promise<string[]>",
+          "getTags: (slug: string, opts?: { sourceId?: string; sourceIds?: string[]; aclSubjectIds?: string[]; excludePrivate?: boolean; liveOnly?: boolean; }) => Promise<string[]>",
           "getTakeEmbeddings: (ids: number[]) => Promise<Map<number, Float32Array>>",
           "getTimeline: (slug: string, opts?: TimelineOpts) => Promise<TimelineEntry[]>",
           "getTimelineForDate: (date: string, opts?: ChronicleTimelineOpts) => Promise<ChronicleTimelineRow[]>",
@@ -6258,7 +6314,7 @@
           "listKnownNames: (opts: KnownNamesStatementOpts) => Promise<KnownNamesRow[]>",
           "listLexicalContestCandidates: (opts: { sourceId: string; entitySlug: string; kind: string; visibility: string; pageSlug?: string; writer: TrustTier; }) => Promise<Array<{ id: number; fact: string; trust_tier: string; }>>",
           "listLifetimeClaimEvents: (sourceId: string, lifetimes: readonly string[], after: number) => Promise<Array<{ id: number; claim: string | null; claim_fp: string | null; }>>",
-          "listLinkSources: (opts?: { sourceId?: string; sourceIds?: string[]; }) => Promise<{ link_source: string | null; count: number; }[]>",
+          "listLinkSources: (opts?: PageReadScope) => Promise<{ link_source: string | null; count: number; }[]>",
           "listLiveChunksByIds: (ids: number[], policy: PageReadPolicy, floor: TrustTier | undefined) => Promise<ContradictionsCycleSql.LiveChunkRow[]>",
           "listLiveEmbedSegments: (pageId: number) => Promise<LiveEmbedSegmentRow[]>",
           "listLiveFencePageIds: (pageIds: readonly number[]) => Promise<number[]>",
@@ -6369,7 +6425,7 @@
           "listStoredTimelineRows: (sourceId: string, slug: string) => Promise<StoredTimelineRow[]>",
           "listStoredTimelineRowsOrdered: (pageId: number) => Promise<OwnTimelineRow[]>",
           "listStuckActiveJobsByName: () => Promise<Array<{ name: string; n: number; }>>",
-          "listSupersessions: (source_id: string, opts?: { since?: Date; limit?: number; visibility?: FactVisibility[]; eligibility?: FactListOpts[\"eligibility\"]; excludePrivate?: boolean; }) => Promise<FactRow[]>",
+          "listSupersessions: (source_id: string, opts?: { since?: Date; limit?: number; visibility?: FactVisibility[]; eligibility?: FactListOpts[\"eligibility\"]; excludePrivate?: boolean; aclSubjectIds?: string[]; }) => Promise<FactRow[]>",
           "listSynopsisSourceIds: () => Promise<string[]>",
           "listTakeIdsLeavingFence: (pageId: number, fence: TakesLeavingFence) => Promise<number[]>",
           "listTakeRowsForPage: (pageId: number) => Promise<Array<{ row_num: number; claim: string; }>>",
@@ -6657,7 +6713,7 @@
           "readPageReferenceDate: (sourceId: string, slug: string) => Promise<string | null>",
           "readPageSizeRows: (sourceId: string, maxBytes: number, slugs: readonly string[] | null) => Promise<PageSizeRow[]>",
           "readPageSnapshot: (slug: string, opts?: PageSnapshotOptions) => Promise<PageSnapshot | null>",
-          "readPageSnapshotsBatch: (refs: ReadonlyArray<{ slug: string; sourceId: string; }>, opts?: { maxBytes?: number; includeDeleted?: boolean; absentIsNull?: boolean; }) => Promise<PageSnapshotBatch>",
+          "readPageSnapshotsBatch: (refs: ReadonlyArray<{ slug: string; sourceId: string; }>, opts?: { maxBytes?: number; includeDeleted?: boolean; absentIsNull?: boolean; aclSubjectIds?: string[]; excludePrivate?: boolean; }) => Promise<PageSnapshotBatch>",
           "readPageStampTimes: (slugs: string[], sourceIds: string[]) => Promise<PageStampTimeRow[]>",
           "readPageTierRef: (pageId: number) => Promise<PageTierRef | null>",
           "readPageTierRows: (ids: readonly number[]) => Promise<Array<PageTierRef & { id: number; }>>",
@@ -6947,7 +7003,7 @@
           "transitionDecideProposal: (id: number, from: DecideProposalsSql.ProposalStatus, to: DecideProposalsSql.ProposalStatus, state?: { before?: string | null; after?: string | null; }) => Promise<boolean>",
           "transitionDecideReviewProposal: (id: number, from: string, to: string) => Promise<boolean>",
           "traverseGraph: (slug: string, depth?: number, opts?: TraverseGraphOpts) => Promise<GraphNode[]>",
-          "traversePaths: (slug: string, opts?: PageReadScope & { depth?: number; linkType?: string; direction?: \"in\" | \"out\" | \"both\"; }) => Promise<GraphPath[]>",
+          "traversePaths: (slug: string, opts?: LinkReadScope & { depth?: number; linkType?: string; direction?: \"both\" | \"in\" | \"out\"; }) => Promise<GraphPath[]>",
           "traversePathsDetailed: (slug: string, opts?: LinkReadScope & { depth?: number; linkType?: string; direction?: \"in\" | \"out\" | \"both\"; }) => Promise<{ paths: GraphPath[]; truncated: boolean; }>",
           "unsetConfig: (key: string) => Promise<number>",
           "updateFenceFactCells: (sourceId: string, id: number | string, cells: FenceFactCells) => Promise<void>",
@@ -7015,6 +7071,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "bucketSize?: number | undefined",
           "excludePrivate?: boolean | undefined",
           "holder?: string | undefined",
@@ -7052,6 +7109,27 @@
         "name": "DREAM_VERDICT_TTL_SECONDS",
         "signature": [
           "number"
+        ]
+      },
+      {
+        "kind": "class",
+        "members": [
+          "cause?: unknown",
+          "message: string",
+          "name: string",
+          "readonly code: \"DOCUMENT_VERSION_CONFLICT\"",
+          "readonly current: { document_id: string | null; document_version_sequence: number | null; document_version_hash: string | null; }",
+          "stack?: string | undefined"
+        ],
+        "name": "DocumentVersionConflictError",
+        "signature": [
+          "new (current: { document_id: string | null; document_version_sequence: number | null; document_version_hash: string | null; }) => DocumentVersionConflictError"
+        ],
+        "statics": [
+          "captureStackTrace: { (targetObject: object, constructorOpt?: Function): void; (targetObject: object, constructorOpt?: Function): void; (targetObject: object, constructorOpt?: Function): void; }",
+          "isError: { (error: unknown): error is Error; (value: unknown): value is Error; (value: unknown): value is Error; }",
+          "prepareStackTrace: (err: Error, stackTraces: NodeJS.CallSite[]) => any",
+          "stackTraceLimit: number"
         ]
       },
       {
@@ -7107,6 +7185,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "activeOnly?: boolean | undefined",
           "eligibility?: ReadEligibility | undefined",
           "eventTime?: boolean | undefined",
@@ -7398,16 +7477,23 @@
       {
         "kind": "interface",
         "members": [
+          "acl_subject_ids?: string[] | null | undefined",
           "chunker_version?: number | null | undefined",
           "compiled_truth: string",
           "content_author?: string | null | undefined",
           "content_hash?: string | undefined",
+          "document_acl_generation?: number | null | undefined",
+          "document_id?: string | null | undefined",
+          "document_version_hash?: string | null | undefined",
+          "document_version_sequence?: number | null | undefined",
           "effective_date?: Date | null | undefined",
           "effective_date_source?: EffectiveDateSource | null | undefined",
           "frontmatter?: Record<string, unknown> | undefined",
           "import_filename?: string | null | undefined",
           "ingested_at?: Date | null | undefined",
           "ingested_via?: string | null | undefined",
+          "last_write_client_id?: string | null | undefined",
+          "last_write_client_name?: string | null | undefined",
           "page_kind?: PageKind | undefined",
           "source_kind?: string | null | undefined",
           "source_path?: string | null | undefined",
@@ -7431,10 +7517,26 @@
       {
         "kind": "interface",
         "members": [
+          "expectedContentHash?: string | undefined",
+          "expectedPageId?: number | undefined",
           "expectedRevision?: string | null | undefined",
           "force?: boolean | undefined"
         ],
         "name": "PageMutationPrecondition"
+      },
+      {
+        "kind": "interface",
+        "members": [
+          "aclSubjectIds?: string[] | undefined",
+          "excludePrivate?: boolean | undefined",
+          "minTrust?: \"agent_written\" | \"external_untrusted\" | \"operator_curated\" | \"tool_observed\" | \"unknown\" | \"user_confirmed\" | undefined",
+          "pageId?: number | undefined",
+          "requireSafeChunks?: boolean | undefined",
+          "sourceId?: string | undefined",
+          "sourceIds?: string[] | undefined",
+          "suppressFlagged?: boolean | undefined"
+        ],
+        "name": "PageReferenceOpts"
       },
       {
         "kind": "interface",
@@ -7452,9 +7554,11 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "includeDeleted?: boolean | undefined",
           "minTrust?: \"user_confirmed\" | \"operator_curated\" | \"tool_observed\" | \"agent_written\" | \"unknown\" | \"external_untrusted\" | undefined",
+          "pageId?: number | undefined",
           "preserveExactIdentity?: boolean | undefined",
           "requireLiveSource?: boolean | undefined",
           "requireSafeChunks?: boolean | undefined",
@@ -7506,6 +7610,8 @@
           "allowEmptyOverwrite?: boolean | undefined",
           "contextualRetrieval?: { mode: string; corpusGeneration: string | null; } | undefined",
           "exactContentAuthor?: boolean | undefined",
+          "expectedContentHash?: string | undefined",
+          "expectedPageId?: number | undefined",
           "expectedRevision?: string | null | undefined",
           "force?: boolean | undefined",
           "inline?: boolean | undefined",
@@ -7749,6 +7855,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "active?: boolean | undefined",
           "eligibility?: ReadEligibility | undefined",
           "excludePrivate?: boolean | undefined",
@@ -7791,6 +7898,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "domainPrefix?: string | undefined",
           "domainPrefixAlso?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
@@ -7820,6 +7928,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "entitySlug: string",
           "excludePrivate?: boolean | undefined",
           "kind?: \"all\" | \"event\" | \"metric\" | undefined",
@@ -7864,10 +7973,12 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "frontierCap?: number | undefined",
           "minTrust?: \"user_confirmed\" | \"operator_curated\" | \"tool_observed\" | \"agent_written\" | \"unknown\" | \"external_untrusted\" | undefined",
           "page?: LinkReadPage | undefined",
+          "pageId?: number | undefined",
           "requireSafeChunks?: boolean | undefined",
           "sourceId?: string | undefined",
           "sourceIds?: string[] | undefined",
@@ -8276,7 +8387,7 @@
       {
         "kind": "interface",
         "members": [
-          "auditSite?: \"addLinksBatch\" | \"addTimelineEntriesBatch\" | \"addTakesBatch\" | \"updateTakeEmbeddings\" | \"upsertChunks\" | \"extract.links_inc\" | \"extract.timeline_inc\" | \"extract.links_fs\" | \"extract.timeline_fs\" | \"extract.links_db\" | \"extract.timeline_db\" | \"extract.by_mention\" | \"extract.by_mention.rebuild\" | \"extract.mentions\" | \"extract.stale\" | \"cycle.extract_atoms.provenance\" | \"cycle.synthesize_concepts.provenance\" | \"mcp.put_page.autolink\" | \"sync.import_file\" | \"reindex.markdown\" | \"reindex.multimodal\" | \"backfill.outer\" | \"minion-lock\" | undefined",
+          "auditSite?: \"addLinksBatch\" | \"addTakesBatch\" | \"addTimelineEntriesBatch\" | \"backfill.outer\" | \"cycle.extract_atoms.provenance\" | \"cycle.synthesize_concepts.provenance\" | \"extract.by_mention\" | \"extract.by_mention.rebuild\" | \"extract.links_db\" | \"extract.links_fs\" | \"extract.links_inc\" | \"extract.mentions\" | \"extract.stale\" | \"extract.timeline_db\" | \"extract.timeline_fs\" | \"extract.timeline_inc\" | \"mcp.put_page.autolink\" | \"minion-lock\" | \"reindex.markdown\" | \"reindex.multimodal\" | \"sync.import_file\" | \"timeline-writer.contradictions\" | \"updateTakeEmbeddings\" | \"upsertChunks\" | undefined",
           "delayMaxMs?: number | undefined",
           "delayMs?: number | undefined",
           "jitter?: JitterMode | undefined",
@@ -8451,6 +8562,13 @@
     ],
     "./import-file": [
       {
+        "kind": "type",
+        "name": "ImportContentOptions",
+        "signature": [
+          "{ forkMetadata?: ForkPageMetadata; prepare?: (prepared: PreparedContentImport) => Promise<ImportResult>; history?: VersionHistory; coordinated?: boolean; boundedChunkWrites?: true; existingSnapshot?: PageSnapshot | null; prepareFrontmatter?: (page: ParsedPage) => void; noEmbed?: boolean; sourceId?: string; filename?: string; sourcePath?: string; sourceRoot?: string; fileTimes?: { birthtime?: Date; mtime?: Date; firstCommit?: Date; }; forceRechunk?: boolean; activePack?: ParseOpts[\"activePack\"]; source_kind?: string | null; source_uri?: string | null; ingested_via?: string | null; keepIngestColumns?: boolean; content_author?: string | null; segmentedOwner?: SegmentedStagingOwner; reuseSegments?: SegmentedImport; remote?: boolean; restoreHeldRows?: boolean; householdOwner?: () => Promise<boolean>; preserveGateMarkers?: boolean; allowEmptyOverwrite?: boolean; overrideTier?: unknown; writeGate?: WriteGateInput; holdNoncanonicalPrivate?: boolean; beforeCommit?: (tx: BrainEngine, slug: string) => Promise<void>; expectedBaseRevision?: string | null; preserveDbOnlyFences?: boolean; onPostCommitEmbedding?: (complete: () => Promise<ImportEmbeddingResult>) => void; } & ImportFenceOptions"
+        ]
+      },
+      {
         "kind": "interface",
         "members": [
           "error?: string | undefined",
@@ -8586,7 +8704,7 @@
         "kind": "function",
         "name": "importFromContent",
         "signature": [
-          "(engine: BrainEngine, slug: string, content: string, opts?: { prepare?: (prepared: PreparedContentImport) => Promise<ImportResult>; history?: VersionHistory; coordinated?: boolean; boundedChunkWrites?: true; existingSnapshot?: PageSnapshot | null; prepareFrontmatter?: (page: ParsedPage) => void; noEmbed?: boolean; sourceId?: string; filename?: string; sourcePath?: string; sourceRoot?: string; fileTimes?: { birthtime?: Date; mtime?: Date; firstCommit?: Date; }; forceRechunk?: boolean; activePack?: ParseOpts[\"activePack\"]; source_kind?: string | null; source_uri?: string | null; ingested_via?: string | null; keepIngestColumns?: boolean; content_author?: string | null; segmentedOwner?: SegmentedStagingOwner; reuseSegments?: SegmentedImport; remote?: boolean; restoreHeldRows?: boolean; householdOwner?: () => Promise<boolean>; preserveGateMarkers?: boolean; allowEmptyOverwrite?: boolean; overrideTier?: unknown; writeGate?: WriteGateInput; holdNoncanonicalPrivate?: boolean; beforeCommit?: (tx: BrainEngine, slug: string) => Promise<void>; expectedBaseRevision?: string | null; preserveDbOnlyFences?: boolean; onPostCommitEmbedding?: (complete: () => Promise<ImportEmbeddingResult>) => void; } & ImportFenceOptions) => Promise<ImportResult>"
+          "(engine: BrainEngine, slug: string, content: string, opts?: ImportContentOptions) => Promise<ImportResult>"
         ]
       },
       {
@@ -8807,8 +8925,23 @@
       {
         "kind": "interface",
         "members": [
+          "canonicalAttendance: boolean",
+          "dirHint: string | string[]",
+          "field: string",
+          "globalBasename: boolean",
+          "linkType: string",
+          "name: string",
+          "reason?: \"target_type_mismatch\" | undefined",
+          "resolvedSlug?: string | undefined"
+        ],
+        "name": "AuthoredFrontmatterRef"
+      },
+      {
+        "kind": "interface",
+        "members": [
           "key: string",
           "kind: \"slug\" | \"name\"",
+          "resolution?: { name: string; body: true; globalBasename?: boolean; } | undefined",
           "target: string",
           "targetSourceId?: string | undefined"
         ],
@@ -8856,6 +8989,7 @@
       {
         "kind": "interface",
         "members": [
+          "collectAuthoredReferences?: boolean | undefined",
           "explain?: ((e: LinkTypeExplanation) => void) | undefined",
           "frontmatter?: Record<string, unknown> | undefined",
           "globalBasename?: boolean | undefined",
@@ -8883,6 +9017,7 @@
         "kind": "interface",
         "members": [
           "attendanceComplete: boolean",
+          "authoredReferences: AuthoredFrontmatterRef[]",
           "candidates: LinkCandidate[]",
           "unresolved: UnresolvedFrontmatterRef[]"
         ],
@@ -8990,7 +9125,9 @@
         "kind": "interface",
         "members": [
           "attendanceComplete: boolean",
+          "authoredCandidates?: LinkCandidate[] | undefined",
           "candidates: LinkCandidate[]",
+          "frontmatterReferences?: AuthoredFrontmatterRef[] | undefined",
           "unresolved: UnresolvedFrontmatterRef[]"
         ],
         "name": "PageLinksResult"
@@ -9221,7 +9358,7 @@
         "kind": "function",
         "name": "makeResolver",
         "signature": [
-          "(engine: BrainEngine, opts?: { mode: \"batch\" | \"live\"; sourceId?: string; basenameIndex?: () => Promise<Map<string, string[]>>; }) => SlugResolver"
+          "(engine: BrainEngine, opts?: { mode: \"batch\" | \"live\"; sourceId?: string; readScope?: PageReadScope; basenameIndex?: () => Promise<Map<string, string[]>>; }) => SlugResolver"
         ]
       },
       {
@@ -10205,6 +10342,7 @@
           "allowedOperations?: string[] | null | undefined",
           "allowedSources?: string[] | undefined",
           "archivedSources?: string[] | undefined",
+          "asSubject?: string | undefined",
           "attest?: { system: string; ops: string[]; sources: string[] | null; read?: \"person\" | \"scope\"; } | null | undefined",
           "boundBrainId?: string | null | undefined",
           "boundMaxConcurrent?: number | undefined",
@@ -10212,6 +10350,7 @@
           "boundSourceId?: string | null | undefined",
           "boundTools?: string[] | null | undefined",
           "budgetUsdPerDay?: string | null | undefined",
+          "capabilities?: string[] | undefined",
           "clientId: string",
           "clientName?: string | undefined",
           "createdAt?: number | null | undefined",
@@ -10219,6 +10358,7 @@
           "delegatedSlugPrefixes?: string[] | null | undefined",
           "effectiveSurface?: \"core\" | \"verbs\" | \"starter\" | \"full\" | undefined",
           "expiresAt?: number | undefined",
+          "federatedWrite?: string[] | undefined",
           "fenceProjectionDegraded?: boolean | undefined",
           "grantProfile?: string | null | undefined",
           "grantProjectionDegraded?: boolean | undefined",
@@ -10238,6 +10378,7 @@
           "scopes: string[]",
           "sourceActive?: boolean | undefined",
           "sourceId?: string | undefined",
+          "subjectIds?: string[] | undefined",
           "surface?: string | undefined",
           "surfaceSetBy?: string | undefined",
           "takesHoldersAllowList?: string[] | undefined",
@@ -10257,7 +10398,7 @@
         "kind": "type",
         "name": "ErrorCode",
         "signature": [
-          "\"rate_limited\" | \"writer_lock_unavailable\" | \"writer_pool_capacity\" | \"owner_unavailable\" | \"recovery_required\" | \"queue_capacity\" | \"write_quota_exhausted\" | \"write_quota_insufficient\" | \"write_capacity_backpressure\" | \"revision_required\" | \"revision_conflict\" | \"idempotency_conflict\" | \"source_changed\" | \"write_pending\" | \"storage_error\" | \"cancelled\" | \"permission_denied\" | \"scope_denied\" | \"invalid_params\" | \"not_found\" | \"page_not_found\" | \"page_identity_changed\" | \"write_claim_lost\" | \"request_too_large\" | \"response_too_large\" | \"writer_registration_required\" | \"writer_identity_invalid\" | \"writer_not_initialized\" | \"writer_coordinator_required\" | \"fact_already_expired\" | \"source_writeback_required\" | \"unsupported_mutation_protocol\" | \"writer_upgrade_required\" | \"writer_not_quiesced\" | \"skill_bundle_required\" | \"take_row_collision\" | \"invalid_source_uri\" | \"writer_admin_locked\" | \"connector_account_changed\" | \"connector_intent_outdated\" | \"checkpoint_validation_timeout\" | \"invalid_connector_text\" | \"connector_holds_exhausted\" | \"connector_fence_below_timeline\" | \"core_budget_exceeded\" | \"core_mark_owner_only\" | \"core_remote_edit_refused\" | \"core_delete_owner_only\" | \"timeline_rows_would_be_removed\" | \"purged_content\" | \"preparation_stalled\" | \"fence_unrenderable\" | \"page_body_segmented\" | \"page_body_rows_unreadable\" | \"revision_changed\" | \"tail_changed\" | \"write_outcome_unknown\" | \"write_interrupted\" | \"connection_inherited_read_only\" | \"owner_marker_missing\" | \"readers_noncanonical\" | \"embedding_failed\" | \"bucket_not_found\" | \"database_error\" | \"unknown_transport\" | \"extraction_failed\" | \"fact_not_found\" | \"provenance_required\" | \"unavailable\" | \"budget_unsatisfiable\" | \"embedding_budget_below_worst_case\" | (string & {})"
+          "\"DOCUMENT_VERSION_CONFLICT\" | \"bucket_not_found\" | \"budget_unsatisfiable\" | \"cancelled\" | \"checkpoint_validation_timeout\" | \"connection_inherited_read_only\" | \"connector_account_changed\" | \"connector_fence_below_timeline\" | \"connector_holds_exhausted\" | \"connector_intent_outdated\" | \"content_conflict\" | \"core_budget_exceeded\" | \"core_delete_owner_only\" | \"core_mark_owner_only\" | \"core_remote_edit_refused\" | \"database_error\" | \"embedding_budget_below_worst_case\" | \"embedding_failed\" | \"extraction_failed\" | \"fact_already_expired\" | \"fact_not_found\" | \"fence_unrenderable\" | \"idempotency_conflict\" | \"invalid_connector_text\" | \"invalid_params\" | \"invalid_source_uri\" | \"not_found\" | \"owner_marker_missing\" | \"owner_unavailable\" | \"page_body_rows_unreadable\" | \"page_body_segmented\" | \"page_identity_changed\" | \"page_not_found\" | \"permission_denied\" | \"preparation_stalled\" | \"provenance_required\" | \"purged_content\" | \"queue_capacity\" | \"rate_limited\" | \"readers_noncanonical\" | \"recovery_required\" | \"request_too_large\" | \"response_too_large\" | \"revision_changed\" | \"revision_conflict\" | \"revision_required\" | \"scope_denied\" | \"skill_bundle_required\" | \"source_changed\" | \"source_writeback_required\" | \"storage_error\" | \"tail_changed\" | \"take_row_collision\" | \"timeline_rows_would_be_removed\" | \"unavailable\" | \"unknown_transport\" | \"unsupported_mutation_protocol\" | \"write_capacity_backpressure\" | \"write_claim_lost\" | \"write_interrupted\" | \"write_outcome_unknown\" | \"write_pending\" | \"write_quota_exhausted\" | \"write_quota_insufficient\" | \"writer_admin_locked\" | \"writer_coordinator_required\" | \"writer_identity_invalid\" | \"writer_lock_unavailable\" | \"writer_not_initialized\" | \"writer_not_quiesced\" | \"writer_pool_capacity\" | \"writer_registration_required\" | \"writer_upgrade_required\" | (string & {})"
         ]
       },
       {
@@ -10290,7 +10431,7 @@
           "annotations?: { title?: string; readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; } | undefined",
           "area?: string | undefined",
           "callShape?: string | undefined",
-          "cliHints?: { name?: string; aliases?: string[]; positional?: string[]; stdin?: string; hidden?: boolean; } | undefined",
+          "cliHints?: { name?: string; aliases?: string[]; sourceIsScope?: boolean; positional?: string[]; stdin?: string; hidden?: boolean; } | undefined",
           "cliOnly?: { argv: readonly string[]; } | undefined",
           "description: string",
           "destructive?: boolean | undefined",
@@ -10388,11 +10529,11 @@
           "stack?: string | undefined",
           "suggestion?: string | undefined",
           "syncRefusal?: Record<string, unknown> | undefined",
-          "toJSON: () => { contract_version?: 1 | undefined; not_admitted?: boolean | undefined; retryable?: boolean | undefined; writable_source_ids?: string[] | undefined; withdrawn?: WithdrawnDetail | undefined; fence_issues?: Record<string, unknown>[] | undefined; fence?: Record<string, unknown> | undefined; notices?: unknown[] | undefined; fix?: unknown; why?: string | undefined; reason?: string | undefined; write_error?: \"writer_lock_unavailable\" | \"writer_pool_capacity\" | \"owner_unavailable\" | \"recovery_required\" | \"queue_capacity\" | \"write_quota_exhausted\" | \"write_quota_insufficient\" | \"write_capacity_backpressure\" | \"revision_required\" | \"revision_conflict\" | \"idempotency_conflict\" | \"source_changed\" | \"write_pending\" | \"storage_error\" | \"cancelled\" | \"permission_denied\" | \"scope_denied\" | \"invalid_params\" | \"not_found\" | \"page_not_found\" | \"page_identity_changed\" | \"write_claim_lost\" | \"request_too_large\" | \"response_too_large\" | \"writer_registration_required\" | \"writer_identity_invalid\" | \"writer_not_initialized\" | \"writer_coordinator_required\" | \"fact_already_expired\" | \"source_writeback_required\" | \"unsupported_mutation_protocol\" | \"writer_upgrade_required\" | \"writer_not_quiesced\" | \"skill_bundle_required\" | \"take_row_collision\" | \"invalid_source_uri\" | \"writer_admin_locked\" | \"connector_account_changed\" | \"connector_intent_outdated\" | \"checkpoint_validation_timeout\" | \"invalid_connector_text\" | \"connector_holds_exhausted\" | \"connector_fence_below_timeline\" | \"core_budget_exceeded\" | \"core_mark_owner_only\" | \"core_remote_edit_refused\" | \"core_delete_owner_only\" | \"timeline_rows_would_be_removed\" | \"purged_content\" | \"preparation_stalled\" | \"fence_unrenderable\" | \"page_body_segmented\" | \"page_body_rows_unreadable\" | \"revision_changed\" | \"tail_changed\" | \"write_outcome_unknown\" | \"write_interrupted\" | \"connection_inherited_read_only\" | \"owner_marker_missing\" | \"readers_noncanonical\" | undefined; request_id?: string | undefined; write_request?: WriteReceipt | undefined; error: ErrorCode; code: string; message: string; suggestion: string | undefined; docs: string | undefined; detail: string | undefined; protocol_version: number | undefined; }",
+          "toJSON: () => { contract_version?: 1; not_admitted?: boolean; retryable?: boolean; writable_source_ids?: string[]; withdrawn?: WithdrawnDetail; fence_issues?: Record<string, unknown>[]; fence?: Record<string, unknown>; notices?: unknown[]; fix?: unknown; why?: string; reason?: string; write_error?: \"DOCUMENT_VERSION_CONFLICT\" | \"cancelled\" | \"checkpoint_validation_timeout\" | \"connection_inherited_read_only\" | \"connector_account_changed\" | \"connector_fence_below_timeline\" | \"connector_holds_exhausted\" | \"connector_intent_outdated\" | \"content_conflict\" | \"core_budget_exceeded\" | \"core_delete_owner_only\" | \"core_mark_owner_only\" | \"core_remote_edit_refused\" | \"fact_already_expired\" | \"fence_unrenderable\" | \"idempotency_conflict\" | \"invalid_connector_text\" | \"invalid_params\" | \"invalid_source_uri\" | \"not_found\" | \"owner_marker_missing\" | \"owner_unavailable\" | \"page_body_rows_unreadable\" | \"page_body_segmented\" | \"page_identity_changed\" | \"page_not_found\" | \"permission_denied\" | \"preparation_stalled\" | \"purged_content\" | \"queue_capacity\" | \"readers_noncanonical\" | \"recovery_required\" | \"request_too_large\" | \"response_too_large\" | \"revision_changed\" | \"revision_conflict\" | \"revision_required\" | \"scope_denied\" | \"skill_bundle_required\" | \"source_changed\" | \"source_writeback_required\" | \"storage_error\" | \"tail_changed\" | \"take_row_collision\" | \"timeline_rows_would_be_removed\" | \"unsupported_mutation_protocol\" | \"write_capacity_backpressure\" | \"write_claim_lost\" | \"write_interrupted\" | \"write_outcome_unknown\" | \"write_pending\" | \"write_quota_exhausted\" | \"write_quota_insufficient\" | \"writer_admin_locked\" | \"writer_coordinator_required\" | \"writer_identity_invalid\" | \"writer_lock_unavailable\" | \"writer_not_initialized\" | \"writer_not_quiesced\" | \"writer_pool_capacity\" | \"writer_registration_required\" | \"writer_upgrade_required\"; request_id?: string; write_request?: WriteReceipt; error: ErrorCode; code: string; message: string; suggestion: string | undefined; docs: string | undefined; detail: string | undefined; protocol_version: number | undefined; }",
           "why?: string | undefined",
           "withdrawn?: WithdrawnDetail | undefined",
           "writableSourceIds?: string[] | undefined",
-          "writeError?: \"writer_lock_unavailable\" | \"writer_pool_capacity\" | \"owner_unavailable\" | \"recovery_required\" | \"queue_capacity\" | \"write_quota_exhausted\" | \"write_quota_insufficient\" | \"write_capacity_backpressure\" | \"revision_required\" | \"revision_conflict\" | \"idempotency_conflict\" | \"source_changed\" | \"write_pending\" | \"storage_error\" | \"cancelled\" | \"permission_denied\" | \"scope_denied\" | \"invalid_params\" | \"not_found\" | \"page_not_found\" | \"page_identity_changed\" | \"write_claim_lost\" | \"request_too_large\" | \"response_too_large\" | \"writer_registration_required\" | \"writer_identity_invalid\" | \"writer_not_initialized\" | \"writer_coordinator_required\" | \"fact_already_expired\" | \"source_writeback_required\" | \"unsupported_mutation_protocol\" | \"writer_upgrade_required\" | \"writer_not_quiesced\" | \"skill_bundle_required\" | \"take_row_collision\" | \"invalid_source_uri\" | \"writer_admin_locked\" | \"connector_account_changed\" | \"connector_intent_outdated\" | \"checkpoint_validation_timeout\" | \"invalid_connector_text\" | \"connector_holds_exhausted\" | \"connector_fence_below_timeline\" | \"core_budget_exceeded\" | \"core_mark_owner_only\" | \"core_remote_edit_refused\" | \"core_delete_owner_only\" | \"timeline_rows_would_be_removed\" | \"purged_content\" | \"preparation_stalled\" | \"fence_unrenderable\" | \"page_body_segmented\" | \"page_body_rows_unreadable\" | \"revision_changed\" | \"tail_changed\" | \"write_outcome_unknown\" | \"write_interrupted\" | \"connection_inherited_read_only\" | \"owner_marker_missing\" | \"readers_noncanonical\" | undefined",
+          "writeError?: \"DOCUMENT_VERSION_CONFLICT\" | \"cancelled\" | \"checkpoint_validation_timeout\" | \"connection_inherited_read_only\" | \"connector_account_changed\" | \"connector_fence_below_timeline\" | \"connector_holds_exhausted\" | \"connector_intent_outdated\" | \"content_conflict\" | \"core_budget_exceeded\" | \"core_delete_owner_only\" | \"core_mark_owner_only\" | \"core_remote_edit_refused\" | \"fact_already_expired\" | \"fence_unrenderable\" | \"idempotency_conflict\" | \"invalid_connector_text\" | \"invalid_params\" | \"invalid_source_uri\" | \"not_found\" | \"owner_marker_missing\" | \"owner_unavailable\" | \"page_body_rows_unreadable\" | \"page_body_segmented\" | \"page_identity_changed\" | \"page_not_found\" | \"permission_denied\" | \"preparation_stalled\" | \"purged_content\" | \"queue_capacity\" | \"readers_noncanonical\" | \"recovery_required\" | \"request_too_large\" | \"response_too_large\" | \"revision_changed\" | \"revision_conflict\" | \"revision_required\" | \"scope_denied\" | \"skill_bundle_required\" | \"source_changed\" | \"source_writeback_required\" | \"storage_error\" | \"tail_changed\" | \"take_row_collision\" | \"timeline_rows_would_be_removed\" | \"unsupported_mutation_protocol\" | \"write_capacity_backpressure\" | \"write_claim_lost\" | \"write_interrupted\" | \"write_outcome_unknown\" | \"write_pending\" | \"write_quota_exhausted\" | \"write_quota_insufficient\" | \"writer_admin_locked\" | \"writer_coordinator_required\" | \"writer_identity_invalid\" | \"writer_lock_unavailable\" | \"writer_not_initialized\" | \"writer_not_quiesced\" | \"writer_pool_capacity\" | \"writer_registration_required\" | \"writer_upgrade_required\" | undefined",
           "writeRequest?: WriteReceipt | undefined"
         ],
         "name": "OperationError",
@@ -10447,7 +10588,7 @@
         "kind": "function",
         "name": "federatedSearchScope",
         "signature": [
-          "(ctx: OperationContext, sourceIdParam?: string) => { sourceId?: string; sourceIds?: string[]; }"
+          "(ctx: OperationContext, sourceIdParam?: string) => { sourceId?: string; sourceIds?: string[]; aclSubjectIds?: string[]; }"
         ]
       },
       {
@@ -10501,6 +10642,13 @@
       },
       {
         "kind": "function",
+        "name": "pageAccessOpts",
+        "signature": [
+          "(ctx: OperationContext) => { aclSubjectIds?: string[]; }"
+        ]
+      },
+      {
+        "kind": "function",
         "name": "parseTtlParam",
         "signature": [
           "(raw: unknown) => Date | null"
@@ -10529,6 +10677,13 @@
       },
       {
         "kind": "function",
+        "name": "resolveWriteSource",
+        "signature": [
+          "(ctx: OperationContext, requested?: string) => string"
+        ]
+      },
+      {
+        "kind": "function",
         "name": "slugUnderBoundPrefixes",
         "signature": [
           "(prefixes: readonly string[], slug: string) => boolean"
@@ -10545,7 +10700,7 @@
         "kind": "function",
         "name": "thinkSourceScopeOpts",
         "signature": [
-          "(ctx: OperationContext) => { sourceId?: string; allowedSources?: string[]; }"
+          "(ctx: OperationContext) => { aclSubjectIds?: string[]; sourceId?: string; allowedSources?: string[]; }"
         ]
       },
       {
@@ -10610,6 +10765,7 @@
           "applyDecideSweepDeferred: (sourceId: string, op: decideProposals.SweepDeferredOp) => Promise<number>",
           "applyIdentityDecisions: (input: identityDecisionsImpl.ApplyIdentityDecisionsInput) => Promise<identityDecisionsImpl.ApplyIdentityDecisionsResult>",
           "applyRetrievalRatings: (args: RetrievalRatingBatch) => Promise<retrievalFeedbackImpl.AppliedRatingRow[]>",
+          "applyTimelineBaseline: (opts?: { sourceId?: string; }) => Promise<{ created: number; }>",
           "applyTransactionSettings: (names: readonly string[], values: readonly string[]) => Promise<void>",
           "approveAccessPolicyRevision: (sourceId: string, revision: number, actor: string) => Promise<void>",
           "archiveSource: (sourceId: string, ttlHours: number) => Promise<sourceArchiveImpl.ArchivedSourceRow | null>",
@@ -10765,7 +10921,7 @@
           "detachFenceFactRows: (ids: readonly number[]) => Promise<void>",
           "detachFenceRowFacts: (sourceId: string, slug: string, rowNum: number) => Promise<number[]>",
           "disconnect: () => Promise<void>",
-          "discoverOntologyDimensions: (opts?: { sourceId?: string; sourceIds?: string[]; }) => Promise<OntologyDimensionStat[]>",
+          "discoverOntologyDimensions: (opts?: (PageReadScope & { visibility?: OntologyReadOpts[\"visibility\"]; })) => Promise<OntologyDimensionStat[]>",
           "edgeValidityCounts: (opts: { sourceIds?: readonly string[]; staleLimit: number; }) => Promise<linkTemporalImpl.EdgeValidityCounts | null>",
           "endBeliefLifetime: (lifetime: string) => Promise<void>",
           "endWakeWatches: (spec: jobsWake.EndWakeWatches) => Promise<jobsWake.EndedWakeWatch[]>",
@@ -10794,13 +10950,13 @@
           "failEffectRow: (claim: effectWorkerImpl.EffectClaimRef & { reason: string; }) => Promise<void>",
           "filterUnarchivedSourceIds: (ids: readonly string[]) => Promise<string[]>",
           "findAnomalies: (opts: AnomaliesOpts) => Promise<AnomalyResult[]>",
-          "findByTitleFuzzy: (name: string, dirPrefix?: string, minSimilarity?: number, sourceId?: string) => Promise<{ slug: string; similarity: number; } | null>",
+          "findByTitleFuzzy: (name: string, dirPrefix?: string, minSimilarity?: number, sourceId?: string, readScope?: PageReadScope) => Promise<{ slug: string; similarity: number; } | null>",
           "findCandidateDuplicates: (source_id: string, entitySlug: string, factText: string, opts?: { k?: number; embedding?: Float32Array; embeddingModel?: string | null; arm?: \"keyword\"; attributedTo?: FactAttribution | null; excludeMemberPages?: boolean; onlyPage?: string; }) => Promise<FactRow[]>",
           "findDuplicatePage: (sourceId: string, opts: { hash: string; frontmatterId?: string | null; excludeSlug?: string; }) => Promise<{ slug: string; id: number; } | null>",
           "findDuplicatePages: (sourceId: string, inputs: Parameters<typeof pagesImpl.findDuplicatePages>[2]) => Promise<({ slug: string; id: number; } | null)[]>",
           "findExactSlug: (sourceId: string, slugs: readonly string[], opts?: { retired?: boolean; }) => Promise<string | null>",
           "findOntologyConflicts: (opts?: PageReadScope & Pick<OntologyReadOpts, \"minConfidence\" | \"visibility\" | \"excludeDiary\">) => Promise<OntologyConflict[]>",
-          "findOrphanPages: (opts?: { sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; mode?: \"inbound\" | \"islanded\"; scopeInbound?: boolean; }) => Promise<Array<{ slug: string; title: string; domain: string | null; type?: string | null; quarantined?: boolean; source_id?: string; }>>",
+          "findOrphanPages: (opts?: (PageReadScope & { mode?: \"inbound\" | \"islanded\"; scopeInbound?: boolean; })) => Promise<{ slug: string; title: string; domain: string | null; type?: string | null; quarantined?: boolean; source_id?: string; }[]>",
           "findPages: (query: FindPagesQuery) => Promise<FoundPages>",
           "findPagesByTitles: (titleNorms: readonly string[], sourceIds: readonly string[], types: readonly string[], opts?: { excludePrivate?: boolean; }) => Promise<aliasFanoutReadsImpl.TitleHitRow[]>",
           "findPurgeBlockedPublication: (sourceId: string, slugs: string[], ownRequest: string) => Promise<factsPurgeImpl.PurgeBlockedPublication | null>",
@@ -10820,10 +10976,10 @@
           "getCalibrationCurve: (opts: CalibrationCurveOpts, allowList: string[] | undefined) => Promise<CalibrationBucket[]>",
           "getCalleesOf: (qualifiedName: string, opts?: { sourceId?: string; allSources?: boolean; limit?: number; bareFallback?: boolean; chunkId?: number; }) => Promise<CodeEdgeResult[]>",
           "getCallersOf: (qualifiedName: string, opts?: { sourceId?: string; allSources?: boolean; limit?: number; chunkId?: number; }) => Promise<CodeEdgeResult[]>",
-          "getChunkPage: (slug: string, opts: { sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; requireSafeChunks?: boolean; fromIndex: number; limit: number; }) => Promise<{ chunks: Chunk[]; total_chunks: number; max_chunk_index: number | null; }>",
+          "getChunkPage: (slug: string, opts: { aclSubjectIds?: string[]; sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; requireSafeChunks?: boolean; fromIndex: number; limit: number; }) => Promise<{ chunks: Chunk[]; total_chunks: number; max_chunk_index: number | null; }>",
           "getChunkReuseRows: (slug: string, opts?: { sourceId?: string; }) => Promise<ChunkReuseRow[]>",
           "getChunkWindows: (requests: ChunkWindowRequest[], opts: ChunkWindowOpts) => Promise<ChunkWindowPage[]>",
-          "getChunks: (slug: string, opts?: { sourceId?: string; sourceIds?: string[]; includeEmbedding?: boolean; excludePrivate?: boolean; requireSafeChunks?: boolean; includeUnsealed?: boolean; }) => Promise<Chunk[]>",
+          "getChunks: (slug: string, opts?: { aclSubjectIds?: string[]; sourceId?: string; sourceIds?: string[]; includeEmbedding?: boolean; excludePrivate?: boolean; requireSafeChunks?: boolean; includeUnsealed?: boolean; }) => Promise<Chunk[]>",
           "getChunksWithEmbeddings: (slug: string, opts?: { sourceId?: string; includeUnsealed?: boolean; }) => Promise<Chunk[]>",
           "getCodeTraversalCache: (key: codeTraversalCache.CodeTraversalCacheKey) => Promise<codeTraversalCache.CodeTraversalCacheRow | null>",
           "getConfig: (key: string, _opts?: { timeoutMs?: number; }) => Promise<string | null>",
@@ -10847,6 +11003,8 @@
           "getOnThisDay: (opts?: PageReadScope & { date?: string; limit?: number; }) => Promise<ChronicleTimelineRow[]>",
           "getOntology: (entitySlug: string, opts?: OntologyReadOpts) => Promise<OntologyValue[]>",
           "getPage: (slug: string, opts?: PageSnapshotOptions) => Promise<Page | null>",
+          "getPageById: (pageId: number, opts?: (PageReferenceOpts & { includeDeleted?: boolean; })) => Promise<Page | null>",
+          "getPageLayers: (slug: string, opts?: (PageReferenceOpts & { includeDeleted?: boolean; })) => Promise<Page[]>",
           "getPageSealState: (pageId: number) => Promise<{ chunker_version: number | null; } | null>",
           "getPageTimestamps: (slugs: string[]) => Promise<Map<string, Date>>",
           "getRawData: (slug: string, source?: string, opts?: PageReadScope & { includeDeleted?: boolean; }) => Promise<RawData[]>",
@@ -10857,7 +11015,7 @@
           "getSource: (sourceId: string, _opts?: { timeoutMs?: number; }) => Promise<SourceDetailRow | null>",
           "getSourceStrictness: (sourceId: string) => Promise<boolean>",
           "getStats: (opts?: { sourceId?: string; sourceIds?: string[]; }) => Promise<BrainStats>",
-          "getTags: (slug: string, opts?: { sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; liveOnly?: boolean; }) => Promise<string[]>",
+          "getTags: (slug: string, opts?: { sourceId?: string; sourceIds?: string[]; aclSubjectIds?: string[]; excludePrivate?: boolean; liveOnly?: boolean; }) => Promise<string[]>",
           "getTakeEmbeddings: (ids: number[]) => Promise<Map<number, Float32Array>>",
           "getTimeline: (slug: string, opts?: TimelineOpts) => Promise<TimelineEntry[]>",
           "getTimelineForDate: (date: string, opts?: ChronicleTimelineOpts) => Promise<ChronicleTimelineRow[]>",
@@ -11058,7 +11216,7 @@
           "listKnownNames: (opts: knownNamesImpl.KnownNamesStatementOpts) => Promise<knownNamesImpl.KnownNamesRow[]>",
           "listLexicalContestCandidates: (opts: { sourceId: string; entitySlug: string; kind: string; visibility: string; pageSlug?: string; writer: TrustTier; }) => Promise<{ id: number; fact: string; trust_tier: string; }[]>",
           "listLifetimeClaimEvents: (sourceId: string, lifetimes: readonly string[], after: number) => Promise<{ id: number; claim: string | null; claim_fp: string | null; }[]>",
-          "listLinkSources: (opts?: { sourceId?: string; sourceIds?: string[]; }) => Promise<{ link_source: string | null; count: number; }[]>",
+          "listLinkSources: (opts?: PageReadScope) => Promise<{ link_source: string | null; count: number; }[]>",
           "listLiveChunksByIds: (ids: number[], policy: PageReadPolicy, floor: TrustTier | undefined) => Promise<contradictionsCycleImpl.LiveChunkRow[]>",
           "listLiveEmbedSegments: (pageId: number) => Promise<SegmentedWritesSql.LiveEmbedSegmentRow[]>",
           "listLiveFencePageIds: (pageIds: readonly number[]) => Promise<number[]>",
@@ -11169,7 +11327,7 @@
           "listStoredTimelineRows: (sourceId: string, slug: string) => Promise<StoredTimelineRow[]>",
           "listStoredTimelineRowsOrdered: (pageId: number) => Promise<timelineReadsImpl.OwnTimelineRow[]>",
           "listStuckActiveJobsByName: () => Promise<{ name: string; n: number; }[]>",
-          "listSupersessions: (source_id: string, opts?: { since?: Date; limit?: number; visibility?: (\"private\" | \"world\")[]; eligibility?: FactListOpts[\"eligibility\"]; excludePrivate?: boolean; }) => Promise<FactRow[]>",
+          "listSupersessions: (source_id: string, opts?: { since?: Date; limit?: number; visibility?: (\"private\" | \"world\")[]; eligibility?: FactListOpts[\"eligibility\"]; excludePrivate?: boolean; aclSubjectIds?: string[]; }) => Promise<FactRow[]>",
           "listSynopsisSourceIds: () => Promise<string[]>",
           "listTakeIdsLeavingFence: (pageId: number, fence: takesReads.TakesLeavingFence) => Promise<number[]>",
           "listTakeRowsForPage: (pageId: number) => Promise<{ row_num: number; claim: string; }[]>",
@@ -11499,7 +11657,7 @@
           "readPageReferenceDate: (sourceId: string, slug: string) => Promise<string | null>",
           "readPageSizeRows: (sourceId: string, maxBytes: number, slugs: readonly string[] | null) => Promise<sourcesImpl.PageSizeRow[]>",
           "readPageSnapshot: (slug: string, opts?: PageSnapshotOptions) => Promise<PageSnapshot | null>",
-          "readPageSnapshotsBatch: (refs: ReadonlyArray<{ slug: string; sourceId: string; }>, opts?: { maxBytes?: number; includeDeleted?: boolean; absentIsNull?: boolean; }) => Promise<PageSnapshotBatch>",
+          "readPageSnapshotsBatch: (refs: readonly { slug: string; sourceId: string; }[], opts?: { maxBytes?: number; includeDeleted?: boolean; absentIsNull?: boolean; aclSubjectIds?: string[]; excludePrivate?: boolean; }) => Promise<PageSnapshotBatch>",
           "readPageStampTimes: (slugs: string[], sourceIds: string[]) => Promise<PageStampTimeRow[]>",
           "readPageTierRef: (pageId: number) => Promise<takesReads.PageTierRef | null>",
           "readPageTierRows: (ids: readonly number[]) => Promise<(takesReads.PageTierRef & { id: number; })[]>",
@@ -11790,8 +11948,8 @@
           "transitionDecideProposal: (id: number, from: decideProposals.ProposalStatus, to: decideProposals.ProposalStatus, state?: { before?: string | null; after?: string | null; }) => Promise<boolean>",
           "transitionDecideReviewProposal: (id: number, from: string, to: string) => Promise<boolean>",
           "traverseGraph: (slug: string, depth?: number, opts?: TraverseGraphOpts) => Promise<GraphNode[]>",
-          "traversePaths: (slug: string, opts?: { depth?: number; linkType?: string; direction?: \"in\" | \"out\" | \"both\"; sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; }) => Promise<GraphPath[]>",
-          "traversePathsDetailed: (slug: string, opts?: { depth?: number; linkType?: string; direction?: \"in\" | \"out\" | \"both\"; sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; }) => Promise<{ paths: GraphPath[]; truncated: boolean; }>",
+          "traversePaths: (slug: string, opts?: (LinkReadScope & { depth?: number; linkType?: string; direction?: \"both\" | \"in\" | \"out\"; })) => Promise<GraphPath[]>",
+          "traversePathsDetailed: (slug: string, opts?: (LinkReadScope & { depth?: number; linkType?: string; direction?: \"both\" | \"in\" | \"out\"; })) => Promise<{ paths: GraphPath[]; truncated: boolean; }>",
           "unsetConfig: (key: string) => Promise<number>",
           "updateFenceFactCells: (sourceId: string, id: number | string, cells: FenceFactCells) => Promise<void>",
           "updatePageBodyForPurge: (sourceId: string, pageId: number, compiled: string, timeline: string, hash: string) => Promise<void>",
@@ -12238,7 +12396,7 @@
         "members": [
           "auto_packing?: \"off\" | \"cap_only\" | \"breadth_capped\" | \"depth_first\" | undefined",
           "budget_tokens?: number | undefined",
-          "caller?: { remote?: boolean; sourceId?: string; sourceIds?: string[]; excludePrivate?: boolean; minTrust?: TrustTier; } | undefined",
+          "caller?: (PageReadScope & { remote?: boolean; }) | undefined",
           "detail?: \"low\" | \"medium\" | \"high\" | undefined",
           "hits: FrozenHit[]",
           "query?: string | undefined",
@@ -12371,6 +12529,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "detail?: \"low\" | \"medium\" | \"high\" | undefined",
           "excludePrivate?: boolean | undefined",
           "minTrust?: \"user_confirmed\" | \"operator_curated\" | \"tool_observed\" | \"agent_written\" | \"unknown\" | \"external_untrusted\" | undefined",
@@ -12882,6 +13041,7 @@
           "_searchModeInput?: ResolveSearchModeInput | undefined",
           "_telemetryCacheStatus?: \"miss\" | \"disabled\" | undefined",
           "_timings?: StageTimer | undefined",
+          "aclSubjectIds?: string[] | undefined",
           "adaptiveReturn?: AdaptiveReturnInput",
           "afterDate?: string | undefined",
           "afterDateInclusive?: boolean | undefined",
@@ -12965,12 +13125,16 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "excludeSlugPrefixes?: string[] | undefined",
           "excludeSlugs?: string[] | undefined",
+          "minTrust?: \"agent_written\" | \"external_untrusted\" | \"operator_curated\" | \"tool_observed\" | \"unknown\" | \"user_confirmed\" | undefined",
           "requireSafeChunks?: boolean | undefined",
           "sourceId?: string | undefined",
           "sourceIds?: string[] | undefined",
+          "suppressFlagged?: boolean | undefined",
+          "takesHoldersAllowList?: string[] | undefined",
           "type?: string | undefined",
           "types?: string[] | undefined"
         ],
@@ -12986,6 +13150,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "applyBacklinks: boolean",
           "decayMap?: RecencyDecayMap | undefined",
           "excludePrivate?: boolean | undefined",
@@ -13111,7 +13276,7 @@
         "kind": "function",
         "name": "cacheScopeKey",
         "signature": [
-          "(opts?: { sourceId?: string; sourceIds?: string[]; }) => string"
+          "(opts?: { sourceId?: string; sourceIds?: string[]; aclSubjectIds?: string[]; }) => string"
         ]
       },
       {
@@ -13739,6 +13904,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "allowFallback?: boolean | undefined",
           "allowedSources?: string[] | undefined",
           "anchor?: string | undefined",
@@ -13964,6 +14130,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "lookback_days?: number | undefined",
           "minTrust?: \"user_confirmed\" | \"operator_curated\" | \"tool_observed\" | \"agent_written\" | \"unknown\" | \"external_untrusted\" | undefined",
@@ -14025,6 +14192,15 @@
       {
         "kind": "interface",
         "members": [
+          "page_id: number",
+          "slug: string",
+          "source_id: string"
+        ],
+        "name": "BrainPageRef"
+      },
+      {
+        "kind": "interface",
+        "members": [
           "chunk_count: number",
           "embedded_count: number",
           "link_count: number",
@@ -14074,6 +14250,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "degreeLinkTypes: string[]",
           "excludePrivate?: boolean | undefined",
           "linkTypes: string[]",
@@ -14094,6 +14271,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "kind?: string | undefined",
           "limit?: number | undefined",
@@ -14468,6 +14646,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "includeDeleted?: boolean | undefined",
           "minTrust?: \"user_confirmed\" | \"operator_curated\" | \"tool_observed\" | \"agent_written\" | \"unknown\" | \"external_untrusted\" | undefined",
@@ -14482,7 +14661,9 @@
         "kind": "interface",
         "members": [
           "depth: number",
-          "links: { to_slug: string; link_type: string; }[]",
+          "links: { to: BrainPageRef; to_slug: string; to_source_id: string; to_page_id: number; link_type: string; }[]",
+          "page_id: number",
+          "ref: BrainPageRef",
           "slug: string",
           "source_id: string",
           "title: string",
@@ -14495,9 +14676,11 @@
         "members": [
           "context: string",
           "depth: number",
+          "from: BrainPageRef",
           "from_slug: string",
           "from_source_id: string",
           "link_type: string",
+          "to: BrainPageRef",
           "to_slug: string",
           "to_source_id: string"
         ],
@@ -14542,6 +14725,8 @@
         "members": [
           "created_at: Date",
           "id: number",
+          "last_write_client_id?: string | null | undefined",
+          "last_write_client_name?: string | null | undefined",
           "pages_updated: string[]",
           "source_id: string",
           "source_ref: string",
@@ -14553,6 +14738,8 @@
       {
         "kind": "interface",
         "members": [
+          "last_write_client_id?: string | null | undefined",
+          "last_write_client_name?: string | null | undefined",
           "pages_updated: string[]",
           "source_id?: string | undefined",
           "source_ref: string",
@@ -14575,6 +14762,8 @@
         "kind": "interface",
         "members": [
           "context: string",
+          "from: BrainPageRef",
+          "from_page_id: number",
           "from_slug: string",
           "from_source_id: string",
           "link_source?: string | null | undefined",
@@ -14582,6 +14771,8 @@
           "origin_field?: string | null | undefined",
           "origin_slug?: string | null | undefined",
           "origin_source_id?: string | null | undefined",
+          "to: BrainPageRef",
+          "to_page_id: number",
           "to_slug: string",
           "to_source_id: string"
         ],
@@ -14640,6 +14831,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "asof?: string | undefined",
           "excludeDiary?: boolean | undefined",
           "excludePrivate?: boolean | undefined",
@@ -14678,6 +14870,7 @@
       {
         "kind": "interface",
         "members": [
+          "acl_subject_ids?: string[] | null | undefined",
           "body_bytes?: number | null | undefined",
           "body_storage?: BodyStorage | undefined",
           "compiled_truth: string",
@@ -14686,6 +14879,10 @@
           "corpus_generation?: string | null | undefined",
           "created_at: Date",
           "deleted_at?: Date | null | undefined",
+          "document_acl_generation?: number | null | undefined",
+          "document_id?: string | null | undefined",
+          "document_version_hash?: string | null | undefined",
+          "document_version_sequence?: number | null | undefined",
           "effective_date?: Date | null | undefined",
           "effective_date_source?: EffectiveDateSource | null | undefined",
           "emotional_weight?: number | undefined",
@@ -14695,6 +14892,8 @@
           "ingested_at?: Date | null | undefined",
           "ingested_via?: string | null | undefined",
           "knowledge_revision?: string | undefined",
+          "last_write_client_id?: string | null | undefined",
+          "last_write_client_name?: string | null | undefined",
           "salience_touched_at?: Date | null | undefined",
           "slug: string",
           "source_id: string",
@@ -14714,6 +14913,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "effective_after?: string | undefined",
           "effective_before?: string | undefined",
           "excludePrivate?: boolean | undefined",
@@ -14740,16 +14940,23 @@
       {
         "kind": "interface",
         "members": [
+          "acl_subject_ids?: string[] | null | undefined",
           "chunker_version?: number | null | undefined",
           "compiled_truth: string",
           "content_author?: string | null | undefined",
           "content_hash?: string | undefined",
+          "document_acl_generation?: number | null | undefined",
+          "document_id?: string | null | undefined",
+          "document_version_hash?: string | null | undefined",
+          "document_version_sequence?: number | null | undefined",
           "effective_date?: Date | null | undefined",
           "effective_date_source?: EffectiveDateSource | null | undefined",
           "frontmatter?: Record<string, unknown> | undefined",
           "import_filename?: string | null | undefined",
           "ingested_at?: Date | null | undefined",
           "ingested_via?: string | null | undefined",
+          "last_write_client_id?: string | null | undefined",
+          "last_write_client_name?: string | null | undefined",
           "page_kind?: PageKind | undefined",
           "source_kind?: string | null | undefined",
           "source_path?: string | null | undefined",
@@ -14771,6 +14978,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "minTrust?: \"user_confirmed\" | \"operator_curated\" | \"tool_observed\" | \"agent_written\" | \"unknown\" | \"external_untrusted\" | undefined",
           "requireSafeChunks?: boolean | undefined",
@@ -14784,6 +14992,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "excludePrivate?: boolean | undefined",
           "minTrust?: \"user_confirmed\" | \"operator_curated\" | \"tool_observed\" | \"agent_written\" | \"unknown\" | \"external_untrusted\" | undefined",
           "requireSafeChunks?: boolean | undefined",
@@ -14855,6 +15064,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "depth?: number | undefined",
           "direction?: \"both\" | \"in\" | \"out\" | undefined",
           "excludePrivate?: boolean | undefined",
@@ -14909,6 +15119,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "days?: number | undefined",
           "excludePrivate?: boolean | undefined",
           "limit?: number | undefined",
@@ -14942,6 +15153,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "adaptiveReturn?: AdaptiveReturnInput",
           "afterDate?: string | undefined",
           "afterDateInclusive?: boolean | undefined",
@@ -15158,6 +15370,7 @@
       {
         "kind": "interface",
         "members": [
+          "aclSubjectIds?: string[] | undefined",
           "after?: string | undefined",
           "before?: string | undefined",
           "eligibility?: ReadEligibility | undefined",

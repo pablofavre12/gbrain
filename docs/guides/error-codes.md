@@ -5,7 +5,7 @@ Every gbrain error carries a stable `code`. Read `code` first and fall back to `
 (older servers send only `error`); then follow `fix.next` as described in
 [AGENT_OPERATOR_v1](../protocol/AGENT_OPERATOR_v1.md). Exit codes are in [exit codes](exit-codes.md).
 Offline, `gbrain errors <code>` prints the full row and `gbrain errors --changed` lists legacy pairs.
-For all 1004 codes with full `why`, `next step`, `verify`, and override details, see the
+For all 1012 codes with full `why`, `next step`, `verify`, and override details, see the
 [Error codes catalog](../reference/error-codes-catalog.md).
 
 **Say to your agent:** *"gbrain returned an error code I don't recognize. Look it up and tell me what to do."*
@@ -49,6 +49,8 @@ Under contract v1 an `error` value never changes. Where a surface sends a legacy
 
 | `error` (frozen) | `code` (canonical) | Meaning |
 |---|---|---|
+| `AMBIGUOUS_PAGE_REF` | [`ambiguous_page_ref`](../reference/error-codes-catalog.md#ambiguous_page_ref) | The slug identifies pages in more than one authorized source. |
+| `DOCUMENT_VERSION_CONFLICT` | [`document_version_conflict`](../reference/error-codes-catalog.md#document_version_conflict) | The document identity, sequence or hash does not match the current page. |
 | `invalid_params` | [`change_reason_rejected`](../reference/error-codes-catalog.md#change_reason_rejected) | The write's reason was refused before anything was admitted: it is longer than 500 characters, or it looks like it holds a secret. |
 | `invalid_params` | [`fact_withdrawn`](../reference/error-codes-catalog.md#fact_withdrawn) | `remember`, or an owner `gbrain trust release` that writes a held fact into its entity page's `## Facts` table (a managed brain), refused a claim that was explicitly forgotten for this subject (wire `invalid_params`, message prefix `fact_withdrawn:`); nothing was saved, and a refused release leaves the fact held. |
 | `permission_denied` | [`insufficient_scope`](../reference/error-codes-catalog.md#insufficient_scope) | The connection lacks the OAuth scope the operation requires. |
@@ -85,6 +87,7 @@ Codes whose default `docs` URL points to this page. Click any code for its full 
 | <a id="acknowledgment_unavailable"></a>[`acknowledgment_unavailable`](../reference/error-codes-catalog.md#acknowledgment_unavailable) | unavailable | 1 | This batch is unknown or outside the retained replay window. |
 | <a id="admission_paused"></a>[`admission_paused`](../reference/error-codes-catalog.md#admission_paused) | host_only | 1 | `sync.admission` is not `normal`, so a managed sync's destructive write (a delete or a keep_db DB-wins reconcile) was not admitted, or was cancelled before it published; nothing was written. |
 | <a id="ambiguous_id"></a>[`ambiguous_id`](../reference/error-codes-catalog.md#ambiguous_id) | caller | 1 | The legacy id matches multiple readable pages. |
+| <a id="ambiguous_page_ref"></a>[`ambiguous_page_ref`](../reference/error-codes-catalog.md#ambiguous_page_ref) | caller | 1 | The slug identifies pages in more than one authorized source. |
 | <a id="ambiguous_skill"></a>[`ambiguous_skill`](../reference/error-codes-catalog.md#ambiguous_skill) | caller | 1 | This name belongs to multiple authorized sources. |
 | <a id="append_links_fence"></a>[`append_links_fence`](../reference/error-codes-catalog.md#append_links_fence) | caller | 1 | append_page text held a links fence marker, so nothing was appended. |
 | <a id="approval_required"></a>[`approval_required`](../reference/error-codes-catalog.md#approval_required) | consent | 1 | The change needs the owner's explicit approval before it can proceed. |
@@ -136,6 +139,7 @@ Codes whose default `docs` URL points to this page. Click any code for its full 
 | <a id="connector_holds_exhausted"></a>[`connector_holds_exhausted`](../reference/error-codes-catalog.md#connector_holds_exhausted) | caller | 1 | The source holds the maximum number of failed items; its cursor did not advance. |
 | <a id="connector_intent_outdated"></a>[`connector_intent_outdated`](../reference/error-codes-catalog.md#connector_intent_outdated) | caller | 1 | The connector request no longer matches the stored connector intent. |
 | <a id="consent_required"></a>[`consent_required`](../reference/error-codes-catalog.md#consent_required) | consent | 1 | A paid step is waiting for the user's opt-in, so it was skipped and nothing was spent. |
+| <a id="content_conflict"></a>[`content_conflict`](../reference/error-codes-catalog.md#content_conflict) | caller | 1 | The expected source, page identity or content hash changed. |
 | <a id="content_rejected"></a>[`content_rejected`](../reference/error-codes-catalog.md#content_rejected) | caller | 1 | The content-sanity gate rejected the content because the operator set `content_sanity.junk_disposition` to `reject`. |
 | <a id="corpus_chat_unavailable"></a>[`corpus_chat_unavailable`](../reference/error-codes-catalog.md#corpus_chat_unavailable) | unavailable | 1 | The sweep's corpus pass stopped because the extraction model is not servable in this process; the captured session files stay pending (no `.ingested` sidecar), so nothing was lost. |
 | <a id="corpus_window_backoff"></a>[`corpus_window_backoff`](../reference/error-codes-catalog.md#corpus_window_backoff) | retryable | 1 | A corpus window failed after its model call and waits out its retry delay (the next sweep, then 10, 20 and 40 minutes) before the sweep pays for it again. |
@@ -161,6 +165,7 @@ Codes whose default `docs` URL points to this page. Click any code for its full 
 | <a id="document_limit_exceeded"></a>[`document_limit_exceeded`](../reference/error-codes-catalog.md#document_limit_exceeded) | caller | 1 | Document conversion or image decoding refused the file because it exceeded a resource safety budget (input bytes, decompression ratio, archive entries, overlapping extents, XML/SVG nodes or depth, image pixels, or output bytes), so nothing was written. |
 | <a id="document_unreadable"></a>[`document_unreadable`](../reference/error-codes-catalog.md#document_unreadable) | caller | 1 | Document conversion refused a corrupted, truncated, or malformed container or XML/SVG payload, so nothing was written. |
 | <a id="document_unsupported"></a>[`document_unsupported`](../reference/error-codes-catalog.md#document_unsupported) | caller | 1 | Document conversion refused an unsupported format, container feature (such as ZIP64, multi-disk spans, non-DEFLATE codecs, symlinks, path traversal, or a spoofed extension), or a binary type without an installed converter, so nothing was written. |
+| <a id="document_version_conflict"></a>[`document_version_conflict`](../reference/error-codes-catalog.md#document_version_conflict) | caller | 1 | The document identity, sequence or hash does not match the current page. |
 | <a id="effect_not_failed"></a>[`effect_not_failed`](../reference/error-codes-catalog.md#effect_not_failed) | caller | 1 | Only a failed, non-running embedding effect can be explicitly retried. |
 | <a id="embedding_budget_below_worst_case"></a>[`embedding_budget_below_worst_case`](../reference/error-codes-catalog.md#embedding_budget_below_worst_case) | unavailable | 1 | The embedding migration cap is below its worst-case cost; nothing was changed. |
 | <a id="embedding_configuration"></a>[`embedding_configuration`](../reference/error-codes-catalog.md#embedding_configuration) | host_only | 1 | The brain's embedding configuration is invalid. |
@@ -275,6 +280,11 @@ Codes whose default `docs` URL points to this page. Click any code for its full 
 | <a id="postgres_tls_required"></a>[`postgres_tls_required`](../reference/error-codes-catalog.md#postgres_tls_required) | host_only | 1 | TLS was required by default for a non-local Postgres host, and the server does not accept TLS connections, so gbrain did not connect. |
 | <a id="profile_incompatible"></a>[`profile_incompatible`](../reference/error-codes-catalog.md#profile_incompatible) | caller | 1 | The stored profile is incompatible with this operation. |
 | <a id="projection_pending"></a>[`projection_pending`](../reference/error-codes-catalog.md#projection_pending) | retryable | 1 | The current text projection is not ready. |
+| <a id="proposal_already_confirmed"></a>[`proposal_already_confirmed`](../reference/error-codes-catalog.md#proposal_already_confirmed) | caller | 1 | The confirmed proposal cannot be cancelled. |
+| <a id="proposal_cancelled"></a>[`proposal_cancelled`](../reference/error-codes-catalog.md#proposal_cancelled) | caller | 1 | The page-write proposal was cancelled. |
+| <a id="proposal_confirmation_in_progress"></a>[`proposal_confirmation_in_progress`](../reference/error-codes-catalog.md#proposal_confirmation_in_progress) | retryable | 1 | The proposal has an accepted confirmation in progress. |
+| <a id="proposal_not_cancellable"></a>[`proposal_not_cancellable`](../reference/error-codes-catalog.md#proposal_not_cancellable) | caller | 1 | The proposal state does not allow cancellation. |
+| <a id="proposal_not_confirmable"></a>[`proposal_not_confirmable`](../reference/error-codes-catalog.md#proposal_not_confirmable) | caller | 1 | The proposal state does not allow confirmation. |
 | <a id="provenance_required"></a>[`provenance_required`](../reference/error-codes-catalog.md#provenance_required) | caller | 1 | provenance is required and must be non-empty. |
 | <a id="provider_response_unparseable"></a>[`provider_response_unparseable`](../reference/error-codes-catalog.md#provider_response_unparseable) | host_only | 1 | A model provider answered with a success status, but its response body could not be parsed as one JSON document; no response text is kept. |
 | <a id="publication_pending"></a>[`publication_pending`](../reference/error-codes-catalog.md#publication_pending) | retryable | 1 | The catalog adoption is accepted but not fully committed. |

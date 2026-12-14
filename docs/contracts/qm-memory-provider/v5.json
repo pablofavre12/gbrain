@@ -525,6 +525,10 @@
         "input_schema": {
           "type": "object",
           "properties": {
+            "page_id": {
+              "type": "number",
+              "description": "Exact authorized root page id; alternative to slug."
+            },
             "slug": {
               "type": "string",
               "description": "Page slug."
@@ -573,9 +577,7 @@
               "description": "Local CLI only: every row, paging internally."
             }
           },
-          "required": [
-            "slug"
-          ]
+          "required": []
         },
         "personal_only": true,
         "scope_read": true,
@@ -620,7 +622,19 @@
           "properties": {
             "slug": {
               "type": "string",
-              "description": "Page slug."
+              "description": "Slug, or use page_id."
+            },
+            "page_id": {
+              "type": "number",
+              "description": "Exact page identity within the read grant."
+            },
+            "source": {
+              "type": "string",
+              "description": "Alias for source_id."
+            },
+            "include_layers": {
+              "type": "boolean",
+              "description": "Read every authorized layer of this exact slug."
             },
             "fuzzy": {
               "type": "boolean",
@@ -760,9 +774,7 @@
               "description": "YYYY-MM-DD: edition in force then. No valid_time in reply: current page."
             }
           },
-          "required": [
-            "slug"
-          ]
+          "required": []
         },
         "personal_only": true,
         "scope_read": true,
