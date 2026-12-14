@@ -1,26 +1,23 @@
 import postgres from '#postgres'
-import { claimOwner } from './persistence/claim-phase.ts';
+import { claimOwner, isOneShotCommand } from './persistence/claim-phase.ts';
 import { traceSqlOptions } from './sql-trace.ts';
+import { postgresSecurityConnectError, withPgTls } from './pg-tls.ts';
+import { beginReadWrite } from './postgres-engine/read-write-transactions.ts';
+import { warnPoolerPrepareOffOnce } from './pooler-notice.ts';
 import { GBrainError, type EngineConfig } from './types.ts';
 import { SCHEMA_SQL } from './schema-embedded.generated.ts';
 import { applyPostgresForwardReferenceBootstrap } from './engine-sql/bootstrap.ts';
 import type { BrainEngine } from './engine.ts';
 import { verifySchema } from './schema-verify.ts';
+import { POOL_END_TIMEOUT_SECONDS } from './pool-end-timeout.ts';
 import { isConnectTimeoutError, isRetryableConnError } from './retry-matcher.ts';
-import { loadSharedParameterTypes, sharedParameterTypes, type SharedParameterTypes } from './pg-type-cache.ts';
+import { classifyPgAccessError } from './pg-access-classify.ts';
+import { loadSharedParameterTypes, sharedArrayTypes, sharedParameterTypes, type SharedArrayTypes, type SharedParameterTypes } from './pg-type-cache.ts';
 
 let sql: ReturnType<typeof postgres> | null = null;
 let connectedUrl: string | null = null;
 
-/**
- * #1972: hard upper bound (seconds) on a single pool `.end()` drain. postgres.js
- * accepts `{ timeout }` but applies it internally — against PgBouncer
- * transaction-mode the drain can still hang, and a stubbed `.end()` ignores it
- * entirely. So `endPoolBounded` ALSO wraps each end in a gbrain-owned
- * Promise.race and passes this value as the postgres.js hint so a healthy drain
- * still finishes fast.
- */
-export const POOL_END_TIMEOUT_SECONDS = 2;
+export { POOL_END_TIMEOUT_SECONDS };
 
 /**
  * #1972: end a postgres.js pool with a gbrain-owned hard bound. Resolves as soon
@@ -55,6 +52,14 @@ export async function endPoolBounded(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/** Terminate a pool whose startup probe failed so opened sockets do not hold pooler slots until idle_timeout. */
+export async function endFailedPool(
+  pool: { end: (opts?: { timeout?: number }) => Promise<void> },
+): Promise<void> {
+  // silent-read-ok: tearing down a failed connect pool; caller rethrows the original connect error
+  await pool.end({ timeout: 0 }).catch(() => {});
 }
 
 /**
@@ -150,6 +155,21 @@ export function readPoolPipelineOptions(url: string): { max_pipeline?: number } 
   return value === null ? {} : { max_pipeline: value };
 }
 
+/** Pipeline depth inside a transaction on a pool that does not pipeline across transactions (#6930). */
+export const TRANSACTION_PIPELINE_DEPTH = 100;
+
+/**
+ * #6930: a read-side pool that `resolveReadPoolPipeline` keeps from pipelining (a transaction-mode pooler) still
+ * pipelines the statements of one transaction on the connection its owner holds (sql.begin, sql.reserve): the pooler
+ * pins one server connection from BEGIN until the transaction ends, and the driver never sends a statement behind one
+ * that may end the transaction, so #6543's boundary stays closed. Prepared statements stay off (`resolvePrepare`).
+ * `GBRAIN_PG_TXN_PIPELINE=0` restores one round trip per statement.
+ */
+export function transactionPipelineOptions(url: string): { transaction_pipeline?: number } {
+  const off = process.env.GBRAIN_PG_TXN_PIPELINE === '0' || process.env.GBRAIN_PG_TXN_PIPELINE === 'false';
+  return !off && resolveReadPoolPipeline(url).value === 0 ? { transaction_pipeline: TRANSACTION_PIPELINE_DEPTH } : {};
+}
+
 /**
  * Seconds a pool waits for a connection before giving up with CONNECT_TIMEOUT
  * when its URL names no `connect_timeout` of its own.
@@ -174,9 +194,17 @@ const MAX_CONNECT_TIMEOUT_S = Math.floor(0x7fffffff / 1000);
 export function resolveSharedTypes(url?: string): SharedParameterTypes | false {
   return sharedParameterTypes(url);
 }
-/** Forgets the shared parameter types of these pools; a schema change may have changed them. */
+/** #6930: the array types every pool for this database target shares, so only the process's first connection fetches them. */
+export function resolveArrayTypes(url?: string): SharedArrayTypes | null {
+  return sharedArrayTypes(url);
+}
+/** Forgets the shared parameter and array types of these pools; a schema change may have changed them. */
 export function clearSharedTypes(...pools: unknown[]): void {
-  for (const pool of pools) (pool as { options?: { shared_types?: Map<string, number[]> | null } } | null)?.options?.shared_types?.clear();
+  for (const pool of pools) {
+    const options = (pool as { options?: { shared_types?: Map<string, number[]> | null; array_types?: SharedArrayTypes | null } } | null)?.options;
+    options?.shared_types?.clear();
+    if (options?.array_types) options.array_types.rows = null;
+  }
 }
 
 /**
@@ -185,7 +213,8 @@ export function clearSharedTypes(...pools: unknown[]): void {
  * it) in the same round trip and loads them; a database without a `config`
  * table falls back to `SELECT 1`.
  */
-export async function checkPoolAndLoadSharedTypes(pool: ReturnType<typeof postgres>, url: string): Promise<void> {
+/** `persisted: false` (an engine opened from settings) keeps the shared descriptions in this process and reads no file under the home. */
+export async function checkPoolAndLoadSharedTypes(pool: ReturnType<typeof postgres>, url: string, opts: { persisted?: boolean } = {}): Promise<void> {
   let rows: Array<{ server: string; schema: string | null; database: string | null }>;
   try {
     rows = await pool.unsafe(`SELECT current_setting('server_version_num') AS server, (SELECT value FROM config WHERE key='version') AS schema,
@@ -195,7 +224,7 @@ export async function checkPoolAndLoadSharedTypes(pool: ReturnType<typeof postgr
     await pool`SELECT 1`;
     return;
   }
-  loadSharedParameterTypes(url, String(rows[0]?.server ?? ''), rows[0]?.schema ?? null, rows[0]?.database ?? null);
+  if (opts.persisted !== false) loadSharedParameterTypes(url, String(rows[0]?.server ?? ''), rows[0]?.schema ?? null, rows[0]?.database ?? null);
 }
 
 /**
@@ -233,6 +262,56 @@ export function resolvePoolSize(explicit?: number): number {
   return DEFAULT_POOL_SIZE_FALLBACK;
 }
 
+const processEnv = (): Record<string, string | undefined> => process.env;
+
+export const DEFAULT_POOL_IDLE_TIMEOUT_S = 20;
+/** Max safe 32-bit signed setTimeout delay in seconds (Math.floor(2_147_483_647 / 1000)). */
+export const MAX_POOL_IDLE_TIMEOUT_S = 2_147_483;
+
+let warnedBadIdleTimeout = false;
+/** Test-only: reset the warn-once latch. */
+export function _resetIdleTimeoutWarningForTests(): void {
+  warnedBadIdleTimeout = false;
+}
+
+/**
+ * Client-pool idle connection timeout in seconds for every postgres() call
+ * site (module singleton, engine instance pool, ConnectionManager read +
+ * direct pools). Default stays 20 s to preserve #5370 (idle pool drain) and
+ * #9712 (scale-to-zero). Override via GBRAIN_POOL_IDLE_TIMEOUT_S:
+ *
+ *   GBRAIN_POOL_IDLE_TIMEOUT_S=300  # keep warm for 5 min without keepalives
+ *   GBRAIN_POOL_IDLE_TIMEOUT_S=0    # disable idle closing (null in postgres.js)
+ */
+export function resolveIdleTimeoutSeconds(
+  env: Record<string, string | undefined> = processEnv(),
+): number | null {
+  const raw = env.GBRAIN_POOL_IDLE_TIMEOUT_S;
+  if (raw !== undefined && raw !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && Number.isInteger(parsed) && parsed >= 0) {
+      if (parsed === 0) return null;
+      if (parsed > MAX_POOL_IDLE_TIMEOUT_S) {
+        if (!warnedBadIdleTimeout) {
+          warnedBadIdleTimeout = true;
+          process.stderr.write(
+            `[gbrain] Clamping GBRAIN_POOL_IDLE_TIMEOUT_S=${parsed} to ${MAX_POOL_IDLE_TIMEOUT_S}s (max 32-bit timer; use 0 to disable idle closing)\n`,
+          );
+        }
+        return MAX_POOL_IDLE_TIMEOUT_S;
+      }
+      return parsed;
+    }
+    if (!warnedBadIdleTimeout) {
+      warnedBadIdleTimeout = true;
+      process.stderr.write(
+        `[gbrain] Ignoring invalid GBRAIN_POOL_IDLE_TIMEOUT_S=${JSON.stringify(raw)} (want a non-negative integer of seconds; 0 disables); using the ${DEFAULT_POOL_IDLE_TIMEOUT_S}s default\n`,
+      );
+    }
+  }
+  return DEFAULT_POOL_IDLE_TIMEOUT_S;
+}
+
 let warnedBadMaxLifetime = false;
 /** Test-only: reset the warn-once latch. */
 export function _resetMaxLifetimeWarningForTests(): void {
@@ -263,7 +342,7 @@ export function _resetMaxLifetimeWarningForTests(): void {
  * default. The env param is injectable so tests never mutate process.env.
  */
 export function resolveMaxLifetimeSeconds(
-  env: Record<string, string | undefined> = process.env,
+  env: Record<string, string | undefined> = processEnv(),
 ): number | null | (() => number) {
   const raw = env.GBRAIN_POOL_MAX_LIFETIME_S;
   if (raw !== undefined && raw !== '') {
@@ -497,12 +576,14 @@ export async function connect(config: EngineConfig, hooks: PoolHealthHooks = {})
     );
   }
 
+  let connectOpts: Record<string, unknown> = {};
+  let created: ReturnType<typeof postgres> | null = null;
   try {
     const prepare = resolvePrepare(url);
     const timeouts = resolveSessionTimeouts();
     const opts: Record<string, unknown> = {
-      max: resolvePoolSize(),
-      idle_timeout: 20,
+      max: resolvePoolSize(config.pool_max),
+      idle_timeout: resolveIdleTimeoutSeconds(),
       connect_timeout: resolveUrlConnectTimeout(url),
       // Explicit (matches the postgres.js implicit default; GBRAIN_POOL_MAX_LIFETIME_S overrides).
       max_lifetime: resolveMaxLifetimeSeconds(),
@@ -517,34 +598,60 @@ export async function connect(config: EngineConfig, hooks: PoolHealthHooks = {})
       onnotice: process.env.GBRAIN_PG_NOTICES === '1' ? undefined : () => {},
       ...poolHealthOptions(hooks, timeouts.statement_timeout),
       shared_types: resolveSharedTypes(url),
+      array_types: resolveArrayTypes(url),
       ...readPoolPipelineOptions(url),
+      ...transactionPipelineOptions(url),
     };
     opts.connection = { ...timeouts, application_name: gbrainApplicationName() };
     if (typeof prepare === 'boolean') {
       opts.prepare = prepare;
-      if (!prepare) {
-        console.warn(
-          '[gbrain] Prepared statements and statement pipelining disabled (transaction-mode pooler convention: port 6543, ?prepare=false or GBRAIN_PREPARE=0). If your pooler runs in session mode, connect on its session port (Supabase: 5432); GBRAIN_PREPARE=true re-enables prepared statements only, and ?max_pipeline= or PGMAX_PIPELINE sets the pipeline depth.',
-        );
-      }
+      if (!prepare) warnPoolerPrepareOffOnce(url);
     }
-    sql = postgres(url, traceSqlOptions(opts, 'module'));
+    connectOpts = opts;
+    created = postgres(url, traceSqlOptions(withPgTls(url, opts), 'module'));
+    sql = created;
 
+    // GBRA-156: a one-shot command's startup reads its retired-marker state beside its persistence row, which opened the
+    // pool's second connection on the critical path (about three round trips behind a pooler); it opens beside the first.
+    if (isOneShotCommand() && Number(opts.max) >= 3) created`SELECT 1`.catch(() => undefined);
     // Test connection
-    await checkPoolAndLoadSharedTypes(sql, url);
+    await checkPoolAndLoadSharedTypes(created, url);
+    if (sql !== created) {
+      throw Object.assign(new Error('Database singleton disconnected during connect'), { code: 'CONNECTION_ENDED' });
+    }
     connectedUrl = url;
 
-    await setSessionDefaults(sql);
+    await setSessionDefaults(created);
     return true; // we created the singleton — caller is the owner
   } catch (e: unknown) {
-    sql = null;
-    connectedUrl = null;
+    if (created && sql === created) {
+      sql = null;
+      connectedUrl = null;
+      await endFailedPool(created);
+    }
+    const securityRefusal = await postgresSecurityConnectError(url, e, connectOpts);
+    if (securityRefusal) throw securityRefusal;
     const msg = e instanceof Error ? e.message : String(e);
-    throw new GBrainError(
+    const diagnosis = classifyPgAccessError(e, { url });
+    if (diagnosis.reason === 'pool_exhausted') {
+      const wrapped = new GBrainError('Cannot connect to database (pool exhausted)', msg, diagnosis.remediation);
+      if (diagnosis.sqlstate) (wrapped as Error & { code?: string }).code = diagnosis.sqlstate;
+      throw wrapped;
+    }
+    const wrapped = new GBrainError(
       'Cannot connect to database',
       msg,
       'Check the database URL; `gbrain engine status --probe` names where it comes from (environment variable or the config file under GBRAIN_HOME)',
     );
+    if (e && typeof e === 'object') {
+      const src = e as { code?: unknown; syscall?: unknown; path?: unknown };
+      const dst = wrapped as Error & { code?: string; syscall?: string; path?: string; cause?: unknown };
+      if (typeof src.code === 'string') dst.code = src.code;
+      if (typeof src.syscall === 'string') dst.syscall = src.syscall;
+      if (typeof src.path === 'string') dst.path = src.path;
+      dst.cause = e;
+    }
+    throw wrapped;
   }
 }
 
@@ -592,10 +699,7 @@ export async function initSchema(): Promise<void> {
 export { verifySchema } from './schema-verify.ts';
 
 export async function withTransaction<T>(fn: (tx: ReturnType<typeof postgres>) => Promise<T>): Promise<T> {
-  const conn = getConnection();
-  return conn.begin(async (tx) => {
-    return fn(tx as unknown as ReturnType<typeof postgres>);
-  }) as Promise<T>;
+  return beginReadWrite(getConnection(), async (tx) => fn(tx as unknown as ReturnType<typeof postgres>));
 }
 
 // issue #1720 (proposal 4): the startup connect matcher and the runtime
@@ -622,6 +726,8 @@ export interface ConnectWithRetryOpts {
    * keeps failing fast on a timeout, which usually means a bad route.
    */
   retryConnectTimeout?: boolean;
+  /** Jitter source in [0, 1); test seam, defaults to Math.random. */
+  random?: () => number;
 }
 
 export async function connectWithRetry(
@@ -641,12 +747,16 @@ export async function connectWithRetry(
       return;
     } catch (e: unknown) {
       lastErr = e;
-      const retryable = isRetryableDbConnectError(e) || (opts.retryConnectTimeout === true && isConnectTimeoutError(e));
+      const retryable = isRetryableDbConnectError(e)
+        || classifyPgAccessError(e).reason === 'pool_exhausted'
+        || (opts.retryConnectTimeout === true && isConnectTimeoutError(e));
       const isLast = i === attempts - 1;
       if (!retryable || isLast) {
         throw e;
       }
-      const delay = baseDelayMs * Math.pow(2, i);
+      const rawRand = (opts.random ?? Math.random)();
+      const jitter = Number.isFinite(rawRand) ? Math.min(1, Math.max(0, rawRand)) : 0.5;
+      const delay = Math.round(baseDelayMs * Math.pow(2, i) * (0.5 + 0.5 * jitter));
       const msg = e instanceof Error ? e.message : String(e);
       log(`[connect] attempt ${i + 1} failed (${msg.slice(0, 80)}), retrying in ${delay}ms`);
       await new Promise(resolve => setTimeout(resolve, delay));

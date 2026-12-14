@@ -19,14 +19,19 @@
  * message (`<latest>`, so a migration renumber does not churn the goldens;
  * `expectSchemaLatestMatchesRegistry` keeps the hidden number honest). Check order is emitted order (deterministic; no Map/Set
  * iteration is re-sorted). stderr lines are kept (normalized) because the
- * early-stop paths announce themselves there.
+ * early-stop paths announce themselves there, except the read heartbeat's
+ * `still reading ... (N s so far)` lines (src/core/read-heartbeat.ts): one
+ * prints for every 10 s a run takes, so a slow runner adds lines a fast one
+ * never prints.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { defineNormalizer, mapStrings, scrubKeys, scrubPaths, scrubTimestamps } from './golden.ts';
 import { PROVIDER_ENV_KEYS } from './provider-env.ts';
 import { MIGRATIONS } from '../../src/core/schema-migrations/registry.generated.ts';
+import { SEGMENTED_WRITER_FLOOR } from '../../src/core/page-body/writer-floor.ts';
+import { MINIMUM_BUN_VERSION } from '../../src/core/runtime-version.ts';
 
 const REPO_ROOT = join(import.meta.dir, '..', '..');
 const CLI = join(REPO_ROOT, 'src', 'cli.ts');
@@ -47,8 +52,21 @@ export interface DoctorHome {
 }
 
 /** `opts.clock`: an ISO instant; the home's CLI processes share one clock that reads it now and moves forward from it. */
-export function makeDoctorHome(prefix: string, opts: { clock?: string } = {}): DoctorHome {
-  const home = mkdtempSync(join(tmpdir(), `gbrain-${prefix}-`));
+export function makeDoctorHome(prefix: string, opts: { clock?: string; pathBytes?: number } = {}): DoctorHome {
+  let homePrefix = join(tmpdir(), `gbrain-${prefix}-`);
+  if (opts.pathBytes !== undefined) {
+    // Receipts retain absolute source/import paths. Fix their input byte count,
+    // including canonical /tmp symlinks, instead of masking the quota counters.
+    homePrefix = join(realpathSync(tmpdir()), `gbrain-${prefix}-`);
+    const padding = opts.pathBytes - Buffer.byteLength(homePrefix) - 6;
+    if (!Number.isSafeInteger(padding) || padding < 0) throw new Error('Doctor home path exceeds the fixed byte length');
+    homePrefix += '_'.repeat(padding);
+  }
+  const home = mkdtempSync(homePrefix);
+  if (opts.pathBytes !== undefined && Buffer.byteLength(realpathSync(home)) !== opts.pathBytes) {
+    rmSync(home, { recursive: true, force: true });
+    throw new Error('Doctor home does not have the fixed byte length');
+  }
   const work = join(home, 'work');
   const skillsDir = join(home, 'skills');
   mkdirSync(work, { recursive: true });
@@ -86,6 +104,18 @@ export interface GbrainRun {
 }
 
 /** Spawn `bun src/cli.ts <args>` in the hermetic doctor env. */
+/**
+ * eval_drift diffs this checkout against HEAD with a 5 s limit. A freshly copied checkout (a CI VM) has a racy
+ * index, so the first diff can run out of time and report "could not probe" while the next one answers; refresh
+ * the index once before the first capture so every capture sees the same settled tree.
+ */
+let indexSettled = false;
+function settleRepoIndex(): void {
+  if (indexSettled) return;
+  indexSettled = true;
+  Bun.spawnSync(['git', 'update-index', '-q', '--refresh'], { cwd: REPO_ROOT, stdout: 'ignore', stderr: 'ignore' });
+}
+
 export async function runGbrain(h: DoctorHome, args: string[], env: Record<string, string | undefined> = {}, timeoutMs = 120_000): Promise<GbrainRun> {
   const childEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined) childEnv[k] = v;
@@ -109,6 +139,7 @@ export async function runGbrain(h: DoctorHome, args: string[], env: Record<strin
     if (v === undefined) delete childEnv[k];
     else childEnv[k] = v;
   }
+  settleRepoIndex();
   const proc = Bun.spawn([process.execPath, '--no-env-file', '--preload', PRELOAD, '--preload', CLOCK_PRELOAD, CLI, ...args], {
     cwd: h.work,
     env: childEnv,
@@ -144,15 +175,28 @@ export function patchConfig(h: DoctorHome, patch: (cfg: Record<string, unknown>)
 }
 
 const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-const VOLATILE_KEYS = /(^|_)(ms|pid|elapsed|duration|uptime)$|_ms$|^elapsed|^table_bytes$/i;
+/**
+ * `used_bytes` (persistence_capacity) counts the receipts' stored bytes, and the receipts hold the temp home's paths, so it
+ * grows with the length of the host's TMPDIR; the check's own tests pin how it is counted. Its message masks the same number.
+ */
+const VOLATILE_KEYS = /(^|_)(ms|pid|elapsed|duration|uptime)$|_ms$|^elapsed|^table_bytes$|^oldest_age_seconds$|^used_bytes$/i;
+const RESERVED_BYTES = /\bholds \d+ reserved bytes\b/g;
 
 export function normalizeDoctorText(text: string, roots: Record<string, string>, extra: Array<[RegExp | string, string]> = []): string {
+  if (Bun.semver.order(Bun.version, MINIMUM_BUN_VERSION) < 0) {
+    throw new Error([
+      `FAIL: the doctor goldens are recorded on Bun ${MINIMUM_BUN_VERSION} or newer, and this run is Bun ${Bun.version}.`,
+      `Why:  below ${MINIMUM_BUN_VERSION} (the supported floor) the bun_runtime row fails, which changes the row, the score and the top issues.`,
+      'Fix:  bun upgrade, then rerun this test (CI and the Ubicloud gate pin the build runtime).',
+    ].join('\n'));
+  }
   let out = scrubPaths(text, roots);
   for (const [pattern, label] of extra) out = typeof pattern === 'string' ? out.split(pattern).join(label) : out.replace(pattern, label);
-  out = scrubTimestamps(out).replace(UUID, '<uuid>');
+  out = scrubTimestamps(out).replace(UUID, '<uuid>').replace(RESERVED_BYTES, 'holds <reserved-bytes> reserved bytes');
   // Checkout state changes during the port and after commit; dedicated drift-watch tests pin the behavior.
   out = out.replace(/No retrieval-affecting files changed in working tree\.|\d+ retrieval-affecting file\(s\) changed since HEAD: [^\n]+?Re-run `gbrain eval run-all` after committing these changes\./g, '<working-tree retrieval drift>');
-  out = out.replace(/\(most recent caller: at [^()]*\([^()]*\)\)/g, '(most recent caller: <frame>)');
+  // #10431: queue_health caps the frame at 200 characters, which can cut off its own closing parenthesis.
+  out = out.replace(/\(most recent caller: at [^()\r\n]*\([^()\r\n]*\)(?:\)|(?=\.))/g, '(most recent caller: <frame>)');
   out = out.split(PACKAGE_VERSION).join('<version>');
   out = out.replace(SCHEMA_LATEST, (match, prefix: string, n: string) => (Number(n) === REGISTRY_LATEST ? `${prefix}<latest>` : match));
   out = out.split(`Bun ${Bun.version}`).join('Bun <bun-version>');
@@ -182,15 +226,41 @@ export function expectSchemaLatestMatchesRegistry(run: GbrainRun): void {
 }
 
 /** `doctor-json-v1` with optional extra literal/regex replacements (e.g. a Postgres URL). */
+/**
+ * The segmented writer floor equals VERSION in the release that stamps it, so the
+ * version scrub would turn it into `<version>` there and back into a literal one
+ * release later; a stable label keeps the doctor goldens independent of VERSION.
+ */
+function maskWriterFloor(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(maskWriterFloor);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) =>
+    [k, k === 'floor' && v === SEGMENTED_WRITER_FLOOR ? '<segmented-writer-floor>' : maskWriterFloor(v)]));
+}
+
+/**
+ * GBRA-133: `session_lane_budget` on Postgres reports a live census of the server's connections (every client of the
+ * cluster, other test processes included), so its status, message and counts change between captures; the check's own
+ * test (test/doctor-session-lane-gbra133.test.ts) pins its behavior. PGLite's not-applicable entry stays exact.
+ */
+function maskSessionLaneCensus(report: unknown): unknown {
+  const checks = (report as { checks?: Array<Record<string, unknown>> } | null)?.checks;
+  if (!Array.isArray(checks)) return report;
+  return { ...(report as object), checks: checks.map(check => check.name === 'session_lane_budget' && check.readiness_state !== 'not_applicable'
+    ? { ...check, status: '<live-census>', message: '<live-census>', details: '<live-census>' } : check) };
+}
+
+const READ_HEARTBEAT_LINE = /^\[gbrain\] still reading .+ \(\d+ s so far\); no result yet\.$/;
+
 export function doctorJsonNormalizer(extra: Array<[RegExp | string, string]> = [], name = 'doctor-json-v1') {
   return defineNormalizer<GbrainRun>(name, (run) => {
     const fn = (s: string) => normalizeDoctorText(s, run.roots, extra);
     return {
       args: run.args.map(fn),
       exit_code: run.exitCode,
-      report: run.json === null ? null : mapStrings(scrubKeys(run.json, VOLATILE_KEYS), fn),
+      report: run.json === null ? null : mapStrings(maskSessionLaneCensus(maskWriterFloor(scrubKeys(run.json, VOLATILE_KEYS))), fn),
       stdout: run.json === null ? fn(run.stdout).split('\n').filter(Boolean) : '<json>',
-      stderr: fn(run.stderr).split('\n').filter(Boolean),
+      stderr: fn(run.stderr).split('\n').filter(line => line && !READ_HEARTBEAT_LINE.test(line)),
     };
   });
 }

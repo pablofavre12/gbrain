@@ -40,6 +40,7 @@
 import type { BrainEngine } from '../engine.ts';
 import type { HybridSearchMeta } from '../types.ts';
 import { registerBackgroundWorkDrainer, type BackgroundWorkDrainMode } from '../background-work.ts';
+import { engineKey } from '../engine-key.ts';
 
 interface Bucket {
   date: string;
@@ -86,6 +87,14 @@ export type EmptyResultCause = 'vector_disabled' | 'budget_dropped_all' | 'keywo
  */
 export const RERANK_GATE_TELEMETRY_MODE = 'rerank_gate';
 
+/**
+ * Roadmap PR 3 — reserved `mode` values counting lookups no ranked search recorded: a recall answered without hybrid
+ * search (facts only, or keyless keyword FTS) and a keyword-only `search`. `count` carries them; readSearchStats keeps
+ * these rows out of the search aggregates, and the value card (core/value/card.ts) adds them to the lookups it served.
+ */
+export const RECALL_TELEMETRY_MODE = 'recall';
+export const KEYWORD_SEARCH_TELEMETRY_MODE = 'keyword_search';
+
 /** The rerank gate counter rows one search contributes (intent slot of the reserved rows). */
 export function rerankGateCounters(gate: NonNullable<HybridSearchMeta['rerank_gate']>): string[] {
   if (!gate.eligible) return [`ineligible:${gate.ineligible_reason ?? 'unknown'}`];
@@ -119,27 +128,30 @@ const FLUSH_INTERVAL_MS = 60_000;
 export const FLUSH_THRESHOLD_CALLS = 100;
 
 /**
- * Per-process telemetry singleton. Each gbrain process (CLI, stdio MCP,
- * HTTP MCP) gets one instance. The flush timer is installed lazily by the
- * first `setEngine()` call, not by `record()`, so importing this module has
- * no side effects and a caller can wire an engine without recording. No exit
- * hooks are installed — see `ensureExitHook`.
+ * One engine's telemetry writer (`getTelemetryWriter(engine)`): a process
+ * with one engine (CLI, stdio MCP, HTTP MCP) has one, a process with mounted
+ * brains has one per brain, and each flushes into its own engine's database.
+ * The writer holds its engine weakly. The flush timer is installed when the
+ * writer is created at the first search, not by importing this module. No
+ * exit hooks are installed — see `ensureExitHook`.
  */
 class TelemetryWriter {
   private buckets = new Map<string, Bucket>();
   private pendingCount = 0;
-  private engine: BrainEngine | null = null;
+  private readonly engine: WeakRef<BrainEngine>;
   private timer: NodeJS.Timeout | null = null;
   private exitHookInstalled = false;
   private flushInFlight: Promise<void> | null = null;
 
-  /** Wire the engine. Called once per process at search-time. Subsequent calls are a no-op. */
-  setEngine(engine: BrainEngine): void {
-    if (!this.engine) {
-      this.engine = engine;
-      this.ensureExitHook();
-      this.ensureTimer();
-    }
+  constructor(engine: BrainEngine) {
+    this.engine = new WeakRef(engine);
+    this.ensureExitHook();
+    this.ensureTimer();
+  }
+
+  /** The engine, or undefined once it was garbage collected (its buffer can never be written). */
+  liveEngine(): BrainEngine | undefined {
+    return this.engine.deref();
   }
 
   /**
@@ -208,6 +220,15 @@ class TelemetryWriter {
     }
   }
 
+  /** Count one call of a reserved lookup mode (RECALL_TELEMETRY_MODE, KEYWORD_SEARCH_TELEMETRY_MODE). Sync, like record(). */
+  recordOperation(mode: string, intent: string): void {
+    this.bumpReserved(nowDate(), mode, intent);
+    this.pendingCount += 1;
+    if (this.pendingCount >= FLUSH_THRESHOLD_CALLS) {
+      void this.flush().catch(() => { /* swallow */ });
+    }
+  }
+
   /**
    * Bump a reserved (date, mode, intent) counter bucket (EMPTY_RESULT_MODE,
    * RERANK_GATE_TELEMETRY_MODE). Only `count` carries signal on these rows —
@@ -249,7 +270,8 @@ class TelemetryWriter {
    */
   async flush(): Promise<void> {
     if (this.flushInFlight) return this.flushInFlight;
-    if (!this.engine || this.buckets.size === 0) {
+    const engine = this.engine.deref();
+    if (!engine || this.buckets.size === 0) {
       this.pendingCount = 0;
       return;
     }
@@ -259,7 +281,6 @@ class TelemetryWriter {
     this.buckets = new Map();
     this.pendingCount = 0;
 
-    const engine = this.engine;
     this.flushInFlight = (async () => {
       try {
         for (const b of snapshot.values()) {
@@ -297,10 +318,24 @@ class TelemetryWriter {
     return this.flushInFlight;
   }
 
+  /** Stops the timer and keeps the buffer, for an engine that disconnected and may reconnect (PGLite's reconnect). */
+  suspend(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  /** Restarts the timer of a suspended writer. */
+  resume(): void {
+    this.ensureTimer();
+  }
+
   /**
-   * Stop the timer and drop the buffer. Test-only in practice: the sole
-   * caller is `_resetTelemetryWriterForTest`. Nothing in production shuts
-   * the writer down — processes exit and the buffer goes with them.
+   * Stop the timer and drop the buffer. Called by `_resetTelemetryWriterForTest`
+   * and for a writer whose engine was garbage collected. Nothing in production
+   * shuts down a writer whose engine is alive — processes exit and the buffer
+   * goes with them.
    */
   stop(): void {
     if (this.timer) {
@@ -336,6 +371,7 @@ class TelemetryWriter {
   private ensureTimer(): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
+      if (!this.liveEngine()) { retireWriter(this); return; }
       void this.flush().catch(() => { /* swallow */ });
     }, FLUSH_INTERVAL_MS);
     // Unref so the timer doesn't keep the process alive on its own.
@@ -375,12 +411,58 @@ class TelemetryWriter {
   }
 }
 
-/** Module-level singleton, one per process. */
-let _writer: TelemetryWriter | null = null;
+/**
+ * One writer per engine (a transaction or view shares its engine's); `live` lets the drain reach each one. When its
+ * engine disconnects, a writer is suspended after its in-flight flush: its timer stops and it leaves `live`, but it keeps
+ * its buffer and its place in `writers`, so a reconnect (PGLite's is disconnect then connect) resumes it on the next
+ * search and an engine opened and closed per request leaves no timer behind. A garbage-collected engine retires its writer.
+ */
+let writers = new WeakMap<object, TelemetryWriter>();
+const live = new Set<TelemetryWriter>();
+/** Each engine's disconnect-hook removal, held weakly so the registry never keeps an engine alive. */
+const unregisters = new WeakMap<object, () => void>();
 
-export function getTelemetryWriter(): TelemetryWriter {
-  if (!_writer) _writer = new TelemetryWriter();
-  return _writer;
+export function getTelemetryWriter(engine: BrainEngine): TelemetryWriter {
+  const key = engineKey(engine) as BrainEngine;
+  let writer = writers.get(key);
+  if (writer && !live.has(writer)) {
+    writer.resume();
+    live.add(writer);
+  }
+  if (!writer) {
+    const created = new TelemetryWriter(key);
+    writer = created;
+    writers.set(key, created);
+    // Never awaits: the bounded disconnect drain (awaitPendingTelemetryFlush) still sees the in-flight flush.
+    const unregister = key.registerBeforeDisconnect?.(async () => {
+      const inFlight = created.pendingFlush();
+      if (inFlight) void inFlight.catch(() => undefined).finally(() => suspendWriter(created));
+      else suspendWriter(created);
+    });
+    if (unregister) unregisters.set(key, unregister);
+    live.add(created);
+  }
+  return writer;
+}
+
+/** Test-only — how many engines still hold a writer. */
+export function _telemetryWriterCountForTest(): number {
+  return live.size;
+}
+
+function suspendWriter(writer: TelemetryWriter): void {
+  writer.suspend();
+  live.delete(writer);
+}
+
+function retireWriter(writer: TelemetryWriter): void {
+  writer.stop();
+  const engine = writer.liveEngine();
+  if (engine) {
+    unregisters.get(engine)?.();
+    unregisters.delete(engine);
+  }
+  live.delete(writer);
 }
 
 /**
@@ -401,11 +483,9 @@ export async function awaitPendingTelemetryFlush(
   timeoutMs = 2000,
   mode: BackgroundWorkDrainMode = 'disconnect',
 ): Promise<{ unfinished: number }> {
-  const w = _writer;
-  if (!w) return { unfinished: 0 };
-  const inFlight = w.pendingFlush();
-  const wantsResidual = mode === 'exit' && w.hasBuffered();
-  if (!inFlight && !wantsResidual) return { unfinished: 0 };
+  for (const w of [...live]) if (!w.liveEngine()) retireWriter(w);
+  const pending = [...live].filter(w => w.pendingFlush() || (mode === 'exit' && w.hasBuffered()));
+  if (pending.length === 0) return { unfinished: 0 };
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = Symbol('telemetry-drain-timeout');
@@ -413,18 +493,17 @@ export async function awaitPendingTelemetryFlush(
     timer = setTimeout(() => resolve(timedOut), timeoutMs);
     timer.unref?.();
   });
+  const drainOne = async (w: TelemetryWriter): Promise<void> => {
+    await w.pendingFlush()?.catch(() => undefined);
+    if (mode === 'exit' && w.hasBuffered()) await w.flush().catch(() => undefined);
+  };
+  const settled = new Set<TelemetryWriter>();
   try {
-    if (inFlight) {
-      const r = await Promise.race([inFlight.catch(() => undefined), bound]);
-      if (r === timedOut) return { unfinished: 1 };
-    }
-    if (mode === 'exit' && w.hasBuffered()) {
-      const r = await Promise.race([w.flush().catch(() => undefined), bound]);
-      if (r === timedOut) return { unfinished: 1 };
-    }
-    return { unfinished: 0 };
+    const all = Promise.all(pending.map(w => drainOne(w).then(() => { settled.add(w); })));
+    const r = await Promise.race([all, bound]);
+    return { unfinished: r === timedOut ? pending.length - settled.size : 0 };
   } catch {
-    return { unfinished: 1 };
+    return { unfinished: pending.length - settled.size };
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -450,10 +529,17 @@ export function recordSearchTelemetry(
   opts: { results_count: number; tokens_estimate?: number; rank1_score?: number } = { results_count: 0 },
 ): void {
   try {
-    const w = getTelemetryWriter();
-    w.setEngine(engine);
-    w.record(meta, opts);
+    getTelemetryWriter(engine).record(meta, opts);
   } catch {
+    // swallow — telemetry is best-effort.
+  }
+}
+
+/** Count one lookup no ranked search recorded (RECALL_TELEMETRY_MODE, KEYWORD_SEARCH_TELEMETRY_MODE). Never throws. */
+export function recordLookupTelemetry(engine: BrainEngine, mode: typeof RECALL_TELEMETRY_MODE | typeof KEYWORD_SEARCH_TELEMETRY_MODE): void {
+  try {
+    getTelemetryWriter(engine).recordOperation(mode, 'lookup');
+  } catch { // silent-read-ok: a lost lookup count is what the value card's "best effort, may undercount" label discloses
     // swallow — telemetry is best-effort.
   }
 }
@@ -597,6 +683,7 @@ export async function readSearchStats(
         addRerankGateRow(rerank_gate, r.intent, r.count);
         continue;
       }
+      if (r.mode === RECALL_TELEMETRY_MODE || r.mode === KEYWORD_SEARCH_TELEMETRY_MODE) continue;
       total_calls += r.count;
       cache_hits += r.cache_hit;
       cache_misses += r.cache_miss;
@@ -712,12 +799,10 @@ function nowDate(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-/** Test-only — reset the module-level singleton between test cases. */
+/** Test-only — drop every engine's writer between test cases. */
 export function _resetTelemetryWriterForTest(): void {
-  if (_writer) {
-    _writer.stop();
-    _writer = null;
-  }
+  for (const w of [...live]) retireWriter(w);
+  writers = new WeakMap();
 }
 
 // ---------------------------------------------------------------------------

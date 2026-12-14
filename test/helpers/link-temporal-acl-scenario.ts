@@ -229,7 +229,7 @@ export function defineTemporalAclTests(engineOf: () => BrainEngine): void {
       expect(past).toHaveLength(1);
       expect(past[0].stints).toEqual([{ from: '2020-01-01', until: '2024-07-01' }]);
       expect(rows(await call('get_backlinks', alice, { ...params, as_of: '2021-01-01' }))).toHaveLength(1);
-      await expect(call('get_backlinks', alice, { ...params, cursor: 'not-a-cursor' })).rejects.toThrow(/cursor needs group/);
+      await expect(call('get_backlinks', alice, { ...params, cursor: 'not-a-cursor' })).rejects.toThrow(/cursor needs group|cursor is not one this listing returned/);
     });
 
     test('grouped backlink pagination rejects explicit temporal filters instead of silently ignoring them', async () => {

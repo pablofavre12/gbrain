@@ -20,8 +20,9 @@
 
 import type { BrainEngine } from '../engine.ts';
 import { loadActivePackForEngine } from '../schema-pack/engine-resolution.ts';
+import { requestConfigRows } from '../config-snapshot.ts';
 
-export const ALWAYS_LINKABLE_TYPES = ['person', 'company', 'organization', 'organizacion', 'entity', 'establecimiento', 'atom'] as const;
+export const ALWAYS_LINKABLE_TYPES = ['person', 'company', 'organization', 'entity'] as const;
 const EXCLUDED_LINKABLE_ALIASES: ReadonlySet<string> = new Set(['product']);
 
 export interface PackTypes {
@@ -36,6 +37,8 @@ export interface MentionPolicy {
   typeRemoves: string[];
   /** Names never linked (`mentions.ignore`), matched case-insensitively. */
   ignore: string[];
+  /** Single-word common words or default-ignored brands explicitly opted into plain-text auto-linking (`mentions.allow`). */
+  allow?: string[];
   /** Page slugs that get no gazetteer entry, by title or alias (`mentions.exclude_slugs`, #5829). */
   excludeSlugs: string[];
   /** Names never derived as an alias for any page (`mentions.alias_deny`). */
@@ -63,22 +66,27 @@ export function parseNameList(value: unknown): string[] {
   return text.split(/[,\n]/).map(v => v.trim()).filter(Boolean);
 }
 
-const POLICY_KEYS = ['auto_link', 'mentions.auto_link', 'mentions.entity_types', 'mentions.ignore', 'mentions.exclude_slugs',
+const POLICY_KEYS = ['auto_link', 'mentions.auto_link', 'mentions.entity_types', 'mentions.ignore', 'mentions.allow', 'mentions.exclude_slugs',
   'mentions.alias_deny', 'mentions.multiword_aliases', 'mentions.sibling_merge'] as const;
 
-/** The policy keys in one config read when the engine can run SQL (the write path counts statements), else one read per key. */
-async function readPolicyKeys(engine: Pick<BrainEngine, 'getConfig'> & Partial<Pick<BrainEngine, 'executeRaw' | 'kind'>>): Promise<Array<string | null>> {
-  if (engine.executeRaw && (engine.kind === 'pglite' || engine.kind === 'postgres')) {
+/**
+ * The policy keys from the request's config snapshot when one is open (no statement, #6721), else in one
+ * config read when the engine has the typed keyed read (the write path counts statements), else one read per key.
+ */
+async function readPolicyKeys(engine: Pick<BrainEngine, 'getConfig'> & Partial<Pick<BrainEngine, 'getConfigValues'>>): Promise<Array<string | null>> {
+  const held = await requestConfigRows(engine);
+  if (held) return POLICY_KEYS.map(k => held[k] ?? null);
+  if (engine.getConfigValues) {
     try {
-      const rows = await engine.executeRaw<{ key: string; value: string }>('SELECT key, value FROM config WHERE key = ANY($1::text[])', [[...POLICY_KEYS]]);
+      const rows = await engine.getConfigValues(POLICY_KEYS);
       return POLICY_KEYS.map(k => rows.find(r => r.key === k)?.value ?? null);
     } catch { /* fall back to per-key reads */ }
   }
   return Promise.all(POLICY_KEYS.map(k => engine.getConfig(k)));
 }
 
-export async function readMentionPolicy(engine: Pick<BrainEngine, 'getConfig'> & Partial<Pick<BrainEngine, 'executeRaw' | 'kind'>>): Promise<MentionPolicy> {
-  const [global, own, types, ignore, excludeSlugs, aliasDeny, multiword, siblings] = await readPolicyKeys(engine);
+export async function readMentionPolicy(engine: Pick<BrainEngine, 'getConfig'> & Partial<Pick<BrainEngine, 'getConfigValues'>>): Promise<MentionPolicy> {
+  const [global, own, types, ignore, allow, excludeSlugs, aliasDeny, multiword, siblings] = await readPolicyKeys(engine);
   const typeAdds: string[] = [];
   const typeRemoves: string[] = [];
   for (const entry of parseNameList(types)) {
@@ -87,7 +95,7 @@ export async function readMentionPolicy(engine: Pick<BrainEngine, 'getConfig'> &
   }
   const disabledBy = isOff(global) ? 'auto_link' : isOff(own) ? 'mentions.auto_link' : null;
   return { enabled: disabledBy === null, disabledBy, typeAdds: typeAdds.filter(Boolean), typeRemoves: typeRemoves.filter(Boolean), ignore: parseNameList(ignore),
-    excludeSlugs: parseNameList(excludeSlugs), aliasDeny: parseNameList(aliasDeny), multiwordAliases: !isOff(multiword), siblingMerge: !isOff(siblings) };
+    allow: parseNameList(allow), excludeSlugs: parseNameList(excludeSlugs), aliasDeny: parseNameList(aliasDeny), multiwordAliases: !isOff(multiword), siblingMerge: !isOff(siblings) };
 }
 
 /** Linkable entity types for one pack (null = no pack resolved), sorted. */

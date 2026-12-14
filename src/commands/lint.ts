@@ -18,8 +18,8 @@ import { readSourceFileSync, writeSourceFileSync, hasSourceFilesystemLock, withS
  *   gbrain lint <file.md>          # lint single file
  */
 
-import { readdirSync, statSync, lstatSync, existsSync } from 'fs';
-import { join, relative, dirname } from 'path';
+import { readdirSync, statSync, lstatSync, existsSync, realpathSync } from 'fs';
+import { join, relative, dirname, resolve, sep } from 'path';
 import { isAborted } from '../core/abort-check.ts';
 import { parseMarkdown, type ParseValidationCode } from '../core/markdown.ts';
 import { parseDateLoose } from '../core/effective-date.ts';
@@ -37,10 +37,16 @@ import { loadActivePackForLocalEngine } from '../core/schema-pack/best-effort.ts
 import { safeCliToken, sanitizeTypeForDisplay, storedTypeMissesPack, type TypeUsagePack } from '../core/schema-pack/type-usage.ts';
 import { parseLineGrammar } from '../core/line-grammar.ts';
 import { stripCodeBlocks } from '../core/markdown-code.ts';
-import { pathToSlug } from '../core/sync.ts';
+import { isSyncable, isSyncStrategy, matchesAnyGlob, pathToSlug, readMetafilePagesMode } from '../core/sync.ts';
+import { diskMetafileHeads, metafilePagePredicate } from '../core/sync-metafile-pages.ts';
+import { isReservedSkillBundlePath } from '../core/skill-reserved-paths.ts';
+import { relativeEscapesRoot } from '../core/path-confine.ts';
+import { getWorktreeBinding } from '../core/persistence/ownership.ts';
+import { syncExcludePatterns } from '../core/persistence/sync-discovery.ts';
 import { isManagedBrain } from '../core/cycle/phase-table.ts';
 import { maintenancePreflight, publishMaintenancePage, type MaintenanceAuthority } from '../core/persistence/prepared-maintenance.ts';
 import { fileMatchesSnapshot, prepareFileTarget } from '../core/persistence/page-prepare.ts';
+import { scannerSlugRootMode, scannerSourcePath } from '../core/write-through.ts';
 import { heldFileDiagnostic, writeFailureDiagnostic } from '../core/persistence/verb-errors.ts';
 import { loadActivePackForEngine } from '../core/schema-pack/engine-resolution.ts';
 import { OperationError, opError } from '../core/ops/contract.ts';
@@ -221,9 +227,13 @@ export function lintContent(content: string, filePath: string, opts: LintContent
   // DOCUMENTING date formats (```\ncreated: YYYY-MM-DD\n``` or `YYYY-MM-DD`)
   // is not a page with an unfilled one. stripCodeBlocks masks fenced blocks
   // and inline spans in place, so line numbers stay exact.
+  // #6538: in the body, a YYYY-MM-DD token followed by `-word`, `.ext` or `/` is a filename/path template
+  // (`YYYY-MM-DD-topic.md`), not an unfilled date; frontmatter stays strict.
   const prose = stripCodeBlocks(content).split('\n');
+  const frontmatterLines = content.startsWith('---') ? lines.indexOf('---', 1) : -1;
   for (let i = 0; i < lines.length; i++) {
-    if (prose[i].match(/\bYYYY-MM-DD\b/) || prose[i].match(/\bXX-XX\b/) || prose[i].match(/\b\d{4}-XX-XX\b/)) {
+    const datePlaceholder = i <= frontmatterLines ? /\bYYYY-MM-DD\b/ : /\bYYYY-MM-DD\b(?![-./][A-Za-z0-9]|\/)/;
+    if (prose[i].match(datePlaceholder) || prose[i].match(/\bXX-XX\b/) || prose[i].match(/\b\d{4}-XX-XX\b/)) {
       issues.push({
         file: filePath, line: i + 1, rule: 'placeholder-date',
         message: `Placeholder date found: ${lines[i].trim().slice(0, 60)}`,
@@ -725,7 +735,8 @@ async function publishLintFix(engine: BrainEngine, authority: MaintenanceAuthori
   const scanned = existsSync(page) ? readSourceFileSync(page, 'utf-8') : null;
   const fixed = scanned === null ? null : fixContent(scanned);
   if (scanned === null ? !authority.binding : fixed === scanned) return null;
-  if (authority.binding && (scanned === null || !await fileMatchesSnapshot(engine, slug, scanned, snapshot, activePack))) {
+  const importPath = async () => scannerSourcePath(root, page, await scannerSlugRootMode(engine, sourceId, root));
+  if (authority.binding && (scanned === null || !await fileMatchesSnapshot(engine, slug, scanned, snapshot, importPath, activePack))) {
     const current = await engine.readPageSnapshot(slug, { sourceId, includeDeleted: true });
     if (current?.revision !== snapshot.revision) return pendingIssue(relPath, slug, 'revision_changed', changedWhileLinting(sourceId, slug));
     try {
@@ -748,6 +759,29 @@ async function publishLintFix(engine: BrainEngine, authority: MaintenanceAuthori
     }
     throw e;
   }
+}
+
+/**
+ * #10442: the source whose root on this host holds `target` (the named source first, else the deepest root), with the
+ * target's path below that root and the source's sync strategy; null when no root holds it. A source's root is its
+ * active worktree binding on this host (the checkout managed sync reads, even when `sources.local_path` is unset or
+ * names another host's path), else its registered local path.
+ */
+async function managedSourceRoot(engine: BrainEngine, target: string, sourceId: string | undefined)
+  : Promise<{ root: string; prefix: string; strategy: unknown } | null> {
+  const real = realpathSync.native(target);
+  const held = (await Promise.all((await engine.listAllSources()).map(async source => {
+    const binding = await getWorktreeBinding(engine, source.id);
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- this host's own worktree binding row; containment is checked below with relativeEscapesRoot
+    const path = binding?.state === 'active' && binding.local_path ? resolve(binding.local_path, binding.relative_path ?? '') : source.local_path;
+    if (!path) return [];
+    let root: string;
+    // silent-read-ok: a root missing on this disk holds no file this walk read
+    try { root = realpathSync.native(path); } catch { return []; }
+    const prefix = relative(root, real);
+    return relativeEscapesRoot(prefix) ? [] : [{ id: source.id, root, prefix: prefix.split(sep).join('/'), strategy: source.config?.strategy }];
+  }))).flat();
+  return held.find(source => source.id === sourceId) ?? held.sort((a, b) => b.root.length - a.root.length)[0] ?? null;
 }
 
 /**
@@ -774,7 +808,21 @@ export async function runLintCore(opts: LintOpts): Promise<LintResult> {
   }
 
   const isSingleFile = statSync(opts.target).isFile();
-  const pages = isSingleFile ? [opts.target] : collectPages(opts.target, opts.exclude ?? []);
+  let pages = isSingleFile ? [opts.target] : collectPages(opts.target, opts.exclude ?? []);
+  const owner = managed && !isSingleFile ? await managedSourceRoot(opts.engine!, opts.target, opts.sourceId) : null;
+  if (owner) {
+    // #10442: a managed source's directory lint covers the files its sync imports, by the managed discovery rules
+    // (sync.exclude, the source's strategy with its metafile and pruned-path rules, reserved skillpack paths), judged
+    // by each file's path below the source root; scaffolding and skill bundles are not pages there. A single-file
+    // target, or a directory outside every registered source, still lints every file it names.
+    const exclude = await syncExcludePatterns(opts.engine!);
+    const metafilePage = metafilePagePredicate(await readMetafilePagesMode(opts.engine!), diskMetafileHeads(owner.root));
+    const strategy = isSyncStrategy(owner.strategy) ? owner.strategy : 'markdown';
+    pages = pages.filter(file => {
+      const path = [owner.prefix, relative(opts.target, file).split(sep).join('/')].filter(Boolean).join('/');
+      return !isReservedSkillBundlePath(path) && !matchesAnyGlob(path, exclude) && isSyncable(path, { strategy, metafilePage });
+    });
+  }
   opts.onPagesCollected?.(pages.length);
 
   // Resolve content-sanity config and the active pack once for this lint

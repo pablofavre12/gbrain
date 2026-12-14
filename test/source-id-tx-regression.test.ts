@@ -735,7 +735,7 @@ describe('v0.31.8 op-handler ctx.sourceId threading', () => {
       const promise = op.handler(federatedCtx(), {
         from: PER_CALL_FROM, to: PER_CALL_TO, source: 'finanzas',
       });
-      await expect(promise).rejects.toThrow(/federated_write/);
+      await expect(promise).rejects.toThrow(/outside the current write grant|federated_write/);
     });
 
     test('add_tag with source=testsrc tags the testsrc row even on a default-default client', async () => {

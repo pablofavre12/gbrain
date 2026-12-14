@@ -51,6 +51,22 @@ rows for edge-shaped pages.
 binds any uncovered legacy type to `note` with
 `frontmatter.legacy_type = <original>` preserved for rollback.
 
+The pack also declares `question`, the owner-private annotation type
+the pinned-question writer stamps on its pages (non-extractable, no
+folder prefix), so pinned questions never read as undeclared types.
+It also declares `code` (the code importer's page type, non-extractable
+media, no folder prefix) and `extract_receipt` (the extract receipt
+writer's page type under `extracts/`, a non-extractable annotation), so
+imported code and extraction receipts never read as undeclared types and
+the catch-all retype leaves them alone. Since 1.6.0 it declares
+`stored-object` (a storage shelf card, a non-extractable annotation with no
+folder prefix) for the same reason, since 1.7.0 `facts` (the type gbrain
+setup stamps on the me/facts and company/facts starter pages: one dated line
+per fact; a non-extractable annotation with no folder prefix), and since
+1.8.0 `household` (the type `household_add` stamps on household records —
+bills, supplies, birthdays, school deadlines, returns; a non-extractable
+annotation with no folder prefix, set via frontmatter only).
+
 ## Subtypes (declared in frontmatter post-unify)
 
 | Canonical | Subtype field | Values |

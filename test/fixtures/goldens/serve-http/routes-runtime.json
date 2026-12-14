@@ -620,6 +620,189 @@
         {
           "handlers": [
             "requireAdmin#4",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/access/members"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/access/members"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/access/member-links"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/access/member-links"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/access/attest"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/access/handover/:id"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/access/handover"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/memory-proposals"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/memory-proposals/:request_id"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/memory-proposals/:request_id"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/policy"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/policy/accept"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/policy/enforce"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/policy/approve"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/summary"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/sessions"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/sessions/:id/timeseries"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/sessions/:id"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/cache-health"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/runs"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/status"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
             "jsonParser",
             "<anonymous>"
           ],
@@ -657,6 +840,9 @@
         },
         {
           "handlers": [
+            "<anonymous>",
+            "<anonymous>",
+            "mcpForegroundMiddleware",
             "<anonymous>",
             "<anonymous>"
           ],
@@ -1344,6 +1530,189 @@
         {
           "handlers": [
             "requireAdmin#4",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/access/members"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/access/members"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/access/member-links"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/access/member-links"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/access/attest"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/access/handover/:id"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/access/handover"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/memory-proposals"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/memory-proposals/:request_id"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/memory-proposals/:request_id"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/policy"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/policy/accept"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/policy/enforce"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "jsonParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/admin/api/policy/approve"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/summary"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/sessions"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/sessions/:id/timeseries"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/sessions/:id"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/cache-health"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/runs"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
+            "requireLoopback#6",
+            "<anonymous>"
+          ],
+          "method": "get",
+          "path": "/admin/api/usage/status"
+        },
+        {
+          "handlers": [
+            "requireAdmin#4",
             "jsonParser",
             "<anonymous>"
           ],
@@ -1381,6 +1750,9 @@
         },
         {
           "handlers": [
+            "<anonymous>",
+            "<anonymous>",
+            "mcpForegroundMiddleware",
             "<anonymous>",
             "<anonymous>"
           ],

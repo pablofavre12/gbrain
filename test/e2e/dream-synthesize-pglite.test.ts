@@ -1226,14 +1226,14 @@ describe('E2E synthesize — oneshot mode (#4216, DEFAULT)', () => {
       let calls = 0;
       __setChatTransportForTests(async () => {
         calls++;
-        const text = calls === 1 ? 'sure! here are your pages, enjoy' : 'saved';
+        const text = calls === 1 ? 'sure! here are your pages, enjoy' : calls === 2 ? 'sorry, here they are again in words' : 'saved';
         return {
-          text: calls === 2 ? '' : text,
-          blocks: calls === 2 ? [{
+          text: calls === 3 ? '' : text,
+          blocks: calls === 3 ? [{
             type: 'tool-call', toolCallId: 'fallback-save', toolName: 'brain_put_page',
             input: { slug, content: '---\ntitle: Fallback synthesis\ntype: reflection\n---\n\nSaved through the fallback loop.' },
           }] : [{ type: 'text', text }],
-          stopReason: calls === 2 ? 'tool_calls' : 'end',
+          stopReason: calls === 3 ? 'tool_calls' : 'end',
           usage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 0, cache_creation_tokens: 0 },
           model: 'anthropic:claude-sonnet-4-6',
           providerId: 'anthropic',
@@ -1242,7 +1242,7 @@ describe('E2E synthesize — oneshot mode (#4216, DEFAULT)', () => {
 
       const result = await runPhaseSynthesize(rig.engine, { brainDir: rig.brainDir, dryRun: false });
       expect(result.status).toBe('ok');
-      expect(calls).toBeGreaterThanOrEqual(2); // oneshot attempt + >=1 loop turn
+      expect(calls).toBeGreaterThanOrEqual(3); // oneshot attempt + one re-ask (#9648) + >=1 loop turn
       const synthesis = (result.details as { synthesis: Record<string, unknown> }).synthesis;
       expect(synthesis.oneshot_jobs).toBe(0);
       expect(synthesis.fallback_jobs).toBe(1);
@@ -1274,6 +1274,9 @@ describe('E2E synthesize — oneshot mode (#4216, DEFAULT)', () => {
       await rig.engine.setConfig('dream.synthesize.session_corpus_dir', rig.corpusDir);
       await rig.engine.setConfig('dream.synthesize.mode', 'agentic');
       await rig.engine.setConfig('agent.use_gateway_loop', 'true');
+      // The default subagent model (claude-sonnet-5-5) is a thinking model with a 32000-token output cap per turn, so
+      // 16 agentic turns estimate past the $5 cap; this test is about the mode dial, so it caps output the way an operator would.
+      await rig.engine.setConfig('agent.max_output_tokens', '8192');
       const content = 'User: agentic-dial conversation\n'.repeat(120);
       const filePath = join(rig.corpusDir, '2026-08-16-agentic-dial.txt');
       writeFileSync(filePath, content);
@@ -1389,6 +1392,65 @@ describe('E2E synthesize — oneshot mode (#4216, DEFAULT)', () => {
       // CDX-4: cooldown NOT stamped — the dead child's idempotency key is
       // released and the next nightly retries it instead of sleeping 12h.
       expect(await rig.engine.getConfig('dream.synthesize.last_completion_ts')).toBeNull();
+    } finally {
+      if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = savedKey;
+      __setChatTransportForTests(null);
+      resetGateway();
+      await rig.cleanup();
+    }
+  }, 60_000);
+
+  test('a same-day rerun that writes zero pages keeps the existing summary (DB row and file)', async () => {
+    const rig = await setupRig();
+    const savedKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'sk-test-summary-preserve';
+    try {
+      await rig.engine.setConfig('dream.synthesize.enabled', 'true');
+      await rig.engine.setConfig('dream.synthesize.session_corpus_dir', rig.corpusDir);
+      await rig.engine.setConfig('agent.use_gateway_loop', 'true');
+
+      // The earlier run of the day already published its summary.
+      const date = '2026-08-16';
+      const summarySlug = `dream-cycle-summaries/${date}`;
+      const summaryPath = join(rig.brainDir, `${summarySlug}.md`);
+      await synthTesting.writeSummaryPage(rig.engine, rig.brainDir, summarySlug, date,
+        ['wiki/originals/ideas/earlier-page'], [{ jobId: 1, status: 'completed' }], 'default');
+      const bytes = readFileSync(summaryPath, 'utf8');
+      const before = await rig.engine.readPageSnapshot(summarySlug, { sourceId: 'default' });
+      expect(before).not.toBeNull();
+
+      const content = 'User: the doomed transcript whose writes all fail\n'.repeat(120);
+      const file = join(rig.corpusDir, `${date}-doomed.txt`);
+      writeFileSync(file, content);
+      await seedVerdictFor(rig, file, content);
+
+      // Same doomed shape as the mixed-outcome test: the only child dies.
+      let turns = 0;
+      __setChatTransportForTests(async () => {
+        const mk = (text: string, blocks: unknown[], stop: string) => ({
+          text, blocks, stopReason: stop,
+          usage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 0, cache_creation_tokens: 0 },
+          model: 'anthropic:claude-sonnet-4-6',
+          providerId: 'anthropic',
+        }) as any;
+        turns++;
+        if (turns === 1) return mk('here you go! pages!', [{ type: 'text', text: 'here you go! pages!' }], 'end');
+        if (turns === 2) {
+          return mk('', [{
+            type: 'tool-call', toolCallId: 'tc1', toolName: 'brain_put_page',
+            input: { slug: 'notallowed/sneaky-page', content: 'nope' },
+          }], 'tool_calls');
+        }
+        return mk('done', [{ type: 'text', text: 'done' }], 'end');
+      });
+
+      const result = await runPhaseSynthesize(rig.engine, { brainDir: rig.brainDir, dryRun: false, date });
+      expect(result.status).toBe('fail');
+      expect(result.error?.code).toBe('SYNTH_ALL_CHILDREN_DEAD');
+
+      expect(readFileSync(summaryPath, 'utf8')).toBe(bytes);
+      expect(await rig.engine.readPageSnapshot(summarySlug, { sourceId: 'default' })).toEqual(before);
     } finally {
       if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
       else process.env.ANTHROPIC_API_KEY = savedKey;

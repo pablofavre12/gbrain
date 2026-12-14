@@ -9,7 +9,7 @@
  */
 
 import { describe, expect, test, afterEach } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { spawnSync } from 'child_process';
@@ -81,6 +81,47 @@ describe('scaffold --harness claude-code', () => {
     expect(r.code, r.stderr).toBe(0);
     expect(existsSync(join(home, '.claude', 'skills'))).toBe(false);
   }, 120_000);
+});
+
+describe('retired harness destinations (#10098)', () => {
+  test('remove retires deleted installs from status and distinguishes shared-only entries', () => {
+    const { home, gbrainHome } = homes();
+    const env = { HOME: home, GBRAIN_HOME: gbrainHome, CLAUDE_CONFIG_DIR: '' };
+    const destinations = [join(home, 'first'), join(home, 'second')];
+    const statePath = join(gbrainHome, '.gbrain', 'skillpack-bridge-state.json');
+    for (const dest of destinations) {
+      const installed = run(['scaffold', '--harness', 'claude-code', '--skill', 'query', '--dest', dest], env);
+      expect(installed.code, installed.stderr).toBe(0);
+    }
+    const remove = (dest: string, extra: string[] = []) =>
+      run(['remove', '--harness', 'claude-code', '--dest', dest, '--json', ...extra], env);
+
+    expect(remove(destinations[0]).code).toBe(0);
+    const sharedOnly = remove(destinations[0]);
+    expect(sharedOnly.code).toBe(0);
+    expect(sharedOnly.stderr).toContain('only shared files recorded');
+    expect(sharedOnly.stderr).not.toContain('no bridge install recorded');
+    expect(existsSync(join(destinations[0], 'conventions'))).toBe(true);
+
+    const beforeDelete = readFileSync(statePath, 'utf8');
+    for (const dest of destinations) rmSync(dest, { recursive: true });
+    for (const dest of destinations) {
+      expect(remove(dest, ['--dry-run']).code).toBe(0);
+      expect(readFileSync(statePath, 'utf8')).toBe(beforeDelete);
+    }
+    for (const dest of destinations) {
+      const retired = remove(dest);
+      expect(retired.code, retired.stderr).toBe(0);
+      expect(retired.stderr).not.toContain('no bridge install recorded');
+      expect(JSON.parse(retired.stdout).removedFiles).toEqual([]);
+      expect(existsSync(dest)).toBe(false);
+    }
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).entries).toEqual([]);
+
+    const status = run(['status', '--workspace', home, '--json'], env);
+    expect(status.code, status.stderr).toBe(0);
+    expect(JSON.parse(status.stdout).bridges).toEqual([]);
+  }, 180_000);
 });
 
 describe('refusals (typed, actionable)', () => {
@@ -197,6 +238,25 @@ describe('post-peel dispatch smoke [ENG-E5]', () => {
 });
 
 describe('scaffold --harness openclaw (workspace delegation)', () => {
+  test('default installs the brain-first core only; --all installs the full bundle', () => {
+    const { home, gbrainHome } = homes();
+    const ws = mkdtempSync(join(tmpdir(), 'gb-harness-ws-'));
+    const full = mkdtempSync(join(tmpdir(), 'gb-harness-ws-'));
+    cleanups.push(ws, full);
+    const env = { HOME: home, GBRAIN_HOME: gbrainHome };
+    const r = run(['scaffold', '--harness', 'openclaw', '--workspace', ws, '--json'], env);
+    expect(r.code, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout).persona).toBe('core');
+    const skillDirs = (dir: string) => readdirSync(join(dir, 'skills'), { withFileTypes: true })
+      .filter(e => e.isDirectory() && existsSync(join(dir, 'skills', e.name, 'SKILL.md'))).map(e => e.name).sort();
+    expect(skillDirs(ws)).toEqual(['brain-ops', 'capture', 'data-loss-gate', 'query', 'resolve-before-asking']);
+    expect(existsSync(join(ws, 'skills', 'conventions', 'brain-first.md'))).toBe(true);
+    const all = run(['scaffold', '--harness', 'openclaw', '--workspace', full, '--all', '--json'], env);
+    expect(all.code, all.stderr).toBe(0);
+    expect(JSON.parse(all.stdout).persona).toBe('all');
+    expect(skillDirs(full).length).toBeGreaterThan(50);
+  }, 120_000);
+
   test('--skill picks filter the workspace scaffold; plugin-lane additions are reported skipped, not thrown', () => {
     const { home, gbrainHome } = homes();
     const ws = mkdtempSync(join(tmpdir(), 'gb-harness-ws-'));

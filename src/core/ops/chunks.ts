@@ -7,7 +7,10 @@
  */
 
 import { MIN_TRUST_PARAM, resolveReadEligibility } from '../eligibility/policy.ts';
-import { stampPageTrust } from '../eligibility/stamp.ts';
+import { dropHeldFenceRows, stampPageTrust } from '../eligibility/stamp.ts';
+import { worldOnlyFacts } from '../search/private-visibility.ts';
+import { pageQuoteInfoById, quotePageText, quotesStored } from '../search/transcript-quote.ts';
+import { isOperatorMeetingRow } from '../search/operator-meetings.ts';
 import type { Operation } from './contract.ts';
 import { readPolicyOpts } from './context.ts';
 import { federatedSearchScope, parseSourceIdParam } from './context.ts';
@@ -47,12 +50,12 @@ const get_chunks: Operation = {
   mutating: false,
   idempotent: true,
   outputRedaction: { exempt: 'explicit chunk read by slug, the page-read twin of get_page (CEO-17 raw-read exception)' },
-  description: `Return a page's indexed content chunks (the units search ranks), in chunk_index order, ${GET_CHUNKS_DEFAULT_LIMIT} at a time by default. Use when debugging why search did or did not match a page. A large page has more chunks than one call returns: _meta.pagination carries total_chunks and next_from_index, and a listing_truncated notice names the next call (from_index). Needs read scope. On page_not_found: resolve the slug with resolve_slugs.`,
+  description: `Return a page's indexed content chunks (the units search ranks), in chunk_index order, ${GET_CHUNKS_DEFAULT_LIMIT} at a time by default. Use when debugging why search did or did not match a page. A large page has more chunks than one call returns: the last chunk of a cut list carries truncated: true and next_from_index, _meta.pagination carries total_chunks and next_from_index, and a listing_truncated notice names the next call (from_index). Needs read scope. On page_not_found: resolve the slug with resolve_slugs.`,
   params: {
     slug: { type: 'string', required: true, description: 'Slug of the page whose content chunks to return.' },
     min_trust: MIN_TRUST_PARAM,
     from_index: { type: 'number', description: 'Return chunks from this chunk_index on (a non-negative integer). Default 0.' },
-    limit: { type: 'number', description: `How many chunk_index positions to return (a positive integer). Default ${GET_CHUNKS_DEFAULT_LIMIT}; MCP callers are capped at ${GET_CHUNKS_REMOTE_MAX_LIMIT}.` },
+    limit: { type: 'number', minimum: 1, description: `How many chunk_index positions to return (a positive integer). Default ${GET_CHUNKS_DEFAULT_LIMIT}; MCP callers are capped at ${GET_CHUNKS_REMOTE_MAX_LIMIT}.` },
   },
   handler: async (ctx, p) => {
     const fromIndex = p.from_index === undefined || p.from_index === null ? 0 : p.from_index;
@@ -70,10 +73,23 @@ const get_chunks: Operation = {
     const page = await ctx.engine.getChunkPage(p.slug as string, { ...scope, fromIndex, limit });
     // #5575: a chunk's tier is its page's (lowered by a fence trust marker); rows below the floor read as missing.
     const { floor } = await resolveReadEligibility(ctx, { minTrust: p.min_trust });
-    const chunks = (await stampPageTrust(ctx.engine, page.chunks.map(c => ({ ...c, slug: p.slug as string })), floor))
-      .map(({ slug: _slug, ...chunk }) => chunk);
-    reportChunkPage(ctx, p, { fromIndex, limit, clampedFrom, returned: chunks.length, totalChunks: page.total_chunks, maxChunkIndex: page.max_chunk_index });
-    return chunks;
+    // GST-2891: a held row is looked up under the source and slug of the page each chunk belongs to.
+    const owners = worldOnlyFacts(ctx.remote) && page.chunks.length
+      ? new Map((await ctx.engine.listPageRefsByIds(page.chunks.map(c => c.page_id))).map(o => [o.id, o] as const)) : null;
+    const kept = owners ? (await dropHeldFenceRows(ctx.engine, page.chunks.map(c => ({ ...c, slug: owners.get(c.page_id)?.slug ?? '', source_id: owners.get(c.page_id)?.source_id }))))
+      .map(({ source_id: _source, slug: _slug, ...chunk }) => chunk) : page.chunks;
+    const stamped = (await stampPageTrust(ctx.engine, kept.map(c => ({ ...c, slug: p.slug as string })), floor)).map(({ slug: _slug, ...chunk }) => chunk);
+    // GST-687: an untrusted reader gets a chat page's chunks, or chunks below the owner's tier, quoted (tool calls summarized on a chat page).
+    // GST-4961: a verified operator-authored meeting's chunks are not a chat page's.
+    const info = ctx.remote === false ? null : await pageQuoteInfoById(ctx.engine, stamped.map(c => c.page_id));
+    const chunks = info === null ? stamped : stamped.map(c => {
+      const type = info.types.get(c.page_id);
+      const own = isOperatorMeetingRow(info.operatorMeetings, { type, page_id: c.page_id, chunk_text: c.chunk_text, trust_tier: (c as { trust_tier?: unknown }).trust_tier });
+      return quotesStored(type, (c as { trust_tier?: unknown }).trust_tier, own) ? { ...c, chunk_text: quotePageText(c.chunk_text, p.slug as string, type, own), quoted: 'transcript' as const } : c;
+    });
+    const next = reportChunkPage(ctx, p, { fromIndex, limit, clampedFrom, returned: chunks.length, totalChunks: page.total_chunks, maxChunkIndex: page.max_chunk_index });
+    if (next === undefined || chunks.length === 0) return chunks;
+    return [...chunks.slice(0, -1), { ...chunks[chunks.length - 1], truncated: true, next_from_index: next }];
   },
   scope: 'read',
 };

@@ -11,9 +11,9 @@
  */
 import type { BrainEngine } from '../../core/engine.ts';
 import { LATEST_VERSION } from '../../core/migrate.ts';
-import { loadConfig } from '../../core/config.ts';
+import { isThinClient, loadConfig } from '../../core/config.ts';
 import { loadCompletedMigrations } from '../../core/preferences.ts';
-import { indexCompletedEntries, isFreshInstallStamp, migrationLedgerSummary, trailingPartialCount } from '../../core/migration-ledger.ts';
+import { hostWorkOwedForVersion, hostWorkOwedMessage, indexCompletedEntries, isFreshInstallStamp, migrationLedgerSummary, trailingPartialCount } from '../../core/migration-ledger.ts';
 import { VERSION } from '../../version.ts';
 import { pendingFreshInstallCheck } from './checks/pending-fresh-install.ts';
 import { compareVersions } from '../migrations/index.ts';
@@ -66,7 +66,10 @@ import {
   multiSourceDriftNotVerified,
 } from './schema-pack-checks.ts';
 import { managedPersistenceEnabled } from '../../core/persistence/ownership.ts';
-import { brainScorePlanFix, checkError } from './check-fix.ts';
+import { checkSynopsisTierCoverage } from './checks/synopsis-coverage.ts';
+import { embeddingsDisabled } from '../../core/embedding-disabled.ts';
+import { formatDoctorBrainScoreCheck } from './brain-score.ts';
+import { checkError } from './check-fix.ts';
 import type { RenderContext } from '../../core/agent-output.ts';
 
 // Same alias the local doctor keeps for its own freshness checks; the alias
@@ -204,13 +207,7 @@ export async function doctorReportRemote(
   // 3. Brain score (#4592: same scope as the connection count above)
   try {
     const health = await engine.getHealth({ sourceIds: opts.sourceIds });
-    const score = health.brain_score ?? 0;
-    checks.push({
-      name: 'brain_score',
-      status: score >= 70 ? 'ok' : score >= 50 ? 'warn' : 'fail',
-      message: `Brain score ${score}/100`,
-      ...(score >= 70 ? {} : { fix: brainScorePlanFix() }),
-    });
+    checks.push(formatDoctorBrainScoreCheck(health, await embeddingsDisabled(engine), { breakdown: false }));
   } catch (e) {
     checks.push(checkError('brain_score', 'compute', e));
   }
@@ -233,10 +230,12 @@ export async function doctorReportRemote(
     const completedVersions = Array.from(byVersion.entries()).filter(([, s]) => s.ran).map(([v]) => v);
     // A trailing retry marker makes the version pending (same rule as the local doctor and get_health).
     const history = indexCompletedEntries(completed);
+    const owed = [...history.keys()].filter(v => compareVersions(v, VERSION) <= 0 && hostWorkOwedForVersion(v, history)).sort(compareVersions);
     const stuck = Array.from(byVersion.entries())
       .filter(([v, s]) => {
         if (!s.partial || s.complete) return false;
         if (history.get(v)?.at(-1)?.status === 'retry') return false;
+        if (owed.includes(v)) return false;
         const supersededBy = completedVersions.find(cv => compareVersions(cv, v) >= 0);
         return supersededBy === undefined;
       })
@@ -247,8 +246,12 @@ export async function doctorReportRemote(
       if (partialCount >= 3) wedged.push(v);
     }
     const newestRun = completedVersions.reduce<string | null>((a, v) => (a === null || compareVersions(v, a) > 0 ? v : a), null);
-    const pending = completed.length === 0 ? [] : migrationLedgerSummary(VERSION).pending.filter(v =>
-      (newestRun !== null && compareVersions(v, newestRun) < 0) || history.get(v)?.at(-1)?.status === 'retry');
+    const thinNow = isThinClient(loadConfig());
+    const pending = completed.length === 0 ? [] : migrationLedgerSummary(VERSION).pending.filter(v => {
+      const last = history.get(v)?.at(-1);
+      if (thinNow && last?.status === 'retry' && last.reason === 'thin_client_no_local_db') return false;
+      return (newestRun !== null && compareVersions(v, newestRun) < 0) || last?.status === 'retry';
+    });
     if (wedged.length > 0) {
       const cmd = wedged.map(v => `gbrain apply-migrations --force-retry ${v}`).join(' && ');
       checks.push({
@@ -273,6 +276,8 @@ export async function doctorReportRemote(
       const setup = pendingFreshInstallCheck();
       if (setup) checks.push(setup);
     }
+    if (owed.length > 0) checks.push({ name: 'minions_migration', status: 'warn', message: `On the brain host: ${hostWorkOwedMessage(owed)}`,
+      details: { code: 'migration_host_work_owed', wedged_host_work: owed } });
   } catch {
     // Best-effort. A broken JSONL on the brain server should not stop the
     // remote doctor.
@@ -296,13 +301,10 @@ export async function doctorReportRemote(
   // doctor's check at the same name. Runs server-side; the result is
   // returned to the thin-client over MCP.
   try {
-    const { findMisroutedPages } = await import('../../core/multi-source-drift.ts');
+    const { findMisroutedPages, loadMultiSourceDriftSources } = await import('../../core/multi-source-drift.ts');
     // Source isolation: a scoped caller's roster (and the sample slugs the
     // walk returns) stays inside its grant; unscoped = brain-wide.
-    const sources = await engine.executeRaw<{ id: string; local_path: string | null }>(
-      `SELECT id, local_path FROM sources ${opts.sourceIds ? 'WHERE id = ANY($1::text[])' : ''}`,
-      opts.sourceIds ? [opts.sourceIds] : undefined,
-    );
+    const sources = await loadMultiSourceDriftSources(engine, opts.sourceIds);
     const nonDefaultWithPath = sources.filter(s => s.id !== 'default' && s.local_path);
     if (sources.length > 1 && nonDefaultWithPath.length > 0) {
       const result = await findMisroutedPages(
@@ -318,10 +320,10 @@ export async function doctorReportRemote(
 
   // 5. Queue health (Postgres-only). PGLite has no minion_jobs in the same
   // shape; skip the check there with an informational message.
-  checks.push(await computeQueueHealthCheck(engine));
+  checks.push(await computeQueueHealthCheck(engine, { remote: opts.remote !== false }));
 
   // issue #1801 — wedged_queue (cross-surface parity with buildChecks).
-  checks.push(await computeWedgedQueueCheck(engine));
+  checks.push(await computeWedgedQueueCheck(engine, { remote: opts.remote !== false }));
   checks.push(await computeOrphanedPrivateQueueCheck(engine));
 
   // #2194 fix #5 — warn when autopilot fan-out exceeds worker concurrency.
@@ -343,7 +345,7 @@ export async function doctorReportRemote(
 
   // Surface the migration state marker (previously write-only): a live
   // marker = mid-migration brain, with the exact resume + status commands.
-  checks.push(await checkEmbeddingMigrationState(engine));
+  checks.push(await checkEmbeddingMigrationState(engine, { sourceIds: opts.sourceIds }));
 
   // v0.31.12 subagent runtime enforcement (Layer 3 of 3 — Codex F13).
   // The subagent loop requires native tool-calling. If models.subagent,
@@ -359,13 +361,15 @@ export async function doctorReportRemote(
   // other sources' activity counts/timestamps.
   checks.push(await checkVolunteerChannels(engine, { sourceIds: opts.sourceIds }));
 
-  // 6. Sync freshness check
-  checks.push(await checkSyncFreshness(engine));
+  // 6. Sync freshness check. Every check below that takes { sourceIds } is
+  // confined to the caller's grant (#4592 class): a source-bound token never
+  // reads another source's id, name, counts or timestamps.
+  checks.push(await checkSyncFreshness(engine, { sourceIds: opts.sourceIds }));
   const contentWrites = await (await import('./checks/canonical-content.ts')).checkCanonicalContentWrites(engine, opts.sourceIds);
   if (contentWrites) checks.push(contentWrites);
 
   // v0.41.19.0 (Issue 5): sync --all consolidation nudge for multi-source brains.
-  checks.push(await checkSyncConsolidation(engine));
+  checks.push(await checkSyncConsolidation(engine, { sourceIds: opts.sourceIds }));
 
   // v0.42.x (#1794, 4A): pool-budget nudge when GBRAIN_MAX_CONNECTIONS is set.
   checks.push(await checkPoolBudget(engine));
@@ -373,8 +377,8 @@ export async function doctorReportRemote(
   // v0.42.7 (#1696): link-extraction lag. Strictly SQL (single indexed COUNT),
   // safe on the thin-client/remote path — remote operators on checkout-less
   // Postgres brains are exactly who can't otherwise see the extraction backlog.
-  // Brain-wide here (remote --source scoping is a separate TODO, like orphan_ratio).
-  checks.push(await checkLinksExtractionLag(engine));
+  // A scoped caller gets each granted source graded on its own (the worst wins).
+  checks.push(await remoteLinksExtractionLag(engine, opts.sourceIds));
 
   // #4576 (related gap): extract_atoms_backlog was absent from the
   // thin-client surface, so an MCP-only caller couldn't see the backlog at
@@ -389,7 +393,7 @@ export async function doctorReportRemote(
   //   schema_pack_source_drift  — per-source pack divergence
   checks.push(await checkSchemaPackActive(engine));
   checks.push(await checkSchemaPackConsistency(engine, { sourceIds: opts.sourceIds }));
-  checks.push(await checkSchemaPackSourceDrift(engine));
+  checks.push(await checkSchemaPackSourceDrift(engine, { sourceIds: opts.sourceIds }));
 
   // 7. v0.32.3 search-lite mode + per-key drift surface.
   checks.push(await checkSearchMode(engine));
@@ -410,50 +414,51 @@ export async function doctorReportRemote(
   // (via mode bundle default or explicit config override), surface
   // whether link density is high enough for the signal to fire
   // meaningfully. <10% inbound coverage warns; >=30% ok with metric.
-  checks.push(await checkGraphSignalsCoverage(engine));
+  checks.push(await checkGraphSignalsCoverage(engine, { sourceIds: opts.sourceIds }));
 
   // 9b. v0.37.0 brainstorm_health: surfaces three brainstorm/lsd readiness
   // signals: (a) migration v79 applied (last_retrieved_at column exists),
   // (b) calibration cold-start status (active_bias_tags empty), (c)
   // search.track_retrieval enabled/disabled. Each surfaces a paste-ready
   // fix hint.
-  checks.push(await checkBrainstormHealth(engine));
+  checks.push(await checkBrainstormHealth(engine, { sourceIds: opts.sourceIds }));
 
   // 10. v0.36.1.0 Hindsight calibration wave (T12) — four new checks:
   //   - abandoned_threads: high-conviction takes never revisited
   //   - calibration_freshness: profile is older than 7 days
   //   - grade_confidence_drift: judge self-reported confidence vs actual accuracy (CDX-11 mitigation)
   //   - voice_gate_health: voice gate failure rate over the last 7 days
-  checks.push(await checkAbandonedThreads(engine));
-  checks.push(await checkCalibrationFreshness(engine));
-  checks.push(await checkGradeConfidenceDrift(engine));
-  checks.push(await checkVoiceGateHealth(engine));
+  checks.push(await checkAbandonedThreads(engine, { sourceIds: opts.sourceIds }));
+  checks.push(await checkCalibrationFreshness(engine, { sourceIds: opts.sourceIds, remote: opts.remote !== false }));
+  checks.push(await checkGradeConfidenceDrift(engine, { sourceIds: opts.sourceIds }));
+  checks.push(await checkVoiceGateHealth(engine, { sourceIds: opts.sourceIds }));
 
   // 11. v0.40.3.0 contextual_retrieval_coverage — surfaces pages with
   //   - chunker_version drift (pre-v40 pages not yet re-embedded)
   //   - contextual_retrieval_mode IS NULL (mode never evaluated)
   //   - synopsis-failures audit JSONL entries from the last 7 days
   checks.push(await checkContextualRetrievalCoverage(engine, { sourceIds: opts.sourceIds }));
+  checks.push(await checkSynopsisTierCoverage(engine, { sourceIds: opts.sourceIds }));
   checks.push(await checkProjectionReadiness(engine, {
     sourceIds: opts.sourceIds,
     excludePrivate: await resolveExcludePrivatePages(engine, opts.remote),
-  }, { resident: engine.kind === 'pglite' && opts.remote === true }));
+  }, { resident: engine.kind === 'pglite' && opts.remote === true, remote: opts.remote === true }));
 
   // issue #1777 — hidden_by_search_policy: chunked pages withheld from default
   // search by the hard-exclude prefix policy. Pure SQL COUNT, safe on the
   // remote/thin-client path.
-  checks.push(await checkHiddenBySearchPolicy(engine));
+  checks.push(await checkHiddenBySearchPolicy(engine, { sourceIds: opts.sourceIds }));
 
   // 11a. issue #972 link_resolution_opportunity — same check the local
   // doctor runs at the equivalent slot in buildChecks. Mirrored for
   // thin-client parity so `gbrain remote doctor` sees the same hint.
-  checks.push(await checkLinkResolutionOpportunity(engine));
+  checks.push(await checkLinkResolutionOpportunity(engine, undefined, { sourceIds: opts.sourceIds }));
 
   // 12. v0.40.5.0 Federated Sync v2 (T12) — federation_health:
-  //   - Per-source lag, embed coverage, failed-job rate.
-  //   - Single-source brain short-circuits to ok.
+  //   - Per-source lag, embed coverage, failed-job rate, for the granted sources only.
+  //   - Single-source brain short-circuits to ok (unscoped callers).
   //   - Three-state: ok / warn / fail.
-  checks.push(await checkFederationHealth(engine));
+  checks.push(await checkFederationHealth(engine, { sourceIds: opts.sourceIds }));
 
   // 13. v0.42 self_upgrade_health: mode, whether behind, recent failures.
   // File-plane only (no engine) — works on thin clients too. Then #5836 unlinked_facts inside the caller's grant.
@@ -466,4 +471,18 @@ export async function doctorReportRemote(
   checks.push(...await remoteWaveHandoff(engine, opts.sourceIds));
 
   return computeDoctorReport(checks, { render: opts.render });
+}
+
+/**
+ * links_extraction_lag for the remote doctor: brain-wide when unscoped;
+ * otherwise each granted source is graded on its own (the `--source` path)
+ * and the worst is reported, so no count, held slug or source id outside the
+ * grant reaches the result.
+ */
+async function remoteLinksExtractionLag(engine: BrainEngine, sourceIds?: string[]): Promise<Check> {
+  if (!sourceIds) return checkLinksExtractionLag(engine, { remote: true });
+  const checks: Check[] = [];
+  for (const sourceId of sourceIds) checks.push(await checkLinksExtractionLag(engine, { sourceId, remote: true }));
+  return checks.find(c => c.status === 'fail') ?? checks.find(c => c.status === 'warn') ?? checks[0]
+    ?? { name: 'links_extraction_lag', status: 'ok', message: 'Extraction lag not applicable (no pages)' };
 }

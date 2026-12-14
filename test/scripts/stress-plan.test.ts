@@ -9,9 +9,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { load } from 'js-yaml';
+import { withEnv } from '../helpers/with-env.ts';
 import {
-  HELPER_FAN_IN_LIMIT, SPECIAL_FILES, allTestFiles, changedFiles, defaultSeed, directImporters, expandHelper,
-  notStressedReason, parseFileList, planShards, profileFor, redact, reproduceLine, seededSample, validRef,
+  HELPER_FAN_IN_LIMIT, SPECIAL_FILES, allTestFiles, changedFiles, defaultSeed, directImporters, expandHelper, iterationEstimateMs,
+  loadWeights, stressNeedsAddon, mineStressIterations, notStressedReason, parseFileList, planShards, profileFor, redact, reproduceLine, seededSample, validRef,
 } from '../../scripts/stress/plan.ts';
 
 const REPO = join(import.meta.dir, '..', '..');
@@ -172,4 +173,73 @@ describe('shards', () => {
     const shards = planShards([{ file: 'test/giant.slow.test.ts', perIterationMs: 40 * 60_000 }], 2, 25 * 60_000);
     expect(shards).toHaveLength(2);
   });
+
+  test('a measured stress iteration outranks the lane weight, so a file slower under stress than in its lane splits', () => {
+    // #6963: recovery-budget-ceiling weighs ~150 s in its arms lane but runs ~228 s a stress iteration; nine packed
+    // into one 25-minute shard ran past the 35-minute job timeout.
+    const log = [
+      '2026-10-18T05:23:43.7Z   ✓ test/large-pages/x.slow.test.ts iteration 1 (seed 43165) 239.1s, 2 executed',
+      '2026-10-18T05:27:44.2Z   ✓ test/large-pages/x.slow.test.ts iteration 2 (seed 43166) 227.5s, 2 executed',
+      '2026-10-18T05:31:01.0Z   ✗ test/large-pages/x.slow.test.ts iteration 3 (seed 43167) 199.8s, 2 executed',
+      '2026-10-18T05:31:02.0Z   ✓ test/large-pages/y.test.ts iteration 1 (seed 1) 5.0s, 1 executed',
+    ].join('\n');
+    const mined = mineStressIterations([log]);
+    expect(Object.fromEntries(mined)).toEqual({ 'test/large-pages/x.slow.test.ts': 227_500, 'test/large-pages/y.test.ts': 5_000 });
+    const lane = { unit: new Map(), serialSeconds: new Map(), e2e: new Map(), arms: new Map([['test/large-pages/x.slow.test.ts', 150_000]]) };
+    expect(iterationEstimateMs('test/large-pages/x.slow.test.ts', 'postgres-arm', lane)).toBe(150_000);
+    const measured = { ...lane, stress: mined };
+    const per = iterationEstimateMs('test/large-pages/x.slow.test.ts', 'postgres-arm', measured);
+    expect(per).toBe(227_500);
+    const shards = planShards([{ file: 'test/large-pages/x.slow.test.ts', perIterationMs: per }], 10, 25 * 60_000);
+    expect(shards.map(s => s.items.reduce((n, i) => n + i.count, 0))).toEqual([6, 4]);
+    expect(iterationEstimateMs('test/other.test.ts', 'postgres-arm', measured)).toBe(150_000);
+  });
+
+  test('loadWeights falls back cleanly on a cold or corrupt cache and reads stress iteration weights from .context/shard-weights', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gbrain-stress-weights-'));
+    dirs.push(dir);
+    await withEnv({ GBRAIN_SHARD_WEIGHTS_DIR: undefined }, () => {
+      const cold = loadWeights(dir);
+      expect(cold.stress?.size ?? 0).toBe(0);
+      expect(iterationEstimateMs('test/a.serial.test.ts', 'serial', cold)).toBe(30_000);
+      const shards26 = planShards(
+        Array.from({ length: 26 }, (_, i) => ({
+          file: `test/s${i}.serial.test.ts`,
+          perIterationMs: iterationEstimateMs(`test/s${i}.serial.test.ts`, 'serial', cold),
+        })),
+        10,
+        25 * 60_000,
+      );
+      expect(shards26.length).toBeLessThan(25);
+      mkdirSync(join(dir, '.context', 'shard-weights'), { recursive: true });
+      writeFileSync(join(dir, '.context', 'shard-weights', 'stress-iteration-weights.json'), JSON.stringify({ 'test/a.test.ts': 12345 }) + '\n');
+      writeFileSync(join(dir, '.context', 'shard-weights', 'test-weights.json'), '{not-valid-json');
+      const warm = loadWeights(dir);
+      expect(warm.stress?.get('test/a.test.ts')).toBe(12345);
+      expect(warm.unit.size).toBe(0);
+    });
+  });
+});
+
+
+test('addon stress work uses enabled costs, stays separate and caps seed-piece chunks at five', () => {
+  const empty = { unit: new Map(), serialSeconds: new Map(), e2e: new Map(), arms: new Map(), stress: new Map([['test/shadow-seed-pieces.test.ts', 731]]) };
+  const file = 'test/shadow-seed-pieces.test.ts';
+  expect(stressNeedsAddon(file)).toBe(true);
+  expect(stressNeedsAddon('test/e2e/shadow-write-compare-stdio.test.ts')).toBe(true);
+  expect(stressNeedsAddon('test/e2e/shadow-write-compare.test.ts')).toBe(true);
+  expect(iterationEstimateMs('test/e2e/shadow-write-compare.test.ts', 'e2e', empty)).toBe(180_000);
+  expect(stressNeedsAddon('test/scripts/nightly-e2e.test.ts')).toBe(false);
+  const perIterationMs = iterationEstimateMs(file, 'unit', empty);
+  expect(perIterationMs).toBe(111_000);
+  expect(iterationEstimateMs('test/shadow-write-compare.test.ts', 'unit', empty)).toBe(96_000);
+  const shards = planShards([
+    { file, perIterationMs, addon: true, setupMs: 180_000, maxIterations: 5 },
+    { file: 'test/a.test.ts', perIterationMs: 1_000, addon: false },
+  ], 10, 12 * 60_000);
+  const pieces = shards.flatMap(s => s.items).filter(i => i.file === file);
+  expect(pieces.map(i => i.count)).toEqual([4, 4, 2]);
+  expect(pieces.reduce((n, i) => n + i.count, 0)).toBe(10);
+  expect(shards.every(s => s.items.every(i => i.file === file) || s.items.every(i => i.file !== file))).toBe(true);
+  expect(shards.every(s => s.estimateMs <= 12 * 60_000)).toBe(true);
 });

@@ -7,6 +7,7 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import type { Page } from '../src/core/types.ts';
 import { _resetPendingLastRetrievedWritesForTests } from '../src/core/last-retrieved.ts';
+import { withTrustPromotion } from '../src/core/persistence/context.ts';
 
 const get_page: Operation = (() => {
   const op = operations.find((o) => o.name === 'get_page');
@@ -37,6 +38,10 @@ async function makeEngine(layersBySlug: Record<string, Page[]>): Promise<BrainEn
   for (const pg of Object.values(layersBySlug).flat()) {
     await realEngine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1) ON CONFLICT DO NOTHING',[pg.source_id]);
     await realEngine.putPage(pg.slug, pg, {sourceId:pg.source_id});
+    // Upstream GST-687 quotes below-owner-tier text for remote readers; these fixtures are the
+    // operator's own notes so the assertions stay about layering, not about quoting.
+    await realEngine.transaction(tx => withTrustPromotion(tx, 'user_confirmed', () =>
+      tx.executeRaw("UPDATE pages SET trust_tier='operator_curated' WHERE slug=$1 AND source_id=$2", [pg.slug, pg.source_id])));
     const stored = (await realEngine.getPage(pg.slug,{sourceId:pg.source_id}))!;
     pg.id = stored.id;
     await realEngine.addTag(pg.slug, `tag-${pg.source_id}`, {sourceId:pg.source_id});

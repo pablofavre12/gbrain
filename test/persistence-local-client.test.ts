@@ -8,6 +8,8 @@ import { PersistenceIpcTransportError, persistenceSocketPathForConfig, startPers
 import { resolveSourceId } from '../src/core/source-resolver.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { captureHookSessionCwd } from '../src/core/session-cwd.ts';
+import { stubSourceMembers } from './helpers/source-members-stub.ts';
 
 const BRAIN = '10000000-0000-4000-8000-000000000001';
 const dirs: string[] = [];
@@ -33,6 +35,22 @@ describe('engine-free local persistence routing', () => {
     await withEnv({ GBRAIN_MOUNTS_PATH: mounts, GBRAIN_BRAIN_ID: undefined }, () => {
       expect(residentPersistenceConfig(host, dir)).toBe(host);
       expect(residentPersistenceConfig(host, project)).toEqual({ ...host, engine: 'pglite', database_path: '/mount/db', database_url: undefined });
+    });
+  });
+
+  test('#8426: a serve the hook launcher started binds the socket of the mount its session directory names', async () => {
+    const dir = temp(), project = join(dir, 'project'), mounts = join(dir, 'mounts.json');
+    mkdirSync(project);
+    writeFileSync(join(project, '.gbrain-mount'), 'example-brain\n'); chmodSync(join(project, '.gbrain-mount'), 0o644);
+    writeFileSync(mounts, JSON.stringify({ version: 1, mounts: [{ id: 'example-brain', engine: 'pglite', path: join(dir, 'clone'), database_path: '/mount/db' }] }), { mode: 0o600 });
+    const host = { engine: 'postgres' as const, database_url: 'postgresql://example.invalid/host' };
+    await withEnv({ GBRAIN_MOUNTS_PATH: mounts, GBRAIN_BRAIN_ID: undefined, GBRAIN_HOOK_CWD: project }, () => {
+      captureHookSessionCwd();
+      try {
+        expect(residentPersistenceConfig(host)).toEqual({ ...host, engine: 'pglite', database_path: '/mount/db', database_url: undefined });
+      } finally {
+        captureHookSessionCwd();
+      }
     });
   });
 
@@ -82,6 +100,9 @@ describe('engine-free local persistence routing', () => {
         expect(await maybeDelegateLocalOperation('forget', { id: '1' }, config, { brain: 'host', cwd: dir })).toEqual({ handled: false });
         holder('serve');
         await expect(maybeDelegateLocalOperation('forget', { id: '1' }, config, { brain: 'host', cwd: dir, startupWaitMs: 0 })).rejects.toBeInstanceOf(PersistenceIpcTransportError);
+        await expect(maybeDelegateLocalOperation('get_stats', {}, config, { brain: 'host', cwd: dir, startupWaitMs: 0 })).rejects.toBeInstanceOf(PersistenceIpcTransportError);
+        writeFileSync(lock.lockPath!, 'not-json\n');
+        expect(await maybeDelegateLocalOperation('get_stats', {}, config, { brain: 'host', cwd: dir, startupWaitMs: 0 })).toEqual({ handled: false });
       });
     } finally { await releaseLock(lock); }
   });
@@ -115,11 +136,12 @@ describe('engine-free local persistence routing', () => {
     const dir = temp();
     writeFileSync(join(dir, '.gbrain-source'), 'owner-source');
     const engine = {
-      executeRaw: async (sql: string, params?: unknown[]) => {
-        if (sql.includes('WHERE id = $1')) return [{ id: params?.[0] }];
-        if (sql.includes('local_path')) return [{ id: 'client-path-source', local_path: dir, archived: false }];
-        return [];
-      },
+      // The ids the test selects exist; one source's local_path holds the client's cwd.
+      ...stubSourceMembers([
+        { id: 'owner-source' },
+        { id: 'client-selected' },
+        { id: 'client-path-source', local_path: dir },
+      ]),
       getConfig: async () => null,
     } as unknown as BrainEngine;
     await withEnv({ GBRAIN_SOURCE: 'owner-source' }, async () => {

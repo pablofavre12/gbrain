@@ -6,7 +6,7 @@
  */
 import type { BrainEngine } from '../../../core/engine.ts';
 import { startHeartbeat, type ProgressReporter } from '../../../core/progress.ts';
-import { resolveOwnerHolder } from '../../../core/owner-holder.ts';
+import { resolveOwnerHolders } from '../../../core/owner-holder.ts';
 import {
   extractEntityRefs,
   isGlobalBasenameEnabled,
@@ -17,12 +17,14 @@ import {
 // default search by the hard-exclude prefix policy. Reuses the canonical
 // exclude resolver + LIKE escaper + visibility clause so the doctor count can't
 // drift from what search actually filters.
-import { resolveHardExcludes, DEFAULT_HARD_EXCLUDES } from '../../../core/search/source-boost.ts';
+import { resolveHardExcludes, DEFAULT_HARD_EXCLUDES, RETIRED_ATOMS_EXCLUDE_PREFIX } from '../../../core/search/source-boost.ts';
 import { escapeLikePattern, buildVisibilityClause } from '../../../core/search/sql-ranking.ts';
 import { safeChunksFilter } from '../../../core/search/safe-chunks.ts';
 import type { Check } from '../../doctor.ts';
-import { checkError, doctorVerify } from '../check-fix.ts';
+import { checkError, doctorVerify, withSkippedSegmented } from '../check-fix.ts';
+import { boundUnknownDetails } from '../bounded-unknown.ts';
 import { pricingSetArgv } from '../../../core/budget/no-pricing.ts';
+import { isMissingSchemaObject } from '../../../core/utils.ts';
 
 // --- v0.36.1.0 calibration doctor checks (T12) ---
 
@@ -87,7 +89,7 @@ export async function checkContextualRetrievalCoverage(
     let failureSummaryLine = '';
     try {
       const audit = await import('../../../core/audit-synopsis.ts');
-      const events = audit.readRecentSynopsisFailures(7);
+      const events = audit.readRecentSynopsisFailures(7).filter((e) => !opts.sourceIds || opts.sourceIds.includes(e.source_id));
       const summary = audit.summarizeSynopsisFailures(events);
       if (summary && summary.total > 0) {
         const rate = (summary.page_level_fallback_rate * 100).toFixed(1);
@@ -160,7 +162,7 @@ export async function checkContextualRetrievalCoverage(
  * NOTE: this does NOT verify `archive/` pages are embedded/graphed — after the
  * #1777 fix `archive/` is no longer excluded, so it never appears here.
  */
-export async function checkHiddenBySearchPolicy(engine: BrainEngine): Promise<Check> {
+export async function checkHiddenBySearchPolicy(engine: BrainEngine, opts: { sourceIds?: string[] } = {}): Promise<Check> {
   const name = 'hidden_by_search_policy';
   try {
     const prefixes = resolveHardExcludes();
@@ -175,16 +177,20 @@ export async function checkHiddenBySearchPolicy(engine: BrainEngine): Promise<Ch
     // archived source, quarantine) and REQUIRES the `sources s` join.
     const visibility = buildVisibilityClause('p', 's');
     const filters = prefixes
-      .map((_, i) => `COUNT(DISTINCT p.id) FILTER (WHERE p.slug LIKE $${i + 1} ESCAPE '\\')::int AS c${i}`)
+      .map((pfx, i) => pfx === RETIRED_ATOMS_EXCLUDE_PREFIX
+        ? `COUNT(DISTINCT p.id) FILTER (WHERE p.slug LIKE $${i + 1} ESCAPE '\\' OR p.slug LIKE 'atoms/%/${escapeLikePattern('_')}%' ESCAPE '\\')::int AS c${i}`
+        : `COUNT(DISTINCT p.id) FILTER (WHERE p.slug LIKE $${i + 1} ESCAPE '\\')::int AS c${i}`)
       .join(',\n         ');
-    const params = prefixes.map((pfx) => `${escapeLikePattern(pfx)}%`);
+    const params: unknown[] = prefixes.map((pfx) => `${escapeLikePattern(pfx)}%`);
+    // A remote caller's grant confines the counts to its own sources.
+    if (opts.sourceIds) params.push(opts.sourceIds);
     const sql =
       `SELECT
          ${filters}
        FROM pages p
        JOIN sources s ON s.id = p.source_id
        WHERE EXISTS (SELECT 1 FROM content_chunks cc WHERE cc.page_id = p.id)
-         ${visibility}`;
+         ${visibility}${opts.sourceIds ? `\n         AND p.source_id = ANY($${params.length}::text[])` : ''}`;
     const rows = await engine.executeRaw<Record<string, number>>(sql, params);
     const row = rows[0] ?? {};
 
@@ -238,13 +244,24 @@ export async function checkHiddenBySearchPolicy(engine: BrainEngine): Promise<Ch
 export async function checkLinkResolutionOpportunity(
   engine: BrainEngine,
   progress?: ProgressReporter,
+  opts: { sourceIds?: string[] } = {},
 ): Promise<Check> {
   const name = 'link_resolution_opportunity';
   try {
     if (await isGlobalBasenameEnabled(engine)) {
       return { name, status: 'ok', message: 'global_basename mode already enabled' };
     }
-    const allSlugs = await engine.getAllSlugs();
+    // A remote caller's grant confines the slug index, the page total and the
+    // scanned sample to its own sources.
+    let allSlugs: Set<string>;
+    if (opts.sourceIds) {
+      allSlugs = new Set();
+      for (const sourceId of opts.sourceIds) for (const slug of await engine.getAllSlugs({ sourceId })) allSlugs.add(slug);
+    } else {
+      allSlugs = await engine.getAllSlugs();
+    }
+    const scope = opts.sourceIds ? ' AND source_id = ANY($1::text[])' : '';
+    const scopeParams = opts.sourceIds ? [opts.sourceIds] : undefined;
     if (allSlugs.size === 0) {
       return { name, status: 'ok', message: 'Brain is empty — nothing to scan' };
     }
@@ -264,17 +281,30 @@ export async function checkLinkResolutionOpportunity(
     // returned a perpetual partial; this bounds the work to a fixed sample.
     const SAMPLE_LIMIT = 1000;
     const sampled = await engine.executeRaw<{ compiled_truth: string | null; timeline: string | null }>(
-      `SELECT compiled_truth, timeline FROM pages WHERE deleted_at IS NULL ORDER BY id DESC LIMIT ${SAMPLE_LIMIT}`,
+      `SELECT compiled_truth, timeline FROM pages WHERE deleted_at IS NULL${scope} ORDER BY id DESC LIMIT ${SAMPLE_LIMIT}`,
+      scopeParams,
     );
+    // Decision #10: a segmented page's body columns are NULL, so the sample scans it as an empty body.
+    const [segmented] = await engine.executeRaw<{ n: number }>(
+      `SELECT COUNT(*)::int AS n FROM (SELECT body_storage FROM pages WHERE deleted_at IS NULL${scope} ORDER BY id DESC LIMIT ${SAMPLE_LIMIT}) s WHERE s.body_storage = 'segmented'`,
+      scopeParams,
+    ).catch((e: unknown) => {
+      if (isMissingSchemaObject(e, 'column', 'body_storage')) return [];
+      throw e;
+    });
+    const result = (check: Check) => withSkippedSegmented(check, Number(segmented?.n ?? 0));
     const totalPages = allSlugs.size;
     const sampledNote = totalPages > SAMPLE_LIMIT
       ? ` (scanned the ${SAMPLE_LIMIT} most-recent of ${totalPages} pages)`
       : '';
+    // #7145: a sample is not the brain: every verdict below names it and carries exact: false.
+    const sampleDetails = totalPages > SAMPLE_LIMIT ? { exact: false, bound: 'sample', limit: SAMPLE_LIMIT, sampled: sampled.length, total_pages: totalPages } : undefined;
     const deadline = Date.now() + 60_000;
+    let stoppedAtDeadline = false;
     const hb = progress ? startHeartbeat(progress, `scanning ${sampled.length} pages for bare wikilinks…`) : null;
     try {
       for (const row of sampled) {
-        if (Date.now() > deadline) break; // backstop; in-memory scan rarely hits it
+        if (Date.now() > deadline) { stoppedAtDeadline = true; break; } // backstop; in-memory scan rarely hits it
         const content = (row.compiled_truth ?? '') + '\n' + (row.timeline ?? '');
         for (const e of extractEntityRefs(content)) {
           if (!e.needsResolution) continue;
@@ -293,45 +323,51 @@ export async function checkLinkResolutionOpportunity(
       hb?.();
     }
 
+    if (stoppedAtDeadline) {
+      return result({ name, status: 'warn', details: { ...boundUnknownDetails('time'), limit: 60_000, bare_wikilinks_so_far: bareCount },
+        message: `Link resolution opportunity unknown: the scan stopped at its 60 s limit before reading every sampled page${sampledNote}; ${bareCount} bare wikilink(s) seen so far.` });
+    }
     if (bareCount === 0) {
-      return { name, status: 'ok', message: 'No bare wikilinks found' };
+      return result({ name, status: 'ok', message: `No bare wikilinks found${sampledNote}`, ...(sampleDetails ? { details: sampleDetails } : {}) });
     }
     if (wouldResolveCount === 0) {
-      return {
+      return result({
         name,
         status: 'ok',
-        message: `${bareCount} bare wikilink(s) found, but none have basename matches in the brain.`,
-      };
+        message: `${bareCount} bare wikilink(s) found${sampledNote}, but none have basename matches in the brain.`,
+        ...(sampleDetails ? { details: sampleDetails } : {}),
+      });
     }
     const ratio = wouldResolveCount / bareCount;
     if (wouldResolveCount >= 5 && ratio >= 0.20) {
       const pct = Math.round(ratio * 100);
-      return {
+      return result({
         name,
         status: 'warn',
         message:
           `${wouldResolveCount} of ${bareCount} bare wikilinks (${pct}%) would resolve to ` +
           `${distinctTargets.size} distinct page(s) under global_basename mode${sampledNote}. ` +
           `Enable with: gbrain config set link_resolution.global_basename true`,
-      };
+        ...(sampleDetails ? { details: sampleDetails } : {}),
+      });
     }
     const pct = Math.round(ratio * 100);
-    return {
+    return result({
       name,
       status: 'ok',
       message: `${wouldResolveCount}/${bareCount} bare wikilinks (${pct}%) would resolve — below the 20% / 5-link threshold for surfacing a hint${sampledNote}.`,
-    };
+      ...(sampleDetails ? { details: sampleDetails } : {}),
+    });
   } catch (e) {
-    return {
-      name,
-      status: 'ok',
-      message: `Skipped (${e instanceof Error ? e.message : String(e)})`,
-    };
+    return isMissingSchemaObject(e, 'table', 'pages')
+      ? { name, status: 'ok', message: 'Skipped (pages table unavailable)' }
+      : checkError(name, 'scan for bare wikilinks', e, { details: { health: 'unknown' } });
   }
 }
 
-export async function checkAbandonedThreads(engine: BrainEngine): Promise<Check> {
+export async function checkAbandonedThreads(engine: BrainEngine, opts: { sourceIds?: string[] } = {}): Promise<Check> {
   try {
+    // A remote caller's grant counts only takes on its own sources' pages.
     const rows = await engine.executeRaw<{ count: number }>(
       // since_date is TEXT and may be month-precision ('YYYY-MM'); 'YYYY-MM'::date
       // throws "invalid input syntax for type date", so normalize to the 1st
@@ -345,7 +381,9 @@ export async function checkAbandonedThreads(engine: BrainEngine): Promise<Check>
            AND weight >= 0.7
            AND since_date IS NOT NULL
            AND (since_date || CASE WHEN length(since_date) = 7 THEN '-01' ELSE '' END)::date
-               < (now() - INTERVAL '12 months')`,
+               < (now() - INTERVAL '12 months')` +
+        (opts.sourceIds ? `\n           AND page_id IN (SELECT id FROM pages WHERE source_id = ANY($1::text[]))` : ''),
+      opts.sourceIds ? [opts.sourceIds] : undefined,
     );
     const count = rows[0]?.count ?? 0;
     if (count === 0) {
@@ -372,14 +410,18 @@ export async function checkAbandonedThreads(engine: BrainEngine): Promise<Check>
  * brains see one row per source; this check uses the most recent across
  * all sources.
  */
-export async function checkCalibrationFreshness(engine: BrainEngine): Promise<Check> {
+export async function checkCalibrationFreshness(engine: BrainEngine, opts: { sourceIds?: string[]; remote?: boolean } = {}): Promise<Check> {
   try {
-    const ownerHolder = resolveOwnerHolder({
+    const resolvedOwner = await resolveOwnerHolders(engine, {
       configValue: await engine.getConfig('emotional_weight.user_holder'),
+      remote: opts.remote !== false,
     });
+    const useList = resolvedOwner.holders.length > 1;
+    const holderParam = useList ? resolvedOwner.holders : resolvedOwner.canonical;
+    // A remote caller's grant reads only its own sources' profiles.
     const rows = await engine.executeRaw<{ generated_at: Date | null }>(
-      `SELECT MAX(generated_at) AS generated_at FROM calibration_profiles WHERE holder = $1`,
-      [ownerHolder],
+      `SELECT MAX(generated_at) AS generated_at FROM calibration_profiles WHERE ${useList ? 'holder = ANY($1::text[])' : 'holder = $1'}${opts.sourceIds ? ' AND source_id = ANY($2::text[])' : ''}`,
+      opts.sourceIds ? [holderParam, opts.sourceIds] : [holderParam],
     );
     const generated = rows[0]?.generated_at;
     if (!generated) {
@@ -421,10 +463,15 @@ export async function checkCalibrationFreshness(engine: BrainEngine): Promise<Ch
  * exists so the surface is wired; the math arrives once we have N >= 30
  * auto-applied verdicts to compare.
  */
-export async function checkGradeConfidenceDrift(engine: BrainEngine): Promise<Check> {
+export async function checkGradeConfidenceDrift(engine: BrainEngine, opts: { sourceIds?: string[] } = {}): Promise<Check> {
   try {
+    // A remote caller's grant counts only verdicts on takes of its own sources' pages.
     const rows = await engine.executeRaw<{ applied_count: number }>(
-      `SELECT COUNT(*)::int AS applied_count FROM take_grade_cache WHERE applied = true`,
+      `SELECT COUNT(*)::int AS applied_count FROM take_grade_cache WHERE applied = true` +
+        (opts.sourceIds
+          ? ' AND take_id IN (SELECT t.id FROM takes t JOIN pages p ON p.id = t.page_id WHERE p.source_id = ANY($1::text[]))'
+          : ''),
+      opts.sourceIds ? [opts.sourceIds] : undefined,
     );
     const applied = rows[0]?.applied_count ?? 0;
     if (applied < 30) {
@@ -499,7 +546,7 @@ export async function checkSubagentHealth(engine: BrainEngine): Promise<Check> {
         WHERE finished_at > now() - interval '24 hours'
           AND status = 'completed'
           AND name = 'subagent'`,
-    ).catch(() => [{ count: '0' }]);
+    );
     const completed = parseInt(completedRows[0]?.count ?? '0', 10);
     if (bounces >= 100 && completed === 0) {
       return {
@@ -514,25 +561,30 @@ export async function checkSubagentHealth(engine: BrainEngine): Promise<Check> {
       message: `Lease pressure: ${bounces} bounces in last 24h, ${completed} subagent jobs completed — backpressure is binding but throughput is healthy`,
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (process.env.GBRAIN_DEBUG === '1') {
-      process.stderr.write(`[doctor] subagent_health skipped: ${msg}\n`);
+    if (isMissingSchemaObject(err, 'table', 'minion_lease_pressure_log')) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (process.env.GBRAIN_DEBUG === '1') {
+        process.stderr.write(`[doctor] subagent_health skipped: ${msg}\n`);
+      }
+      return {
+        name: 'subagent_health',
+        status: 'ok',
+        message: 'Skipped (minion_lease_pressure_log unavailable — pre-v0.41 brain)',
+      };
     }
-    return {
-      name: 'subagent_health',
-      status: 'ok',
-      message: 'Skipped (minion_lease_pressure_log unavailable — pre-v0.41 brain)',
-    };
+    return checkError('subagent_health', 'check subagent lease pressure', err);
   }
 }
 
-export async function checkVoiceGateHealth(engine: BrainEngine): Promise<Check> {
+export async function checkVoiceGateHealth(engine: BrainEngine, opts: { sourceIds?: string[] } = {}): Promise<Check> {
   try {
+    // A remote caller's grant reads only its own sources' profiles.
     const rows = await engine.executeRaw<{ total: number; failures: number }>(
       `SELECT COUNT(*)::int AS total,
               COALESCE(SUM(CASE WHEN voice_gate_passed = false THEN 1 ELSE 0 END), 0)::int AS failures
          FROM calibration_profiles
-         WHERE generated_at >= (now() - INTERVAL '7 days')`,
+         WHERE generated_at >= (now() - INTERVAL '7 days')${opts.sourceIds ? ' AND source_id = ANY($1::text[])' : ''}`,
+      opts.sourceIds ? [opts.sourceIds] : undefined,
     );
     const total = rows[0]?.total ?? 0;
     const failures = rows[0]?.failures ?? 0;

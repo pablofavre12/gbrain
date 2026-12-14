@@ -27,6 +27,7 @@ import { _resetStdoutRedirectForTests } from '../src/core/console-prefix.ts';
 import type { CapabilityReport } from '../src/core/capability.ts';
 import { __setChatTransportForTests, type ChatResult } from '../src/core/ai/gateway.ts';
 import { runServe, type ServeOptions } from '../src/commands/serve.ts';
+import { beginForegroundRequest, _resetForegroundActivityForTests } from '../src/core/foreground-activity.ts';
 import { spoolPath } from './helpers/corpus-spool.ts';
 import { withEnv } from './helpers/with-env.ts';
 import { runExtract } from '../src/commands/extract.ts';
@@ -682,13 +683,15 @@ describe('runMaintenanceSweep — bounded link resolution (no listAllPageRefs)',
     }));
     expect(r.timelineExtracted).toBe(1);
     expect(log).not.toContain('listAllPageRefs');
-    // Exactly four raw queries: the pass-1 fence scan, the pass-2 recency
+    // Exactly four reads: the pass-1 fence scan, the pass-2 recency
     // scan, the managed-brain check that picks the timeline write path (a
     // managed brain publishes per page through the coordinator) and the
     // maintenance principal's brain_id lookup the attributed timeline batch
     // makes (an installation with a CLI registration adds one query that
-    // verifies it, once per engine). No candidates ⇒ no ref-lookup query.
-    expect(log.filter((m) => m === 'executeRaw').length).toBe(4);
+    // verifies it, once per engine). The two persistence reads are typed
+    // engine methods; the rest are raw. No candidates ⇒ no ref-lookup query.
+    const reads = ['executeRaw', 'readManagedModeRows', 'readPersistenceBrainId'];
+    expect(log.filter((m) => reads.includes(m)).length).toBe(4);
   });
 });
 
@@ -798,6 +801,7 @@ function makeServeHarness(opts: { sweepEnabled?: boolean; sweep?: (e: BrainEngin
     clearInterval: timers.clearInterval,
     mcpStdio: false,
     bootTimeoutMs: 0,
+    upkeep: async () => {},
     ...(opts.sweep ? { sweep: opts.sweep } : {}),
     ...(opts.sweepEnabled !== undefined ? { sweepEnabled: opts.sweepEnabled } : {}),
   };
@@ -849,6 +853,35 @@ describe('serve.ts idle sweep wiring [ENG-5]', () => {
     const code = await h.exited;
     expect(code).toBe(0);
     expect(h.timers.cleared).toContain(handle);
+  });
+
+  test('a warm CLI socket request (foreground-activity.ts) counts as activity: a tick after one, or during one, skips the sweep', async () => {
+    _resetForegroundActivityForTests();
+    const sweepCalls: BrainEngine[] = [];
+    const h = makeServeHarness({ sweepEnabled: true, sweep: async (e) => { sweepCalls.push(e); } });
+    await runServe(h.engineStub, [], h.serveOpts);
+    const { fn } = h.timers.registered[0];
+    fn(); // attach listener
+    await new Promise(r => setTimeout(r, 5));
+    beginForegroundRequest()();
+    fn();
+    await settle();
+    expect(sweepCalls.length).toBe(0);
+    const finish = beginForegroundRequest();
+    await new Promise(r => setTimeout(r, 5));
+    fn();
+    await settle();
+    expect(sweepCalls.length).toBe(0);
+    finish();
+    await new Promise(r => setTimeout(r, 5));
+    fn(); // the window still saw the request finish
+    await settle();
+    expect(sweepCalls.length).toBe(0);
+    fn(); // a quiet window
+    await settle();
+    expect(sweepCalls.length).toBe(1);
+    h.stdin.emit('end');
+    expect(await h.exited).toBe(0);
   });
 
   test('a rejecting sweep never kills the serve', async () => {
@@ -973,7 +1006,7 @@ describe('runSweep CLI arg parsing [CX2-5]', () => {
       console.log = origLog;
       console.error = origErr;
       _resetCliExitVerdictForTests();
-      process.exitCode = savedExitCode; // setCliExitVerdict mirrors here — undo
+      process.exitCode = savedExitCode ?? 0; // setCliExitVerdict mirrors here — undo
     }
   }
 

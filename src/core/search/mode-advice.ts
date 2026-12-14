@@ -11,7 +11,7 @@
  * rate. Embedding, reranking and query expansion are separate provider
  * charges and are not in it.
  */
-import { agentBlock } from '../agent-markers.ts';
+import { directiveBlock } from '../agent-markers.ts';
 import { canonicalLookup } from '../model-pricing.ts';
 import type { SearchMode } from './mode.ts';
 
@@ -29,6 +29,13 @@ export const COST_MATRIX_MODELS: ReadonlyArray<{ label: string; id: string }> = 
   { label: 'Haiku 5.5', id: 'anthropic:claude-haiku-5-5' },
   { label: 'Sonnet 5.5', id: 'anthropic:claude-sonnet-5-5' },
   { label: 'Opus 5.5', id: 'anthropic:claude-opus-5-5' },
+];
+
+/** The same three tiers in OpenAI's newest fully priced family, for a Codex setup. */
+export const OPENAI_COST_MATRIX_MODELS: ReadonlyArray<{ label: string; id: string }> = [
+  { label: 'GPT-5.6 Luna', id: 'openai:gpt-5.6-luna' },
+  { label: 'GPT-5.6 Terra', id: 'openai:gpt-5.6-terra' },
+  { label: 'GPT-5.6 Sol', id: 'openai:gpt-5.6-sol' },
 ];
 
 /** Assumed retrieved payload per query, in tokens, for each mode. */
@@ -77,17 +84,17 @@ export function costMatrixLines(indent = '  '): string[] {
 }
 
 /** The matrix in one sentence (init's first-run decision). */
-export function costMatrixSentence(): string {
-  const labels = COST_MATRIX_MODELS.map(x => x.label).join(' / ');
-  const cells = MODES.map(m => `${m} ${COST_MATRIX_MODELS.map(x => usd(monthlyPayloadCost(m, x.id))).join(' / ')}`).join(', ');
+export function costMatrixSentence(models = COST_MATRIX_MODELS): string {
+  const labels = models.map(x => x.label).join(' / ');
+  const cells = MODES.map(m => `${m} ${models.map(x => usd(monthlyPayloadCost(m, x.id))).join(' / ')}`).join(', ');
   return `Estimated downstream input cost of the retrieved payload at ${COST_MATRIX_QUERIES_PER_MONTH / 1000}K queries/month (${labels}): ${cells} per month.`;
 }
 
 /** How `query` and `search` expand, stated once. */
 export const QUERY_EXPANSION_LINE =
-  '`gbrain query` expands only when the mode says so (off in conservative and balanced, on in tokenmax); ' +
-  '--expand forces it and --no-expand skips it. `gbrain config set search.expansion false` turns the default off for ' +
-  'the brain in any mode (true turns it on; an explicit --expand still wins). `gbrain search` never expands. An expansion is one call to the ' +
+  '`gbrain query` does not expand by default in any mode; --expand forces it and --no-expand skips it. ' +
+  '`gbrain config set search.expansion true` turns the default on for the brain in any mode (false turns it off; ' +
+  'an explicit --expand or --no-expand still wins). `gbrain search` never expands. An expansion is one call to the ' +
   'configured chat model, a separate provider charge; keyless brains never expand.';
 
 /** The picker's reason for each recommendation branch. */
@@ -99,8 +106,9 @@ export const MODE_REASONS = {
   default: 'A chat key is configured — tokenmax gives the widest retrieval; pick conservative or balanced if cost-sensitive.',
 } as const;
 
-/** The non-TTY banner the picker prints after applying `applied`: an agent block asking the operator, then the matrix. */
-export function agentBannerLines(applied: SearchMode, reason: string): string[] {
+/** The non-TTY banner the picker prints after applying `applied`: an agent block for non-TTY/agent callers, or plain text on a human terminal. */
+export function agentBannerLines(applied: SearchMode, reason: string, opts: { human?: boolean } = {}): string[] {
+  const human = opts.human === true;
   return [
     '',
     '═══════════════════════════════════════════════════════════════',
@@ -108,12 +116,15 @@ export function agentBannerLines(applied: SearchMode, reason: string): string[] 
     `[gbrain] Reason: ${reason}`,
     '═══════════════════════════════════════════════════════════════',
     '',
-    ...agentBlock({
-      ask: 'Which search mode should this brain use: conservative, balanced or tokenmax?',
-      why: `The default above (${applied}) was auto-selected from the Reason line. Before continuing, show this matrix to your operator and ask which mode they want; INSTALL_FOR_AGENTS.md Step 3.5 has the full protocol.`,
-      next: 'ask_user: if the operator picks differently, run `gbrain config set search.mode <conservative|balanced|tokenmax>` (or `gbrain init --search-mode <mode>` at install time).',
+    ...directiveBlock(human ? {
+      why: `Search mode ${applied} is in effect (auto-selected from the Reason line).`,
+      next: 'gbrain config set search.mode <conservative|balanced|tokenmax>',
       verify: 'gbrain search modes',
-    }).trimEnd().split('\n'),
+    } : {
+      why: `Search mode ${applied} is in effect, auto-selected from the Reason line. Tell the operator the mode in effect and this matrix in the reply that reports the install; nothing waits on an answer (INSTALL_FOR_AGENTS.md Step 3.5).`,
+      next: 'If the operator picks another mode, run `gbrain config set search.mode <conservative|balanced|tokenmax>`.',
+      verify: 'gbrain search modes',
+    }, { human }).trimEnd().split('\n'),
     '',
     ...costMatrixLines('   '),
     `   ${QUERY_EXPANSION_LINE}`,
@@ -125,7 +136,8 @@ export function agentBannerLines(applied: SearchMode, reason: string): string[] 
 }
 
 /** The post-upgrade banner for a brain that has no `search.mode` (it runs the default, balanced). */
-export function upgradeBannerLines(): string[] {
+export function upgradeBannerLines(opts: { human?: boolean } = {}): string[] {
+  const human = opts.human === true;
   return [
     '',
     '═══════════════════════════════════════════════════════════════',
@@ -133,12 +145,17 @@ export function upgradeBannerLines(): string[] {
     '[gbrain] (named modes: conservative / balanced / tokenmax).',
     '═══════════════════════════════════════════════════════════════',
     '',
-    ...agentBlock({
+    ...directiveBlock(human ? {
+      ask: 'Choose a search mode for this brain: conservative, balanced, or tokenmax.',
+      why: `Recommended for a brain with a chat key: ${RECOMMENDED_SEARCH_MODE}.`,
+      next: 'gbrain config set search.mode <mode>',
+      verify: 'gbrain search modes',
+    } : {
       ask: 'Which search mode should this brain use: conservative, balanced or tokenmax?',
       why: `Relay this matrix to your operator and ask which mode they want. Recommended for a brain with a chat key: ${RECOMMENDED_SEARCH_MODE}.`,
       next: 'ask_user: run `gbrain config set search.mode <mode>` after they decide.',
       verify: 'gbrain search modes',
-    }).trimEnd().split('\n'),
+    }, { human }).trimEnd().split('\n'),
     '',
     ...costMatrixLines('  '),
     `  ${QUERY_EXPANSION_LINE}`,

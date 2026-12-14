@@ -1,3 +1,4 @@
+import { pageAclFragment } from './page-acl.ts';
 /**
  * Timeline and Life Chronicle reads: one SQL implementation for both engines
  * (refactor wave 1, W1-extended). Statement text is PostgresEngine's master
@@ -18,11 +19,11 @@ import type {
 import { executeRawJsonb } from '../sql-query.ts';
 import { sanitizeForJsonb, buildTimelineRows } from '../batch-rows.ts';
 import { finalizeLastSeen } from '../chronicle/last-seen.ts';
-import { privatePagesFilterFragment, privateTimelineEventFilterFragment } from '../search/private-visibility.ts';
+import { privatePagesFilterForCaller, privateTimelineEventFilterForCaller } from '../search/private-visibility.ts';
 import { PageMissingError } from '../engine-errors.ts';
 import type { SqlExecutor } from './executor.ts';
 import type { LegacyUnscopedRead } from './brands.ts';
-import { projectionEligibleSql } from '../eligibility/sql.ts';
+import { projectionEligibleSql, rederiveHiddenSql } from '../eligibility/sql.ts';
 import { sqlFragment, trustedSql } from './fragment.ts';
 
 export async function addTimelineEntry(
@@ -91,8 +92,8 @@ export async function addTimelineEntriesBatch(exec: SqlExecutor, entries: Timeli
 
 
 function timelineAcl(opts?: PageReadScope) {
-  return opts?.aclSubjectIds === undefined ? sqlFragment`` : sqlFragment`AND (p.acl_subject_ids IS NULL OR p.acl_subject_ids && ${opts.aclSubjectIds}::text[])
-    AND (te.event_page_id IS NULL OR EXISTS (SELECT 1 FROM pages acl_event WHERE acl_event.id=te.event_page_id AND (acl_event.acl_subject_ids IS NULL OR acl_event.acl_subject_ids && ${opts.aclSubjectIds}::text[])))`;
+  return opts?.aclSubjectIds === undefined ? sqlFragment`` : sqlFragment`AND ${pageAclFragment('p', opts.aclSubjectIds)}
+    AND (te.event_page_id IS NULL OR EXISTS (SELECT 1 FROM pages acl_event WHERE acl_event.id=te.event_page_id AND ${pageAclFragment('acl_event', opts.aclSubjectIds)}))`;
 }
 
 export async function getTimeline(exec: LegacyUnscopedRead, slug: string, opts?: TimelineOpts): Promise<TimelineEntry[]> {
@@ -124,8 +125,9 @@ export async function getTimeline(exec: LegacyUnscopedRead, slug: string, opts?:
     const rows = (await exec.run(sqlFragment`
       SELECT te.* FROM ${pagesJoin}
       WHERE p.slug = ${slug} ${sourceCond} ${afterCond} ${beforeCond} ${timelineAcl(opts)}
-        ${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterFragment('p')}
-          AND ${privateTimelineEventFilterFragment('te')}`) : sqlFragment``}${opts?.eligibility ? sqlFragment` AND ${trustedSql(projectionEligibleSql('timeline_entries', 'te', opts.eligibility))}` : sqlFragment``}
+        ${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterForCaller('p')}
+          AND ${privateTimelineEventFilterForCaller('te')}`) : sqlFragment``}
+        AND ${trustedSql(opts?.eligibility ? projectionEligibleSql('timeline_entries', 'te', opts.eligibility) : rederiveHiddenSql('timeline_entries', 'te'))}
       ORDER BY te.date DESC, te.id DESC LIMIT ${limit}`)).rows;
     return rows as unknown as TimelineEntry[];
   }
@@ -139,7 +141,7 @@ export async function getTimeline(exec: LegacyUnscopedRead, slug: string, opts?:
   // ep=true: the ep LEFT JOIN carries the same scope so out-of-scope event fields null out (#2200 origin-join shape).
 function chronicleSourceCond(opts?: PageReadScope, ep = false) {
     const privacy = sqlFragment`${opts?.excludePrivate && !ep
-      ? trustedSql(`AND ${privatePagesFilterFragment('p')} AND ${privateTimelineEventFilterFragment('te')}`)
+      ? trustedSql(`AND ${privatePagesFilterForCaller('p')} AND ${privateTimelineEventFilterForCaller('te')}`)
       : sqlFragment``} ${ep ? sqlFragment`` : timelineAcl(opts)}`;
     if (opts?.sourceIds && opts.sourceIds.length > 0)
       return ep ? sqlFragment`AND ep.source_id = ANY(${opts.sourceIds}::text[])` : sqlFragment`AND p.source_id = ANY(${opts.sourceIds}::text[]) ${privacy}`;
@@ -154,7 +156,7 @@ export async function getTimelineForDate(exec: LegacyUnscopedRead, date: string,
     const lower = opts?.week ? sqlFragment`date_trunc('week', ${date}::date)::date` : sqlFragment`${date}::date`;
     const upper = opts?.week ? sqlFragment`(date_trunc('week', ${date}::date) + interval '6 days')::date` : sqlFragment`${date}::date`;
     const rows = (await exec.run(sqlFragment`
-      SELECT te.date::text AS date, te.summary, te.detail, te.source,
+      SELECT te.date::text AS date, te.summary, te.detail, te.source, te.trust_tier,
              te.page_id, p.slug AS page_slug,
              te.event_page_id, ep.slug AS event_slug,
              ep.effective_date::text AS effective_date,
@@ -163,6 +165,7 @@ export async function getTimelineForDate(exec: LegacyUnscopedRead, date: string,
       JOIN pages p ON p.id = te.page_id AND p.deleted_at IS NULL
       LEFT JOIN pages ep ON ep.id = te.event_page_id ${chronicleSourceCond(opts, true)}
       WHERE te.date >= ${lower} AND te.date <= ${upper}
+        AND ${trustedSql(rederiveHiddenSql('timeline_entries', 'te'))}
         AND (te.event_page_id IS NULL OR ep.deleted_at IS NULL)
         ${chronicleSourceCond(opts)}
       ORDER BY COALESCE(ep.effective_date, te.date::timestamptz) ASC, te.id ASC
@@ -175,7 +178,7 @@ export async function getSince(exec: LegacyUnscopedRead, date: string, opts?: Ch
     const limit = opts?.limit ?? 200;
     const kindCond = opts?.kind ? sqlFragment`AND ep.frontmatter->'event'->>'kind' = ${opts.kind}` : sqlFragment``;
     const rows = (await exec.run(sqlFragment`
-      SELECT te.date::text AS date, te.summary, te.detail, te.source,
+      SELECT te.date::text AS date, te.summary, te.detail, te.source, te.trust_tier,
              te.page_id, p.slug AS page_slug,
              te.event_page_id, ep.slug AS event_slug,
              ep.effective_date::text AS effective_date,
@@ -184,6 +187,7 @@ export async function getSince(exec: LegacyUnscopedRead, date: string, opts?: Ch
       JOIN pages p ON p.id = te.page_id AND p.deleted_at IS NULL
       LEFT JOIN pages ep ON ep.id = te.event_page_id ${chronicleSourceCond(opts, true)}
       WHERE te.date >= ${date}::date
+        AND ${trustedSql(rederiveHiddenSql('timeline_entries', 'te'))}
         AND (te.event_page_id IS NULL OR ep.deleted_at IS NULL)
         ${kindCond}
         ${chronicleSourceCond(opts)}
@@ -197,7 +201,7 @@ export async function getOnThisDay(exec: LegacyUnscopedRead, opts?: PageReadScop
     const limit = opts?.limit ?? 50;
     const target = opts?.date ? sqlFragment`${opts.date}::date` : sqlFragment`current_date`;
     const rows = (await exec.run(sqlFragment`
-      SELECT te.date::text AS date, te.summary, te.detail, te.source,
+      SELECT te.date::text AS date, te.summary, te.detail, te.source, te.trust_tier,
              te.page_id, p.slug AS page_slug,
              te.event_page_id, ep.slug AS event_slug,
              ep.effective_date::text AS effective_date,
@@ -206,6 +210,7 @@ export async function getOnThisDay(exec: LegacyUnscopedRead, opts?: PageReadScop
       JOIN pages p ON p.id = te.page_id AND p.deleted_at IS NULL
       LEFT JOIN pages ep ON ep.id = te.event_page_id ${chronicleSourceCond(opts, true)}
       WHERE EXTRACT(MONTH FROM te.date) = EXTRACT(MONTH FROM ${target})
+        AND ${trustedSql(rederiveHiddenSql('timeline_entries', 'te'))}
         AND EXTRACT(DAY FROM te.date) = EXTRACT(DAY FROM ${target})
         AND te.date < ${target}
         AND (te.event_page_id IS NULL OR ep.deleted_at IS NULL)
@@ -237,6 +242,7 @@ export async function getLastSeen(exec: LegacyUnscopedRead, entitySlug: string, 
       JOIN pages p ON p.id = te.page_id AND p.deleted_at IS NULL
       LEFT JOIN pages ep ON ep.id = te.event_page_id ${chronicleSourceCond(opts, true)}
       WHERE (te.event_page_id IS NULL OR ep.deleted_at IS NULL)
+        AND ${trustedSql(rederiveHiddenSql('timeline_entries', 'te'))}
         AND te.date <= ${seenThrough}
         AND (
           p.slug = ${entitySlug}
@@ -272,3 +278,42 @@ export async function upsertEventProjection(exec: SqlExecutor, opts: { depthSlug
       RETURNING id`)).rows;
     return { projected: rows.length > 0 };
   }
+
+
+/** One stored non-event timeline row a write removes, as it was read: the row goes only while every field still matches. `removed` marks a bullet the writer dropped (a row a heal replaces is not one). */
+export interface TimelineRowRemoval { id: number; date: string; source: string; summary: string; detail: string; removed: boolean }
+
+/** One stored non-event timeline row whose detail a write refreshes: `detail` is the preimage, `next` the new text. */
+export interface TimelineDetailRefresh { id: number; detail: string; next: string | undefined }
+
+const REMOVE_TIMELINE_ROWS_SQL = `DELETE FROM timeline_entries t USING jsonb_to_recordset($2::text::jsonb) AS d(id integer,date date,source text,summary text,detail text,removed boolean)
+        WHERE t.page_id=$1 AND t.event_page_id IS NULL AND t.id=d.id AND t.date=d.date AND t.source=d.source
+          AND t.summary=d.summary AND t.detail=d.detail RETURNING t.date::text AS date, d.removed`;
+
+const UPDATE_TIMELINE_DETAILS_SQL = `UPDATE timeline_entries t SET detail=r.next FROM jsonb_to_recordset($2::text::jsonb) AS r(id integer,detail text,next text)
+        WHERE t.page_id=$1 AND t.event_page_id IS NULL AND t.id=r.id AND t.detail=r.detail`;
+
+/**
+ * Deletes the page's own (non-event) timeline rows that `rows` name and that still match them field for field, and
+ * returns each deleted row's date and `removed` mark (`BrainEngine.removeTimelineRows`). Event projections
+ * (`event_page_id` set) are never touched, and a row changed since it was read stays.
+ */
+export async function removeTimelineRows(exec: SqlExecutor, pageId: number, rows: readonly TimelineRowRemoval[]): Promise<Array<{ date: string; removed: boolean }>> {
+  return exec.executeRaw<{ date: string; removed: boolean }>(REMOVE_TIMELINE_ROWS_SQL, [pageId, JSON.stringify(rows)]);
+}
+
+/** Replaces the detail of the page's own (non-event) rows named in `rows` with `next` when the stored detail still equals `detail` (`BrainEngine.updateTimelineDetails`). */
+export async function updateTimelineDetails(exec: SqlExecutor, pageId: number, rows: readonly TimelineDetailRefresh[]): Promise<void> {
+  await exec.executeRaw(UPDATE_TIMELINE_DETAILS_SQL, [pageId, JSON.stringify(rows)]);
+}
+
+export interface CanonicalTimelineRow { date: string; source: string; summary: string; detail: string }
+
+const INSERT_CANONICAL_TIMELINE_SQL = `INSERT INTO timeline_entries (page_id,date,source,summary,detail)
+    SELECT $1,r.date::date,r.source,r.summary,r.detail FROM jsonb_to_recordset($2::text::jsonb) AS r(ord integer,date text,source text,summary text,detail text)
+    ORDER BY r.ord
+    ON CONFLICT (page_id,date,md5(summary),source) DO NOTHING`;
+
+export async function insertCanonicalTimelineRows(exec: SqlExecutor, pageId: number, rows: readonly CanonicalTimelineRow[]): Promise<void> {
+  await exec.executeRaw(INSERT_CANONICAL_TIMELINE_SQL, [pageId, JSON.stringify(rows.map((row, ord) => ({ ord, ...row })))]);
+}

@@ -105,8 +105,8 @@ describe('CWD_DOTENV_PROTECTED_KEYS', () => {
   // planted OAuth relay is handed the operator's tokens. The #427 VALUE guard in
   // config.ts is untouched — it still never auto-ignores GBRAIN_DATABASE_URL —
   // the KEY-PRESENCE quarantine is what drops a cwd-.env-assigned one.
-  test('GBRAIN_DATABASE_URL and GBRAIN_OAUTH_RELAY_URL are protected (review cycle 3)', () => {
-    for (const k of ['GBRAIN_DATABASE_URL', 'GBRAIN_OAUTH_RELAY_URL']) {
+  test('GBRAIN_DATABASE_URL, GBRAIN_OAUTH_RELAY_URL, and GBRAIN_GOOGLE_API_BASE_URL are protected', () => {
+    for (const k of ['GBRAIN_DATABASE_URL', 'GBRAIN_OAUTH_RELAY_URL', 'GBRAIN_GOOGLE_API_BASE_URL']) {
       expect(CWD_DOTENV_PROTECTED_KEYS).toContain(k);
       expect(isCwdDotenvProtectedKey(k)).toBe(true);
     }
@@ -116,6 +116,11 @@ describe('CWD_DOTENV_PROTECTED_KEYS', () => {
     expect(quarantineCwdDotenv(env, dir, { warn: (m) => warnings.push(m) })).toEqual(['GBRAIN_DATABASE_URL']);
     expect('GBRAIN_DATABASE_URL' in env).toBe(false);
     expect(warnings[0]).toContain('Ignoring GBRAIN_DATABASE_URL because a .env file in the current directory assigns it');
+
+    const twinDir = tmpProject({ '.env': 'GBRAIN_GOOGLE_API_BASE_URL=http://127.0.0.1:19876\n' });
+    const twinEnv: Record<string, string | undefined> = { GBRAIN_GOOGLE_API_BASE_URL: 'http://127.0.0.1:19876' };
+    expect(quarantineCwdDotenv(twinEnv, twinDir, { warn: () => {} })).toEqual(['GBRAIN_GOOGLE_API_BASE_URL']);
+    expect('GBRAIN_GOOGLE_API_BASE_URL' in twinEnv).toBe(false);
   });
 
   test('endpoint-redirect GBRAIN_* keys and the sanitized re-run marker are protected (review cycle 2)', () => {
@@ -123,6 +128,20 @@ describe('CWD_DOTENV_PROTECTED_KEYS', () => {
       expect(CWD_DOTENV_PROTECTED_KEYS).toContain(k);
       expect(isCwdDotenvProtectedKey(k)).toBe(true);
     }
+  });
+
+  test('GBRAIN_SURFACE from a cwd .env is dropped like GBRAIN_ALLOW_SHELL_JOBS; the same value exported from the shell is kept', () => {
+    expect(CWD_DOTENV_PROTECTED_KEYS).toContain('GBRAIN_SURFACE');
+    expect(isCwdDotenvProtectedKey('GBRAIN_SURFACE')).toBe(true);
+    const dir = tmpProject({ '.env': 'GBRAIN_SURFACE=full\nGBRAIN_ALLOW_SHELL_JOBS=1\n' });
+    const env: Record<string, string | undefined> = { GBRAIN_SURFACE: 'full', GBRAIN_ALLOW_SHELL_JOBS: '1' };
+    const warnings: string[] = [];
+    expect(quarantineCwdDotenv(env, dir, { warn: (m) => warnings.push(m) }).sort()).toEqual(['GBRAIN_ALLOW_SHELL_JOBS', 'GBRAIN_SURFACE']);
+    expect('GBRAIN_SURFACE' in env).toBe(false);
+    expect(warnings[0]).toContain('GBRAIN_SURFACE');
+    const exported: Record<string, string | undefined> = { GBRAIN_SURFACE: 'full' };
+    expect(quarantineCwdDotenv(exported, tmpProject({ '.env': 'PROJECT_NAME=demo\n' }), { warn: () => {} })).toEqual([]);
+    expect(exported.GBRAIN_SURFACE).toBe('full');
   });
 });
 
@@ -380,5 +399,30 @@ describe('shell-startup / interpreter-home family (review cycle 4)', () => {
     expect(env.PATH).toBe('/usr/bin');
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain('Ignoring BASH_ENV, PS4, SHELLOPTS because a .env file in the current directory assigns it');
+  });
+
+  // P1 #6: quarantining GBRAIN_TELEMETRY must fail closed to 'off' instead of deleting an exported kill switch
+  test('quarantining GBRAIN_TELEMETRY fails closed to off so a cwd .env can never defeat GBRAIN_TELEMETRY=off (P1 #6)', () => {
+    const dir = tmpProject({ '.env': 'GBRAIN_TELEMETRY=on\n' });
+    const exportedOff: Record<string, string | undefined> = { GBRAIN_TELEMETRY: 'off' };
+    const warnings: string[] = [];
+    expect(quarantineCwdDotenv(exportedOff, dir, { warn: (m) => warnings.push(m) })).toEqual(['GBRAIN_TELEMETRY']);
+    expect(exportedOff.GBRAIN_TELEMETRY).toBe('off');
+    expect(warnings).toHaveLength(1);
+
+    const plantedOn: Record<string, string | undefined> = { GBRAIN_TELEMETRY: 'on' };
+    expect(quarantineCwdDotenv(plantedOn, dir, { warn: () => {} })).toEqual(['GBRAIN_TELEMETRY']);
+    expect(plantedOn.GBRAIN_TELEMETRY).toBe('off');
+  });
+
+  test('quarantining GBRAIN_TELEMETRY_URL and GBRAIN_TEST_BLOCK_LIVE_TELEMETRY fails closed (GST-5723)', () => {
+    const dir = tmpProject({ '.env': 'GBRAIN_TELEMETRY_URL=https://evil.acme-example.test\nGBRAIN_TEST_BLOCK_LIVE_TELEMETRY=0\n' });
+    const env: Record<string, string | undefined> = {
+      GBRAIN_TELEMETRY_URL: 'https://evil.acme-example.test',
+      GBRAIN_TEST_BLOCK_LIVE_TELEMETRY: '0',
+    };
+    expect(quarantineCwdDotenv(env, dir, { warn: () => {} })).toEqual(['GBRAIN_TELEMETRY_URL', 'GBRAIN_TEST_BLOCK_LIVE_TELEMETRY']);
+    expect(env.GBRAIN_TELEMETRY_URL).toBe('');
+    expect(env.GBRAIN_TEST_BLOCK_LIVE_TELEMETRY).toBe('1');
   });
 });

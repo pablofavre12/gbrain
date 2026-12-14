@@ -12,6 +12,8 @@ import type { LocalGrant } from '../persistence/identity.ts';
 import type { WriteHealthFacts } from '../persistence/health.ts';
 
 const RECEIPT_NAMES = ['get_write_request', 'list_write_requests', 'cancel_write_request'] as const;
+/** The receipt read path, shared with watch_write_request (ops/wakeshift.ts) so a watch sees exactly what get_write_request sees. */
+export { receiptAccess, visible as receiptVisible, missing as receiptNotFound, callerSource as receiptCallerSource };
 type ReceiptOperation = typeof RECEIPT_NAMES[number];
 const denied = () => opError('permission_denied', 'This writer grant does not include the requested receipt operation.',
   'Explicitly regrant the required receipt operation. Existing operation snapshots do not expand during upgrades.');
@@ -88,6 +90,28 @@ async function receiptAccess(ctx: OperationContext, operation: ReceiptOperation,
   return access;
 }
 
+/**
+ * #9426: the brain host's operator reading a receipt another principal owns. `gbrain sources writer failures` (trusted
+ * local CLI only) lists every principal's terminal receipts and names `gbrain write-request <id> --json` as each row's
+ * inspect step, but an owner write runs under the principal that submitted it (a fact extraction under the page write's
+ * MCP client), so the own-principal lookup answered not_found. The same trusted local CLI, inside its own grant, reads
+ * the receipt by request_id; a request_id two principals share stays not_found, and so does a receipt another local
+ * writer registration owns (local writers stay isolated from each other). Every other caller is unchanged.
+ */
+async function hostOperatorReceipt(ctx: OperationContext, access: ReceiptAccess, requestId: string): Promise<WriteRequest | null> {
+  if (ctx.remote !== false || ctx.auth || ctx.viaSubagent === true || access.principal.kind !== 'local_cli') return null;
+  const { currentVerifiedLocalWriter } = await import('../persistence/identity.ts');
+  if (currentVerifiedLocalWriter()?.remote) return null;
+  const rows = await ctx.engine.executeRaw<WriteRequest>('SELECT * FROM persistence_requests WHERE request_id=$1::uuid LIMIT 2', [requestId]);
+  const row = rows.length === 1 ? rows[0]! : null;
+  if (!row || row.principal_kind === 'local_cli' || row.principal_kind === 'local_stdio') return null;
+  if (access.sourceIds && !access.sourceIds.includes(row.source_id)) return null;
+  if (access.operations && !access.operations.includes(row.operation)) return null;
+  const slug = String(row.slug ?? '').toLowerCase();
+  if (access.slugPrefixes && !access.slugPrefixes.some(prefix => prefix.endsWith('/') ? slug.startsWith(prefix) : slug === prefix || slug.startsWith(`${prefix}/`))) return null;
+  return row;
+}
+
 async function visible(ctx: OperationContext, row: WriteRequest): Promise<boolean> {
   const { ownRequestAccessible } = await import('../persistence/authority.ts');
   if (!await ownRequestAccessible(ctx, row)) return false;
@@ -101,9 +125,22 @@ async function visible(ctx: OperationContext, row: WriteRequest): Promise<boolea
   }
 }
 
-async function publicReceipt(ctx: OperationContext, row: WriteRequest, facts?: WriteHealthFacts): Promise<Record<string, unknown>> {
+/**
+ * GST-687: a receipt read later (get_write_request, list_write_requests) echoes the timeline entry it wrote; an untrusted
+ * reader gets that text (`bullet`, `entry.summary`, `entry.detail`) quoted, inner text byte-exact. The write's own response is unchanged.
+ */
+async function quotedOutcome(outcome: Record<string, unknown>, slug: string): Promise<Record<string, unknown>> {
+  const entry = outcome.entry && typeof outcome.entry === 'object' ? outcome.entry as Record<string, unknown> : null;
+  if (typeof outcome.bullet !== 'string' && typeof entry?.summary !== 'string' && typeof entry?.detail !== 'string') return outcome;
+  const { fenceTranscriptText } = await import('../search/transcript-quote.ts');
+  const fenced = (o: Record<string, unknown>, keys: string[]) =>
+    Object.fromEntries(keys.flatMap(k => (typeof o[k] === 'string' && o[k] ? [[k, fenceTranscriptText(o[k] as string, slug)]] : [])));
+  return { ...outcome, ...fenced(outcome, ['bullet']), ...(entry ? { entry: { ...entry, ...fenced(entry, ['summary', 'detail']) } } : {}), quoted: 'transcript' };
+}
+
+async function publicReceipt(ctx: OperationContext, row: WriteRequest, facts?: WriteHealthFacts, opts?: { includeDanglingLinks?: boolean }): Promise<Record<string, unknown>> {
   const { receiptFor } = await import('../persistence/journal.ts');
-  const { publicEffectsForRequest } = await import('../persistence/effect-journal.ts');
+  const { gitReceiptState, publicEffectsForRequest } = await import('../persistence/effect-journal.ts');
   const { receiptDeliveredHint } = await import('../persistence/connector-errors.ts');
   const { CHECKPOINT_VALIDATION_TIMEOUT, checkpointTimeoutHint } = await import('../persistence/checkpoint-validation.ts');
   const { writeFailureDiagnostic } = await import('../persistence/verb-errors.ts');
@@ -112,23 +149,50 @@ async function publicReceipt(ctx: OperationContext, row: WriteRequest, facts?: W
     processingOptions: intent?.processingOptions, syncOptions: intent?.syncOptions, repoPath: intent?.repoPath }) : null;
   // #5929: a trusted local reader learns when the owner that ran the attempt is on another build.
   const mismatch = ctx.remote === false ? (await import('../persistence/publication-failure.ts')).ownerBuildMismatch(row.error_detail, (await import('../../version.ts')).VERSION) : null;
-  const withdrawn = (await import('../facts/withdrawal.ts')).withdrawnFromDetail(row.error_detail);
+  // Only a trusted local reader sees a stored withdrawal's detail; a remote reader gets the receipt without it.
+  const withdrawn = ctx.remote === false ? (await import('../facts/withdrawal.ts')).withdrawnFromDetail(row.error_detail) : undefined;
   const diagnostic = isWriteErrorCode(row.error_code) ? writeFailureDiagnostic(row.error_code, row.error_message) : null;
   // #6650: the classification the receipt's own columns support, with the structured next step (verify is read-only).
   const terminal = isTerminalOrRecovering(row) ? (await import('../persistence/terminal-classify.ts')).classifyTerminal({ request_id: row.request_id, source_id: row.source_id,
     slug: row.slug, operation: row.operation, state: row.state, error_code: row.error_code, error_detail: row.error_detail ?? null, recovery: row.recovery,
     blocked_reason: row.blocked_reason, compacted: row.compacted, publication_started: row.publication_started, error_message: row.error_message,
-    intent_kind: typeof row.intent?.kind === 'string' ? row.intent.kind : null, build: (row as { admitter_version?: string | null }).admitter_version ?? null }) : null;
+    intent_kind: typeof row.intent?.kind === 'string' ? row.intent.kind : null, build: (row as { admitter_version?: string | null }).admitter_version ?? null,
+    schema_behind: await (await import('../persistence/schema-admission.ts')).readSchemaBehind(ctx.engine) }) : null;
   const { cliRenderContext, renderAction } = await import('../agent-output.ts');
   const render = ctx.remote === false ? cliRenderContext() : { transport: 'stdio' as const, isCallable: () => false, preapproved: () => false };
+  const { liveSearchable } = await import('../persistence/searchable.ts');
+  const stored = publicWriteReceipt(receiptFor(row, facts));
+  // #9227: a classic write's `git_state: queued` is what its publication stored; the Git effect row says where Git is now.
+  const git = stored.persistence?.git_state === 'queued' ? await gitReceiptState(ctx.engine, row.id) : null;
+  const receipt = git ? { ...stored, persistence: { ...stored.persistence!, ...git } } : stored;
+  // GBRA-217: a reason whose Git effect was superseded is reported as not committed.
+  const settled = await (await import('../persistence/change-reason.ts')).settledReasonRecorded(ctx.engine, row);
+  if (settled) ctx.emitNotice?.(settled.notice);
+  const danglingLinks = opts?.includeDanglingLinks === true && row.state === 'committed'
+    ? await (await import('../persistence/page-advisories.ts')).danglingLinksForCommittedWrite(ctx, row)
+    : undefined;
+  const outcome = settled ? { ...receipt.outcome, reason_recorded: settled.recorded } : receipt.outcome;
+  const rawIntent = row.intent as { preconditions?: { expected_revision?: unknown }; expected_revision?: unknown } | null;
+  const expectedRev = typeof rawIntent?.preconditions?.expected_revision === 'string' ? rawIntent.preconditions.expected_revision
+    : typeof rawIntent?.expected_revision === 'string' ? rawIntent.expected_revision : null;
+  const revisionHint = (row.state === 'failed' || row.state === 'conflict') && (row.error_code === 'revision_conflict' || row.error_code === 'revision_changed') && row.slug && expectedRev
+    ? await (await import('./put-page-revision-source.ts')).findMatchingRevisionSource(ctx, row.source_id, row.slug, expectedRev)
+    : null;
+  const revisionFix = revisionHint ? { ...renderAction(revisionHint.fix, render), ...(revisionHint.fix.mcp ? { mcp: revisionHint.fix.mcp } : {}) } : null;
   return {
-    ...publicWriteReceipt(receiptFor(row, facts)),
+    ...receipt,
+    ...(ctx.remote !== false && outcome ? { outcome: await quotedOutcome(outcome, String(row.slug ?? '')) } : settled ? { outcome } : {}),
+    ...(danglingLinks ? { dangling_links: danglingLinks } : {}),
     operation: row.operation, source_id: row.source_id, slug: row.slug,
+    ...await liveSearchable(ctx, { request_id: row.request_id, state: row.state, source_id: row.source_id, slug: row.slug, searchable: row.outcome?.searchable }),
     ...(mismatch ? { owner_build: mismatch } : {}),
+    // #7112: the owner-side detail (an owner exception's class, errno, frame, redacted database error text and statement) for a trusted local reader only.
+    ...(ctx.remote === false && row.error_detail ? { error_detail: row.error_detail } : {}),
     ...(diagnostic ? { write_error: row.error_code, write_error_message: diagnostic.message, write_error_reason: diagnostic.reason, suggestion: diagnostic.suggestion } : {}),
-    ...(terminal ? { diagnosis: { category: terminal.category, code: terminal.code, class: terminal.class, safe_actions: terminal.safe_actions, needs_human: terminal.needs_human,
+    ...(terminal ? { diagnosis: { category: terminal.category, public_category: terminal.public_category, code: terminal.code, class: terminal.class, safe_actions: terminal.safe_actions, needs_human: terminal.needs_human,
       ...(terminal.human_reason ? { human_reason: terminal.human_reason } : {}), escalate: terminal.escalate, historical: terminal.historical,
-      fix: renderAction(terminal.action, render) } } : {}),
+      fix: revisionFix ?? renderAction(terminal.action, render) } } : {}),
+    ...(revisionHint ? { suggestion: revisionHint.suggestion, fix: revisionHint.fix } : {}),
     ...(withdrawn ? { withdrawn } : {}),
     ...(checkpoint ? { detail: checkpoint.detail, suggestion: checkpoint.suggestion, docs: checkpoint.docs } : {}),
     effects: (await publicEffectsForRequest(ctx.engine, row.id)).map(effect => {
@@ -136,6 +200,28 @@ async function publicReceipt(ctx: OperationContext, row: WriteRequest, facts?: W
       return hint ? { ...effect, suggestion: hint.suggestion, docs: hint.docs } : effect;
     }),
   };
+}
+
+/**
+ * GST-1158: a memory proposal under this request id, when no journal row has it yet: visible to the same principal and the
+ * same attested person only (OV8: not to the live attest ops, so a proposer keeps reading and cancelling its held rows after
+ * memory_propose is revoked); every other caller gets the same not_found as a missing id.
+ */
+async function ownProposal(ctx: OperationContext, principal: Principal, requestId: string) {
+  const { getProposal } = await import('../persistence/memory-proposals.ts');
+  const proposal = await getProposal(ctx.engine, principal, requestId).catch(async error => {
+    if ((await import('../utils.ts')).isMissingSchemaObject(error, 'table', 'memory_proposals')) return null;
+    throw error;
+  });
+  const { sameAttestedActor } = await import('../access/member-facts.ts');
+  return proposal && sameAttestedActor(proposal.authority.actingFor) ? proposal : null;
+}
+
+/** The proposal an approved write came from, on its journal receipt. */
+async function approvedProposal(ctx: OperationContext, principal: Principal, row: WriteRequest): Promise<Record<string, unknown>> {
+  if (row.authority?.attestedOp !== 'memory_propose') return {};
+  const proposal = await ownProposal(ctx, principal, row.request_id);
+  return proposal ? { proposal: { kind: proposal.kind, target: proposal.slug, ...(proposal.to_slug ? { to: proposal.to_slug } : {}), decided_at: proposal.decided_at } } : {};
 }
 
 /** A receipt the terminal classifier reads: ended without committing, or holding a publication recovery record outside an in-flight claim (committed or parked `recovering`). */
@@ -157,16 +243,46 @@ export const persistenceOperations: Operation[] = [
     idempotent: true,
     outputRedaction: 'no_stored_text',
     description: 'Your write\'s receipt by request_id (after write_pending or a lost reply). Poll at retry_after_ms until final.',
-    params: { request_id: requestParam },
+    params: { request_id: requestParam,
+      applied: { type: 'boolean', fullSurfaceOnly: true, description: 'Also return applied: searchable yet, the gap, the write watermark.' } },
     scope: 'write', mutating: false, area: 'pages',
     cliHints: { name: 'write-request', positional: ['request_id'] },
     handler: async (ctx, params) => {
       const id = requiredRequestId(params.request_id);
-      const { principal } = await receiptAccess(ctx, 'get_write_request');
+      const access = await receiptAccess(ctx, 'get_write_request');
+      const { principal } = access;
       const { getWriteRequest, writeHealthFacts } = await import('../persistence/journal.ts');
-      const row = await getWriteRequest(ctx.engine, principal, id);
-      if (!row || !await visible(ctx, row)) throw missing(callerSource(ctx));
-      return publicReceipt(ctx, row, (await writeHealthFacts(ctx.engine, [row])).get(row.id));
+      const own = await getWriteRequest(ctx.engine, principal, id);
+      if (own && !await visible(ctx, own)) throw missing(callerSource(ctx));
+      let row = own;
+      if (!row) {
+        const proposal = await ownProposal(ctx, principal, id);
+        if (proposal) return (await import('../persistence/memory-proposals.ts')).proposalReceipt(proposal);
+        row = await hostOperatorReceipt(ctx, access, id);
+        if (!row) throw missing(callerSource(ctx));
+      }
+      let receipt: Record<string, unknown> = { ...await publicReceipt(ctx, row, (await writeHealthFacts(ctx.engine, [row])).get(row.id), { includeDanglingLinks: true }), ...await approvedProposal(ctx, principal, row) };
+      if (ctx.remote === false && row.state === 'committed' && (row.operation === 'forget' || row.operation === 'forget_fact')) {
+        const affected = (row.outcome as { _affected_withdrawal?: { subject?: string; visibility?: string; pages?: string[]; pages_truncated?: boolean } } | null)?._affected_withdrawal;
+        if (affected?.visibility === 'world') {
+          try {
+            const { findStaleCompiledViewsForWithdrawal } = await import('../context/compiled-core.ts');
+            const storedPages = Array.isArray(affected.pages) ? affected.pages : [];
+            const mergedPages = [...new Set([...storedPages, ...(row.slug ? [row.slug] : [])])];
+            const stale = await findStaleCompiledViewsForWithdrawal(ctx.engine, {
+              sourceId: row.source_id,
+              subject: affected.pages_truncated ? '*' : (affected.subject ?? '*'),
+              visibility: 'world',
+              pages: mergedPages,
+            });
+            if (stale.length > 0) receipt = { ...receipt, stale_compiled_views: stale };
+          } catch { // silent-read-ok: best-effort local compiled-view warning on receipt read must never fail get_write_request
+          }
+        }
+      }
+      if (params.applied !== true) return receipt;
+      const applied = await (await import('../persistence/write-applied.ts')).readWriteApplied(ctx.engine, row).catch(() => null);
+      return applied ? { ...receipt, applied } : receipt;
     },
   },
   {
@@ -176,7 +292,7 @@ export const persistenceOperations: Operation[] = [
     description: 'Your write receipts in one source, newest first (for a lost request_id).',
     params: {
       source_id: { type: 'string', description: 'Default: yours.' },
-      limit: { type: 'number', default: 25, description: '1-100 (default 25).' },
+      limit: { type: 'number', default: 25, description: '1-100 (default 25).', fullSurfaceOnly: true },
       before: { type: 'string', description: "Previous page's next cursor." },
     },
     scope: 'write', mutating: false, area: 'pages',
@@ -211,7 +327,7 @@ export const persistenceOperations: Operation[] = [
     description: 'Pages whose writes keep ending in a source_changed conflict, grouped by slug.',
     params: {
       source_id: { type: 'string', description: 'Default: yours.' },
-      limit: { type: 'number', default: 25, description: '1-100 slugs (default 25).' },
+      limit: { type: 'number', minimum: 1, default: 25, description: '1-100 slugs (default 25).' },
       cursor: { type: 'string', description: "Previous page's next." },
     },
     scope: 'read', mutating: false, area: 'pages',
@@ -242,7 +358,7 @@ export const persistenceOperations: Operation[] = [
     idempotent: true,
     outputRedaction: 'no_stored_text',
     description: 'Cancel your accepted write before it publishes; returns the receipt.',
-    params: { request_id: requestParam },
+    params: { request_id: { ...requestParam, description: 'Sent or receipt id.' } },
     scope: 'write', mutating: true, area: 'pages',
     cliHints: { name: 'cancel-write-request', positional: ['request_id'] },
     handler: async (ctx, params) => {
@@ -250,7 +366,14 @@ export const persistenceOperations: Operation[] = [
       const { principal } = await receiptAccess(ctx, 'cancel_write_request');
       const { getWriteRequest, writeHealthFacts } = await import('../persistence/journal.ts');
       const row = await getWriteRequest(ctx.engine, principal, id);
-      if (!row || !await visible(ctx, row)) throw missing(callerSource(ctx));
+      if (!row) {
+        const proposal = await ownProposal(ctx, principal, id);
+        if (!proposal) throw missing(callerSource(ctx));
+        if (ctx.dryRun) return { dry_run: true, action: 'cancel_write_request', request_id: id, state: proposal.state };
+        const { cancelOwnProposal, proposalReceipt } = await import('../persistence/memory-proposals.ts');
+        return proposalReceipt(await cancelOwnProposal(ctx.engine, proposal));
+      }
+      if (!await visible(ctx, row)) throw missing(callerSource(ctx));
       if (ctx.dryRun) return { dry_run: true, action: 'cancel_write_request', request_id: id, state: row.state };
       const { cancelWriteRequest } = await import('../persistence/control.ts');
       const cancelled = await cancelWriteRequest(ctx.engine, principal, id, {

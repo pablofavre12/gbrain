@@ -128,6 +128,11 @@ export interface AuditWriterOpts {
    * (no trailer).
    */
   errorTrailer?: string;
+  /**
+   * Permission bits for the audit file, for trails about secrets (0o600). A new file is created with them, and an
+   * existing file with looser bits is tightened on the next write. Unset keeps the process umask.
+   */
+  fileMode?: number;
 }
 
 export interface AuditWriter<T extends { ts: string }> {
@@ -146,6 +151,11 @@ export interface AuditWriter<T extends { ts: string }> {
    * chronological ordering should sort by ts).
    */
   readRecent(days?: number, now?: Date): T[];
+  /**
+   * Same window as `readRecent`, plus any audit directory or week-file read
+   * failures reported in `unreadable` instead of being treated as absent files.
+   */
+  readRecentChecked(days?: number, now?: Date): { events: T[]; unreadable: string[] };
   /**
    * Compute the filename for a given Date. Exposed so tests can pin
    * the year-boundary edge cases and so downstream consumers (doctor,
@@ -203,22 +213,48 @@ export function createAuditWriter<T extends { ts: string }>(
     const file = path.join(dir, computeFilename(fileDate));
     try {
       fs.mkdirSync(dir, { recursive: true });
-      fs.appendFileSync(file, JSON.stringify(row) + '\n', { encoding: 'utf8' });
+      fs.appendFileSync(file, JSON.stringify(row) + '\n', { encoding: 'utf8', ...(opts.fileMode === undefined ? {} : { mode: opts.fileMode }) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[${errorLabel}] ${errorMessagePrefix}write failed (${msg})${errorTrailer}\n`);
+      return;
+    }
+    if (opts.fileMode === undefined || process.platform === 'win32') return;
+    try {
+      if ((fs.statSync(file).mode & 0o777 & ~opts.fileMode) !== 0) fs.chmodSync(file, opts.fileMode);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[${errorLabel}] ${errorMessagePrefix}could not tighten ${file} to ${opts.fileMode.toString(8)} (${msg})${errorTrailer}\n`);
     }
   }
 
   function readRecent(days = 7, now: Date = new Date()): T[] {
+    return readRecentChecked(days, now).events;
+  }
+
+  function readRecentChecked(days = 7, now: Date = new Date()): { events: T[]; unreadable: string[] } {
     const dir = resolveAuditDir();
+    const unreadable: string[] = [];
+    try {
+      if (!fs.statSync(dir).isDirectory()) {
+        return { events: [], unreadable: ['audit directory: not a directory'] };
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        try {
+          fs.lstatSync(dir);
+          return { events: [], unreadable: ['audit directory: ENOENT'] };
+        } catch (lstatErr) {
+          const lstatCode = (lstatErr as NodeJS.ErrnoException)?.code;
+          if (lstatCode === 'ENOENT') return { events: [], unreadable };
+          return { events: [], unreadable: [`audit directory: ${lstatCode ?? (lstatErr instanceof Error ? lstatErr.message : String(lstatErr))}`] };
+        }
+      }
+      return { events: [], unreadable: [`audit directory: ${code ?? (err instanceof Error ? err.message : String(err))}`] };
+    }
     const cutoff = now.getTime() - days * 86400000;
     const out: T[] = [];
-    // Walk current + previous ISO week so a 7-day window straddling
-    // Monday-midnight stays covered. Order: current week first, then
-    // previous — matches the pre-v0.40.4 behavior of every refactored
-    // module (rerank-audit, slug-fallback, phantom-audit). Callers
-    // wanting strict chronological order sort by ts.
     const filenames = [
       computeFilename(now),
       computeFilename(new Date(now.getTime() - 7 * 86400000)),
@@ -228,7 +264,21 @@ export function createAuditWriter<T extends { ts: string }>(
       let content: string;
       try {
         content = fs.readFileSync(file, 'utf8');
-      } catch {
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT') {
+          try {
+            fs.lstatSync(file);
+            unreadable.push(`${filename}: ENOENT`);
+          } catch (lstatErr) {
+            const lstatCode = (lstatErr as NodeJS.ErrnoException)?.code;
+            if (lstatCode !== 'ENOENT') {
+              unreadable.push(`${filename}: ${lstatCode ?? (lstatErr instanceof Error ? lstatErr.message : String(lstatErr))}`);
+            }
+          }
+        } else {
+          unreadable.push(`${filename}: ${code ?? (err instanceof Error ? err.message : String(err))}`);
+        }
         continue;
       }
       for (const line of content.split('\n')) {
@@ -242,12 +292,13 @@ export function createAuditWriter<T extends { ts: string }>(
         }
       }
     }
-    return out;
+    return { events: out, unreadable };
   }
 
   return {
     log,
     readRecent,
+    readRecentChecked,
     computeFilename,
     resolveDir: resolveAuditDir,
   };

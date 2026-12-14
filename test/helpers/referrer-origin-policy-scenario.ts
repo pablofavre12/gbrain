@@ -69,7 +69,11 @@ export function defineReferrerOriginPolicyTests(engineOf: () => BrainEngine) {
       expect(next).toMatchObject({ total: 2, truncated: false, cursor: null });
       expect(new Set([...allowed.rows, ...next.rows].map((r: any) => r.slug)).size).toBe(2);
       expect(await call({ limit: 1 })).toEqual(denied);
-      const card = await operationsByName.entity.handler(context(), { name: 'people/target' }) as any;
+      // Upstream GST-4959: a remote entity read is lean by default (count only); include_meta returns the preview rows.
+      const lean = await operationsByName.entity.handler(context(), { name: 'people/target' }) as any;
+      expect(lean.card.referenced_by_count).toBe(1);
+      expect(lean.card.referenced_by).toBeUndefined();
+      const card = await operationsByName.entity.handler(context(), { name: 'people/target', include_meta: true }) as any;
       expect(card.card.referenced_by_count).toBe(1);
       expect(card.card.referenced_by.flatMap((g: any) => g.rows).map((r: any) => r.slug)).toEqual(['notes/public']);
     });

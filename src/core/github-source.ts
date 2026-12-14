@@ -3,6 +3,8 @@ import { resolveGitHubAccount } from './persistence/connector-account.ts';
 import { isValidRepoName } from './github-source-config.ts';
 import { connectorRender } from './connectors/connector-text.ts';
 import { ConnectorHoldSession, connectorHoldsResult } from './connectors/connector-hold-session.ts';
+import { connectorDryRunResult } from './connectors/api-source.ts';
+import { gitHubStateFile, parseGitHubState, SweepLedger, type GitHubState } from './github-sweep-state.ts';
 export { isValidRepoName, parseGitHubSourceConfig } from './github-source-config.ts';
 export { AppTokenProvider, mintAppInstallationToken } from './github-app-token.ts';
 import { AppTokenProvider } from './github-app-token.ts';
@@ -48,6 +50,12 @@ import type { SyncOpts } from '../commands/sync.ts';
 import { isWriteTargetContained } from './path-confine.ts';
 import { createProgress, startHeartbeat } from './progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from './cli-options.ts';
+import { replaceableFile } from './facts/file-body-guard.ts';
+import { assertInlineBody } from './page-body/page-shape.ts';
+import { OperationError } from './ops/contract.ts';
+import { isWriteThroughDisabled } from './write-through.ts';
+import { isSourceDbOnlySlug } from './persistence/source-storage.ts';
+import { neutralizeOutsideText } from './outside-content.ts';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -101,39 +109,18 @@ export function isGitHubSourceConfig(config: Record<string, unknown>): boolean {
   return config.kind === GH_KIND;
 }
 
-export function gitHubStateFile(dir: string): string {
-  return join(dir, '.github-source.json');
+export { gitHubStateFile } from './github-sweep-state.ts';
+
+function readGitHubState(dir: string): GitHubState {
+  try { return parseGitHubState(readFileSync(gitHubStateFile(dir), 'utf-8')); } catch { return parseGitHubState(''); }
 }
 
-interface GitHubState {
-  last_sweep_at: string | null;
-  /** owner/name -> default branch (for check fetches we only need head sha, so this stays small). */
-  repos: string[];
-  /** Fix wave 4: connector item holds (src/core/connectors/item-holds.ts). */
-  item_holds?: unknown;
-}
-
-function readState(dir: string): GitHubState {
-  try {
-    const raw = readFileSync(gitHubStateFile(dir), 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<GitHubState>;
-    return {
-      last_sweep_at: typeof parsed.last_sweep_at === 'string' ? parsed.last_sweep_at : null,
-      // Legacy state files may carry canonical-case names; the module keys
-      // on lowercase everywhere.
-      repos: Array.isArray(parsed.repos)
-        ? parsed.repos.filter((r): r is string => typeof r === 'string').map((r) => r.toLowerCase())
-        : [],
-      ...(parsed.item_holds ? { item_holds: parsed.item_holds } : {}),
-    };
-  } catch {
-    return { last_sweep_at: null, repos: [] };
-  }
-}
-
-function writeState(dir: string, state: GitHubState): void {
+/** Written beside itself and renamed into place, so a crash mid-write never leaves a torn state file (which reads as no state). */
+function writeGitHubState(dir: string, state: GitHubState): void {
+  const file = gitHubStateFile(dir), tmp = `${file}.${process.pid}.tmp`;
   mkdirSync(dir, { recursive: true });
-  writeFileSync(gitHubStateFile(dir), JSON.stringify(state, null, 2), 'utf-8');
+  writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf-8');
+  renameSync(tmp, file);
 }
 
 // ── HTTP client (rate-limit aware, injectable for tests) ─────────────────────
@@ -730,13 +717,7 @@ export function renderRepoCard(repo: string, data: RawRepo, syncedAt: string | n
     `private: ${data.private}`,
     ...(syncedAt === null ? [] : [`synced_at: ${yamlStr(syncedAt)}`]),
     '---',
-    '',
-    `# ${repo}`,
-    '',
-    data.description ?? '',
-    '',
-    `Default branch: ${data.default_branch}`,
-    '',
+    neutralizeOutsideText(['', `# ${repo}`, '', data.description ?? '', '', `Default branch: ${data.default_branch}`, ''].join('\n')),
   ].join('\n');
 }
 
@@ -848,7 +829,7 @@ export function renderItemPage(data: GitHubItemData, detailFetched = true, synce
     }
   }
 
-  return frontmatter.join('\n') + '\n' + body.join('\n') + '\n';
+  return frontmatter.join('\n') + '\n' + neutralizeOutsideText(body.join('\n')) + '\n';
 }
 
 /**
@@ -965,20 +946,35 @@ async function materializePage(deps: GitHubSyncDeps, filePath: string, content: 
   const rel = relative(deps.cfg.dir, filePath).replace(/\\/g, '/');
   content = connectorRender(content, { path: rel });
   if (deps.managed) return deps.managed.importMarkdown(rel, content);
-  const created = !existsSync(filePath);
+  const slug = slugifyPath(rel);
+  const existing = await deps.engine.getPage(slug, { sourceId: deps.sourceId });
+  if (existing) assertInlineBody(existing, 'GitHub connector materialization');
+  const databaseOnly = await isWriteThroughDisabled(deps.engine) || isSourceDbOnlySlug(deps.cfg.dir, slug, 'refuse');
+  if (databaseOnly) return { ...await importPage(deps, filePath, activePack, rel, content), created: !existing };
+  const guard = await replaceableFile(deps.engine, deps.sourceId, slug, filePath);
+  const drift = () => new OperationError('file_database_drift',
+    `${slug}: the checkout file has an edit not retained in the database, or changed during import. The file was not replaced. If the file is newer, run gbrain sync --source ${deps.sourceId}; if the database is newer, re-save its page with write-through on; if both changed, ask the user which version to keep before retrying.`,
+    'Import the newer file with gbrain sync, or ask the user which version to keep; the item is held until then.');
+  if (!guard.ok) throw drift();
+  const created = guard.expectedFileBytes === null;
   mkdirSync(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp`;
   writeFileSync(tmpPath, content, 'utf-8');
   try {
     const result = await importPage(deps, tmpPath, activePack, rel);
+    const current = existsSync(filePath) ? readFileSync(filePath, 'utf8') : null;
+    if (current !== guard.expectedFileBytes) throw drift();
     renameSync(tmpPath, filePath);
     return { ...result, created };
   } finally { rmSync(tmpPath, { force: true }); }
 }
 
 async function storedPage(deps: GitHubSyncDeps, filePath: string, apiUpdatedAt: string) {
-  if (!deps.managed) return { fresh: isPageFresh(filePath, apiUpdatedAt), hasDetail: pageHasDetail(filePath), exists: existsSync(filePath) };
-  const page = await deps.managed.page(relative(deps.cfg.dir, filePath).replace(/\\/g, '/').replace(/\.md$/, ''));
+  const slug = relative(deps.cfg.dir, filePath).replace(/\\/g, '/').replace(/\.md$/, '');
+  if (!deps.managed && !await isWriteThroughDisabled(deps.engine) && !isSourceDbOnlySlug(deps.cfg.dir, slugifyPath(slug), 'refuse')) {
+    return { fresh: isPageFresh(filePath, apiUpdatedAt), hasDetail: pageHasDetail(filePath), exists: existsSync(filePath) };
+  }
+  const page = deps.managed ? await deps.managed.page(slug) : await deps.engine.getPage(slugifyPath(slug), { sourceId: deps.sourceId });
   return { exists: !!page, fresh: typeof page?.frontmatter.updated_at === 'string' && page.frontmatter.updated_at >= apiUpdatedAt,
     hasDetail: !!page && page.frontmatter.detail_fetched !== false };
 }
@@ -988,14 +984,17 @@ async function importPage(
   filePath: string,
   activePack: { page_types: ReadonlyArray<{ name: string; path_prefixes: ReadonlyArray<string> }> } | undefined,
   relPathOverride?: string,
+  content?: string,
 ): Promise<{ slug: string; chunks: number; status: 'imported' | 'skipped' }> {
-  const { importFile } = await import('./import-file.ts');
+  const { importFile, importFromContent } = await import('./import-file.ts');
   const rel = relPathOverride ?? relative(deps.cfg.dir, filePath).replace(/\\/g, '/');
-  const result = await importFile(deps.engine, filePath, rel, {
+  const opts = {
     noEmbed: true, // embeddings handled by the size gate below, like sync
     sourceId: deps.sourceId,
     activePack,
-  });
+  };
+  const result = content === undefined ? await importFile(deps.engine, filePath, rel, opts)
+    : await importFromContent(deps.engine, slugifyPath(rel), content, { ...opts, sourcePath: rel, preserveGateMarkers: true, holdNoncanonicalPrivate: true });
   if (result.status === 'error' || result.error) {
     throw new Error(result.error ?? `Import failed for ${rel}`);
   }
@@ -1073,7 +1072,7 @@ export async function runGitHubSync(
   fetchImpl?: FetchImpl,
 ): Promise<import('../commands/sync.ts').SyncResult> {
   return withConnectorSync(engine, sourceId, 'github', cfg, opts,
-    (managed, options) => runGitHubSyncInner(engine, sourceId, cfg, options, managed, fetchImpl), pendingConnectorResult);
+    async (managed, options) => options.dryRun ? connectorDryRunResult('github', sourceId) : runGitHubSyncInner(engine, sourceId, cfg, options, managed, fetchImpl), pendingConnectorResult);
 }
 
 async function runGitHubSyncInner(engine: BrainEngine, sourceId: string, cfg: GitHubSourceConfig, opts: SyncOpts,
@@ -1119,7 +1118,7 @@ async function runGitHubSyncInner(engine: BrainEngine, sourceId: string, cfg: Gi
   // Keep previous scope before this run resolves its refreshed repo list.
   // A repo added to an existing source needs a history bootstrap even when
   // the source-wide cursor is already ahead of its old items.
-  const state: GitHubState = managed ? managed.state({ last_sweep_at: null, repos: [] }) : readState(cfg.dir);
+  const state: GitHubState = managed ? managed.state({ last_sweep_at: null, repos: [] }) : readGitHubState(cfg.dir);
   const previousRepos = new Set(state.repos);
 
   // Shared bulk-progress reporter (docs/progress-events.md, phase
@@ -1160,24 +1159,26 @@ async function runGitHubSyncInner(engine: BrainEngine, sourceId: string, cfg: Gi
 
     const since = opts.full ? undefined : state.last_sweep_at ?? undefined;
     const keepPaths = new Set<string>();
-    const succeededRepos = new Set<string>();
+    const succeededRepos = new Set<string>(), unfinishedRepos = new Set<string>();
     // Pages counted in pass 1 must not be counted again when pass 2 replaces
     // them in the same run (added/modified describe distinct page outcomes).
     const countedSlugs = new Set<string>();
     let maxUpdatedAt = state.last_sweep_at ?? '';
-    const repoMeta = new Map<string, RawRepo>();
     // Fix wave 4 (#5740): an item failing 3 consecutive runs is held, so one
     // permanently failing item no longer pins the watermark; held items stay
     // visible (sources status, doctor, sync summary) until retried.
     const holds = await ConnectorHoldSession.open(engine, sourceId, managed, { last_sweep_at: null, repos: [] }, state.item_holds, { full: opts.full });
+    // #10578: the cursor stays put until a sweep finishes, so a run stopped short resumes from what the last one finished.
+    const ledger = SweepLedger.resume(state.sweep_progress, state.last_sweep_at ?? null, opts.full === true);
     const itemFailed = async (repo: string, item: { number: number; kind: 'issue' | 'pr'; updated_at: string; list?: { title?: string } }, err: unknown, what = '') => {
       const key = `${repo}#${item.number}`;
+      ledger.drop(key);
       const blocking = !holds.isHeld(key);
       await holds.fail(key, err, { version: item.updated_at || null, ref: item.kind, slug: slugifyPath(`gh/${repo}/${item.number}`),
         meta: { title: item.list?.title ?? null, upstream_at: item.updated_at || null } });
       deps.client.log?.(`[github] item ${repo}#${item.number}${what} failed: ${err instanceof Error ? err.message : String(err)}`);
       summary.failedFiles++;
-      if (blocking) summary.status = 'partial';
+      if (blocking) { summary.status = 'partial'; unfinishedRepos.add(repo); }
       progress.tick(1, `${repo}#${item.number} failed`);
     };
 
@@ -1212,8 +1213,17 @@ async function runGitHubSyncInner(engine: BrainEngine, sourceId: string, cfg: Gi
           const filePath = itemPagePath(cfg.dir, repo, item.number);
           keepPaths.add(relative(cfg.dir, filePath).replace(/\\/g, '/'));
           summary.itemsSeen++;
+          if (opts.signal?.aborted) { summary.status = 'partial'; continue; }
           if (!holds.shouldAttempt(`${repo}#${item.number}`, item.updated_at)) {
             progress.tick(1, `${repo}#${item.number} held`);
+            continue;
+          }
+          const key = `${repo}#${item.number}`;
+          const resumed = holds.holds.record(key) ? null : ledger.resumed(key, item);
+          if (resumed === 'listed') { pendingDetail.push(item); continue; }
+          if (resumed === 'done') {
+            if (item.updated_at > maxUpdatedAt) maxUpdatedAt = item.updated_at;
+            holds.succeed(key); progress.tick(1, `${key} already checked`);
             continue;
           }
           // Open PRs are never fresh: their check state can change without
@@ -1221,13 +1231,24 @@ async function runGitHubSyncInner(engine: BrainEngine, sourceId: string, cfg: Gi
           // so they are re-fetched every sweep. Cost is bounded by the number
           // of open PRs, which is small in practice.
           const isOpenPr = item.kind === 'pr' && item.state === 'open';
-          const { fresh, hasDetail } = await storedPage(deps, filePath, item.updated_at);
+          // #9062: a stored page this read cannot load (one stored in segments over the single-string ceiling) fails this item, not the run.
+          let stored: Awaited<ReturnType<typeof storedPage>>;
+          try {
+            stored = await storedPage(deps, filePath, item.updated_at);
+          } catch (err) {
+            // A stop (deadline or cancel) is not a failure of the item: it must not count toward a hold.
+            if (opts.signal?.aborted) { summary.status = 'partial'; continue; }
+            await itemFailed(repo, item, err, ' stored page read');
+            continue;
+          }
+          const { fresh, hasDetail } = stored;
           if (!opts.full && !isOpenPr && fresh && hasDetail) {
             // Cursor accounting: a fresh skip is a success too. Without this,
             // a repo whose newest item is always fresh stays re-listed on
             // every sweep (the since filter never passes it).
             if (item.updated_at > maxUpdatedAt) maxUpdatedAt = item.updated_at;
-            holds.succeed(`${repo}#${item.number}`);
+            holds.succeed(key);
+            ledger.record('done', key, item);
             progress.tick(1, `${repo}#${item.number} fresh`);
             continue;
           }
@@ -1247,10 +1268,12 @@ async function runGitHubSyncInner(engine: BrainEngine, sourceId: string, cfg: Gi
                 }
               }
             } catch (err) {
+              if (opts.signal?.aborted) { summary.status = 'partial'; continue; }
               await itemFailed(repo, item, err, ' list render');
               continue;
             }
           }
+          ledger.record('listed', key, item);
           pendingDetail.push(item);
         }
         // Held items the listing no longer returns are re-attempted when
@@ -1287,10 +1310,12 @@ async function runGitHubSyncInner(engine: BrainEngine, sourceId: string, cfg: Gi
                 }
               }
             } catch (err) {
+              if (opts.signal?.aborted) { summary.status = 'partial'; break; }
               await itemFailed(repo, item, err);
               continue;
             }
             holds.succeed(`${repo}#${item.number}`);
+            ledger.record('done', `${repo}#${item.number}`, item);
             progress.tick(1, `${repo}#${item.number}`);
             // Cursor advances only for items that fully succeeded.
             if (item.updated_at > maxUpdatedAt) maxUpdatedAt = item.updated_at;
@@ -1298,27 +1323,12 @@ async function runGitHubSyncInner(engine: BrainEngine, sourceId: string, cfg: Gi
         } finally {
           stopDetailHb();
         }
-        // Repo card, refreshed once per repo.
-        const cardPath = repoCardPath(cfg.dir, repo);
-        keepPaths.add(relative(cfg.dir, cardPath).replace(/\\/g, '/'));
-        if (opts.full || !(await storedPage(deps, cardPath, '')).exists) {
-          try {
-            const meta = await client.fetchJSON<RawRepo>(`/repos/${repo}`, { signal: opts.signal });
-            repoMeta.set(repo, meta);
-            const imported = await materializePage(deps, cardPath, renderRepoCard(repo, meta, managed ? null : undefined), activePack);
-            if (!summary.pagesAffected.includes(imported.slug)) summary.pagesAffected.push(imported.slug);
-            if (imported.status === 'imported') {
-              if (imported.created) summary.added++; else summary.modified++;
-            }
-          } catch (error) {
-            if (managed) { rethrowConnectorWriteError(error); summary.failedFiles++; summary.status = 'partial'; }
-          }
-        } else {
-          keepPaths.add(relative(cfg.dir, cardPath).replace(/\\/g, '/'));
-        }
-        succeededRepos.add(`gh/${repo}`);
+        keepPaths.add(relative(cfg.dir, repoCardPath(cfg.dir, repo)).replace(/\\/g, '/'));
+        await refreshRepoCard(deps, repo, summary, activePack);
+        if (!opts.signal?.aborted && !unfinishedRepos.has(repo)) succeededRepos.add(`gh/${repo}`);
       } catch (err) {
         if (managed) rethrowConnectorWriteError(err);
+        if (opts.signal?.aborted) { summary.status = 'partial'; break; }
         deps.client.log?.(`[github] repo ${repo} failed: ${err instanceof Error ? err.message : String(err)}`);
         summary.failedFiles++;
         summary.status = 'partial';
@@ -1348,22 +1358,48 @@ async function runGitHubSyncInner(engine: BrainEngine, sourceId: string, cfg: Gi
     state.repos = repos.filter((r) => succeededRepos.has(`gh/${r}`) || previousRepos.has(r));
     // Throws connector_holds_exhausted before any save, so the cursor stays.
     state.item_holds = holds.finish();
-    if (summary.status === 'synced') {
-      state.last_sweep_at = maxUpdatedAt || (managed ? null : new Date().toISOString());
-      if (managed) await managed.saveState(state, true, state.last_sweep_at ?? undefined);
-      else { writeState(cfg.dir, state); await touchSourceRow(deps, state.last_sweep_at!); }
-    } else if (managed) {
-      // A partial run leaves the cursor at its last committed position and publishes only changed holds.
-      if (!opts.signal?.aborted) await managed.publishHolds({ last_sweep_at: null, repos: [] }, state.item_holds);
-    } else {
-      // #5740 (#5741): a partial sweep persists its state but never stamps last_sync_at.
-      writeState(cfg.dir, state);
-    }
+    await saveSweepState(deps, state, summary, maxUpdatedAt, ledger);
     await holds.complete();
 
     return { ...syncResult(summary, opts), ...connectorHoldsResult(sourceId, holds.summary()) };
   } finally {
     progress.finish();
+  }
+}
+
+/** The repo card, refreshed once per repo: on a full sweep, or when the card page is missing. */
+async function refreshRepoCard(deps: GitHubSyncDeps, repo: string, summary: GitHubSyncSummary, activePack: Parameters<typeof importPage>[2]): Promise<void> {
+  const { opts, client, managed } = deps, cardPath = repoCardPath(deps.cfg.dir, repo);
+  if (opts.signal?.aborted || !opts.full && (await storedPage(deps, cardPath, '')).exists) return;
+  try {
+    const meta = await client.fetchJSON<RawRepo>(`/repos/${repo}`, { signal: opts.signal });
+    const imported = await materializePage(deps, cardPath, renderRepoCard(repo, meta, managed ? null : undefined), activePack);
+    if (!summary.pagesAffected.includes(imported.slug)) summary.pagesAffected.push(imported.slug);
+    if (imported.status === 'imported') { if (imported.created) summary.added++; else summary.modified++; }
+  } catch (error) {
+    if (managed) { rethrowConnectorWriteError(error); summary.failedFiles++; summary.status = 'partial'; }
+  }
+}
+
+/** The end of a sweep: a complete one advances the cursor and stamps freshness; a partial one keeps the cursor where it was. */
+async function saveSweepState(deps: GitHubSyncDeps, state: GitHubState, summary: GitHubSyncSummary, maxUpdatedAt: string, ledger: SweepLedger): Promise<void> {
+  const { managed, cfg, opts } = deps;
+  if (summary.status === 'synced') {
+    delete state.sweep_progress;
+    state.last_sweep_at = maxUpdatedAt || (managed ? null : new Date().toISOString());
+    if (managed) await managed.saveState(state, true, state.last_sweep_at ?? undefined);
+    else { writeGitHubState(cfg.dir, state); await touchSourceRow(deps, state.last_sweep_at!); }
+  } else if (!managed) {
+    // #5740 (#5741): a partial sweep persists its state but never stamps last_sync_at.
+    writeGitHubState(cfg.dir, { ...state, sweep_progress: ledger.toJSON() });
+  } else if (opts.signal?.aborted && opts.deadlineAtMs !== undefined && (opts.signal.reason as { name?: unknown } | undefined)?.name === 'TimeoutError') {
+    // #10578: a deadline stop still holds its lease, so it saves the unchanged cursor with what it finished (published only once
+    // every page write committed, never stamping freshness; stoppedAtDeadline keeps it from reading as a complete sweep).
+    managed.stoppedAtDeadline = true;
+    await managed.saveState({ ...state, sweep_progress: ledger.toJSON() });
+  } else if (!opts.signal?.aborted) {
+    // A partial run publishes only changed holds; a cancel or a lost lease saves nothing.
+    await managed.publishHolds({ last_sweep_at: null, repos: [] }, state.item_holds);
   }
 }
 
@@ -1447,8 +1483,10 @@ async function runExtractAndEmbed(
       const sub = await submitEmbedBackfill(deps.engine, deps.sourceId, { reason: 'github_sync_defer' });
       if (sub.status === 'submitted') {
         process.stderr.write(`[github] large sync (${totalChanges} pages); embeds deferred to embed-backfill job ${sub.jobId} — or ${drainHint}\n`);
-      } else if (sub.status === 'cooldown' || sub.status === 'spend_capped' || sub.status === 'no_worker_surface') {
+      } else if (sub.status === 'cooldown' || sub.status === 'spend_capped' || sub.status === 'no_worker_surface' || sub.status === 'stalled') {
         process.stderr.write(`[github] large sync (${totalChanges} pages); embed-backfill not queued (${sub.status}) — ${drainHint}\n`);
+      } else if (sub.status === 'embedding_disabled') {
+        process.stderr.write(`[github] large sync (${totalChanges} pages); embed-backfill not queued: embedding is disabled on this brain (keyless by choice)\n`);
       } else { sub satisfies never; }
     } catch (err) {
       process.stderr.write(`[github] embed-backfill submission failed: ${err instanceof Error ? err.message : String(err)} — ${drainHint}\n`);

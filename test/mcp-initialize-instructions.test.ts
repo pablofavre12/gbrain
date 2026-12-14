@@ -44,7 +44,28 @@ const WRITING_CLAUSE_BYTES = 240;
  * gbrain-evals#93 (round 4, pooled +4.9 points over fs).
  */
 const BATCHING_CLAUSE_BYTES = 200;
-const LANE_I_CEILING = Math.floor(PRE_F1_BYTES * 1.15) + WRITING_CLAUSE_BYTES + BATCHING_CLAUSE_BYTES;
+/**
+ * d5b (Cat 40 next wave): the brief clause says the walk is on the single-name card and names the fields compact
+ * `entity names` rows carry on this brain (`next`, and `records` when record types are enrolled); 70 bytes at most.
+ */
+const NAMES_ROW_REFERENCES_BYTES = 70;
+/**
+ * GBRA-219: the per-conversation memory switch clause ("save everything from here" / "stop saving" →
+ * memory_conversation_mode), 111 bytes on every surface serving the tool (starter and full), placed after the
+ * governing rule so that rule's offsets do not move (test/mcp-instructions-governing-rule.test.ts).
+ */
+const CONVERSATION_SWITCH_CLAUSE_BYTES = 150;
+/**
+ * GST-4628: one-line entity views clause (`find_conflicts` / `entity_timeline`), 108 bytes on starter and full,
+ * 0 on verbs, placed after the governing rule so its recorded offsets stay inside the 2,048-char read limit.
+ */
+const ENTITY_VIEWS_CLAUSE_BYTES = 120;
+/**
+ * GST-6435 (GBEV-267 P0): Clause 5 simple-lookup stop rule (+142 bytes on starter and full, 0 on verbs),
+ * keeping the governing rule inside the 2,048-char capped-harness read limit.
+ */
+const SIMPLE_LOOKUP_STOP_CLAUSE_BYTES = 150;
+const LANE_I_CEILING = Math.floor(PRE_F1_BYTES * 1.15) + WRITING_CLAUSE_BYTES + BATCHING_CLAUSE_BYTES + NAMES_ROW_REFERENCES_BYTES + CONVERSATION_SWITCH_CLAUSE_BYTES + ENTITY_VIEWS_CLAUSE_BYTES + SIMPLE_LOOKUP_STOP_CLAUSE_BYTES;
 /** Claude Code reads only the first 2,048 characters of a server's initialize instructions. */
 const HARNESS_READ_LIMIT = 2_048;
 
@@ -75,12 +96,14 @@ describe('F1 generated instructions', () => {
   });
 
   test('entity recall brief: on every surface serving entity; get_backlinks named only where callable', () => {
-    const brief = 'For a brief on an account, person or company, call `entity`, then walk `referenced_by`';
+    // d5b: the walk is on the single-name card; a `names` row carries no `referenced_by`.
+    const brief = "For a brief on an account/person/company, walk `entity` (include_meta) `referenced_by`";
     for (const surface of SURFACES) {
       const listed = new Set(filterOpsForSurface(operations, surface).map(o => o.name));
       const text = buildMcpInstructions({ tools: { callable: n => listed.has(n) } });
       expect({ surface, brief: text.includes(brief) }).toEqual({ surface, brief: listed.has('entity') });
-      expect({ surface, backlinks: text.includes('or `get_backlinks` by type.') }).toEqual({ surface, backlinks: listed.has('entity') && listed.has('get_backlinks') });
+      expect(text).not.toContain('call `entity`, then walk');
+      expect({ surface, backlinks: text.includes('or `get_backlinks` by type') }).toEqual({ surface, backlinks: listed.has('entity') && listed.has('get_backlinks') });
       expect(text).not.toContain('appear under several names');
     }
     const noEntity = buildMcpInstructions({ tools: { callable: n => n !== 'entity' } });
@@ -92,11 +115,20 @@ describe('F1 generated instructions', () => {
     // #6007: starter +140 and full +230 for the write guidance (wait_ms; put_pages where it is served), within WRITING_CLAUSE_BYTES.
     // #6170: the error clause was shortened and the forget caveat moved; every surface shrank (2_243 / 4_686 / 4_837 before).
     // Cat 40 Hard round 4: instruction 7's batching clause (BATCHING_CLAUSE_BYTES); starter 4_630 -> 4_824 and full 4_781 -> 4_975.
-    const recorded = { verbs: 2_186, starter: 4_824, full: 4_975 };
+    // d5b: the brief names the fields compact `entity names` rows carry (NAMES_ROW_REFERENCES_BYTES): +39 at the default
+    // (names-row references on, no records) on every surface serving entity; +70 with records enrolled (maximal).
+    // F4: instruction 7's governing rule (in effect on the date asked about), +63 on starter and full; verbs serves no clause 7.
+    // GBRA-219: the conversation-switch clause (CONVERSATION_SWITCH_CLAUSE_BYTES), +145 on starter and full; verbs does not serve the tool.
+    // GST-4628: +108 on starter and full for the entity views clause; verbs does not serve either tool.
+    // GST-6435 (GBEV-267): +142 on starter and full for the Clause 5 simple-lookup stop rule; verbs serves no clause 5.
+    const recorded = { verbs: 2_225, starter: 5_144, full: 5_438 };
+    const maximal = { verbs: 2_256, starter: 5_175, full: 5_469 };
     for (const surface of SURFACES) {
       const listed = new Set(filterOpsForSurface(operations, surface).map(o => o.name));
       const size = buildMcpInstructions({ tools: { callable: n => listed.has(n) } }).length;
       expect({ surface, fits: size <= recorded[surface] }).toEqual({ surface, fits: true });
+      const max = buildMcpInstructions({ tools: { callable: n => listed.has(n) }, references: { namesRow: true, records: true } }).length;
+      expect({ surface, fits: max <= maximal[surface] }).toEqual({ surface, fits: true });
     }
   });
 
@@ -114,13 +146,14 @@ describe('F1 generated instructions', () => {
     expect(text).toContain('worker missing: 3 jobs');
     expect(text).not.toContain('keyless by choice');
     expect(text).not.toContain('Schema is behind');
-    expect(Buffer.byteLength(text) - PRE_F1_BYTES).toBeLessThanOrEqual(1200 + WRITING_CLAUSE_BYTES);
+    expect(Buffer.byteLength(text) - PRE_F1_BYTES).toBeLessThanOrEqual(1200 + WRITING_CLAUSE_BYTES + CONVERSATION_SWITCH_CLAUSE_BYTES + ENTITY_VIEWS_CLAUSE_BYTES + SIMPLE_LOOKUP_STOP_CLAUSE_BYTES);
   });
 
   for (const surface of SURFACES) {
     test(`${surface}: tail-free contract stays within +15% of the pre-F1 contract`, () => {
       const listed = new Set(filterOpsForSurface(operations, surface).map(o => o.name));
       expect(Buffer.byteLength(buildMcpInstructions({ tools: { callable: n => listed.has(n) } }))).toBeLessThanOrEqual(LANE_I_CEILING);
+      expect(Buffer.byteLength(buildMcpInstructions({ tools: { callable: n => listed.has(n) }, references: { namesRow: true, records: true } }))).toBeLessThanOrEqual(LANE_I_CEILING);
     });
   }
 
@@ -141,6 +174,27 @@ describe('F1 generated instructions', () => {
       }
     });
   }
+
+  test('GST-4628: find_conflicts and entity_timeline are named on starter and full, omitted on verbs, and gated per tool', () => {
+    const render = (surface: typeof SURFACES[number]) => {
+      const listed = new Set(filterOpsForSurface(operations, surface).map(o => o.name));
+      return buildMcpInstructions({ tools: { callable: n => listed.has(n) } });
+    };
+    for (const surface of ['starter', 'full'] as const) {
+      const text = render(surface);
+      expect(text).toContain('`find_conflicts`');
+      expect(text).toContain('`entity_timeline`');
+    }
+    const verbs = render('verbs');
+    expect(verbs).not.toContain('find_conflicts');
+    expect(verbs).not.toContain('entity_timeline');
+    const onlyConflicts = buildMcpInstructions({ tools: { callable: n => n === 'find_conflicts' } });
+    expect(onlyConflicts).toContain('`find_conflicts`');
+    expect(onlyConflicts).not.toContain('entity_timeline');
+    const onlyTimeline = buildMcpInstructions({ tools: { callable: n => n === 'entity_timeline' } });
+    expect(onlyTimeline).toContain('`entity_timeline`');
+    expect(onlyTimeline).not.toContain('find_conflicts');
+  });
 
   test('no tools and no writeback → the static contract', () => {
     expect(buildMcpInstructions()).toBe(GBRAIN_MCP_INSTRUCTIONS);

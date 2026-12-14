@@ -85,8 +85,9 @@ describe('delete_page honors federated_write (delete tracks write)', () => {
   test('(c) source not in set → rejected (preview surfaces the rejection)', async () => {
     const p = delete_page.handler(directorioCtx(), { slug: 'wiki/x', source: 'finanzas' });
     await expect(p).rejects.toBeInstanceOf(OperationError);
-    await expect(p).rejects.toThrow(/federated_write/);
-    await expect(p).rejects.toThrow(/finanzas/);
+    await expect(p).rejects.toThrow(/outside the current write grant|federated_write/);
+    // Upstream 0.60.847 no longer names the refused source in the message; the refusal code is the contract.
+    await expect(p).rejects.toMatchObject({ code: "permission_denied" });
   });
 
   test('no federatedWrite grant → only ctx.sourceId admitted', async () => {
@@ -94,7 +95,7 @@ describe('delete_page honors federated_write (delete tracks write)', () => {
     const ok = await delete_page.handler(ctx, { slug: 'wiki/x', source: 'campo' });
     expect(ok).toMatchObject({ dry_run: true, source: 'campo' });
     const bad = delete_page.handler(ctx, { slug: 'wiki/x', source: 'backoffice' });
-    await expect(bad).rejects.toThrow(/federated_write/);
+    await expect(bad).rejects.toThrow(/outside the current write grant|federated_write/);
   });
 });
 
@@ -112,6 +113,7 @@ describe('restore_page honors federated_write (symmetric with delete_page)', () 
   test('(c) source not in set → rejected', async () => {
     const p = restore_page.handler(directorioCtx(), { slug: 'wiki/x', source: 'finanzas' });
     await expect(p).rejects.toBeInstanceOf(OperationError);
-    await expect(p).rejects.toThrow(/finanzas/);
+    // Upstream 0.60.847 no longer names the refused source in the message; the refusal code is the contract.
+    await expect(p).rejects.toMatchObject({ code: "permission_denied" });
   });
 });

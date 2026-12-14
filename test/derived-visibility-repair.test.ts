@@ -23,6 +23,7 @@ import { derivedVisibilityCheck } from '../src/commands/doctor/checks/derived-vi
 import { runPhaseWithStoredPageFixtures } from './helpers/extract-atoms-page-fixtures.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { renamePageOntoSlug } from '../src/commands/sync/rename-collision.ts';
 import { testBackends } from './helpers/test-backends.ts';
 
 const backends = testBackends();
@@ -60,6 +61,12 @@ async function seed(engine: BrainEngine, slug: string, type: string, frontmatter
   const result = await importFromContent(engine, slug, serializeMarkdown(frontmatter, body, '', { type: type as never, title: slug, tags: [] }),
     { noEmbed: true, forceRechunk: true });
   expect(['imported', 'skipped']).toContain(result.status);
+  // Model the stable input edge that canonical atom extraction records.
+  if (type === 'atom' && typeof frontmatter.source_slug === 'string') {
+    await engine.executeRaw(`INSERT INTO derivation_inputs(derived_table,derived_id,input_table,input_id,source_id)
+      SELECT 'pages',a.id::text,'pages',p.id::text,'default' FROM pages a,pages p
+      WHERE a.source_id='default' AND p.source_id='default' AND a.slug=$1 AND p.slug=$2 ON CONFLICT DO NOTHING`, [slug, frontmatter.source_slug]);
+  }
 }
 
 const visibilityOf = async (engine: BrainEngine, slug: string) =>
@@ -136,10 +143,11 @@ describe('#5525 concepts take the strictest visibility of their inputs', () => {
   test('one private and one world input make a private concept; two world inputs a world concept; tighten-only on re-synthesis', async () => {
     for (const engine of engines) {
       await reset(engine);
-      await seed(engine, 'atoms/a1', 'atom', { visibility: 'world', concepts: ['concepts/mixed', 'concepts/open'] });
+      await seed(engine, 'notes/public-input', 'note', {});
+      await seed(engine, 'atoms/a1', 'atom', { visibility: 'world', source_slug: 'notes/public-input', concepts: ['concepts/mixed', 'concepts/open'] });
       await seed(engine, 'atoms/a2', 'atom', { visibility: 'private', concepts: ['concepts/mixed'] });
-      await seed(engine, 'atoms/a3', 'atom', { visibility: 'world', concepts: ['concepts/open', 'concepts/later'] });
-      await seed(engine, 'atoms/a4', 'atom', { visibility: 'world', concepts: ['concepts/later'] });
+      await seed(engine, 'atoms/a3', 'atom', { visibility: 'world', source_slug: 'notes/public-input', concepts: ['concepts/open', 'concepts/later'] });
+      await seed(engine, 'atoms/a4', 'atom', { visibility: 'world', source_slug: 'notes/public-input', concepts: ['concepts/later'] });
       await runPhaseSynthesizeConcepts(engine, { _chat: stubChat as never, sourceId: 'default' });
       expect(await visibilityOf(engine, 'concepts/mixed')).toBe('private');
       expect(await visibilityOf(engine, 'concepts/open')).toBe('world');
@@ -231,8 +239,8 @@ describe('#5525 a later private flip of an origin page reaches derived atoms and
       await reset(engine);
       await seed(engine, 'notes/origin', 'note', {});
       await seed(engine, 'atoms/from-origin', 'atom', { visibility: 'world', source_slug: 'notes/origin', concepts: ['concepts/flip'] });
-      await seed(engine, 'atoms/other', 'atom', { visibility: 'world', source_slug: 'notes/other', concepts: ['concepts/flip'] });
       await seed(engine, 'notes/other', 'note', {});
+      await seed(engine, 'atoms/other', 'atom', { visibility: 'world', source_slug: 'notes/other', concepts: ['concepts/flip'] });
       await runPhaseSynthesizeConcepts(engine, { _chat: stubChat as never, sourceId: 'default' });
       expect(await visibilityOf(engine, 'concepts/flip')).toBe('world');
       expect(await remoteSees(engine, 'atoms/from-origin')).toBe(true);
@@ -268,15 +276,19 @@ describe('#5525 tighten-only visibility backfill', () => {
       await seed(engine, 'atoms/over-private', 'atom', { visibility: 'private', source_slug: 'notes/world', managed_extraction: true });
       await seed(engine, 'atoms/unstamped-private', 'atom', { source_slug: 'notes/private' });
       await seed(engine, 'concepts/orphan', 'concept', { synthesized_by: 'synthesize_concepts-v0.41', visibility: 'world' });
-      expect(await remoteSees(engine, 'atoms/leaked-transcript')).toBe(true);
-      expect(await remoteSees(engine, 'atoms/leaked-gone-origin')).toBe(true);
+      // Read-time provenance containment applies before the visibility repair.
+      expect(await visibilityOf(engine, 'atoms/leaked-transcript')).toBe('world');
+      expect(await visibilityOf(engine, 'atoms/leaked-gone-origin')).toBe('world');
+      expect(await remoteSees(engine, 'atoms/leaked-transcript')).toBe(false);
+      expect(await remoteSees(engine, 'atoms/leaked-gone-origin')).toBe(false);
       expect(await remoteSees(engine, 'atoms/unstamped-world')).toBe(false);
       expect((await derivedVisibilityCheck(engine)).details).toMatchObject({ unstamped_atoms: 2, looser_atoms: 2, count: 'exact' });
       await withEnv({ GBRAIN_HOME: home }, async () => {
         const scope = await resolveRepairScope(engine);
         const preview = await runRepair(ctx(engine, false), visibilityRepair, scope, { apply: false });
         expect(preview.affected).toBe(4);
-        expect(preview.residuals).toEqual({ atoms_origin_gone_to_private: 1, concepts_without_lineage: 1 });
+        expect(preview.residuals).toEqual({ atoms_origin_gone_to_private: 1, concepts_without_lineage: 1, events_origin_gone: 0,
+          world_facts_remotely_readable: 0 });
         expect(await visibilityOf(engine, 'atoms/unstamped-world')).toBeNull();
         const applied = await runRepair(ctx(engine, false), visibilityRepair, scope, { apply: true });
         expect(applied).toMatchObject({ applied: 4, complete: true });
@@ -293,6 +305,55 @@ describe('#5525 tighten-only visibility backfill', () => {
       expect(await remoteSees(engine, 'atoms/leaked-gone-origin')).toBe(false);
       expect(await remoteSees(engine, 'atoms/unstamped-world')).toBe(true);
       expect((await derivedVisibilityCheck(engine)).status).toBe('ok');
+    }
+  }, 120_000);
+
+  test('an unstamped synthesized concept with no recoverable lineage is stamped private, so the doctor warning clears (#8848)', async () => {
+    for (const engine of engines) {
+      await reset(engine);
+      await seed(engine, 'concepts/unstamped-orphan', 'concept', { synthesized_by: 'synthesize_concepts-v0.41' });
+      await seed(engine, 'concepts/world-orphan', 'concept', { synthesized_by: 'synthesize_concepts-v0.41', visibility: 'world' });
+      expect(await remoteSees(engine, 'concepts/unstamped-orphan')).toBe(false);
+      expect(await derivedVisibilityCheck(engine)).toMatchObject({ status: 'warn', details: { unstamped_concepts: 1 } });
+      await withEnv({ GBRAIN_HOME: home }, async () => {
+        const scope = await resolveRepairScope(engine);
+        const preview = await runRepair(ctx(engine, false), visibilityRepair, scope, { apply: false });
+        expect(preview.affected).toBe(1);
+        expect(preview.residuals).toMatchObject({ concepts_without_lineage: 2 });
+        expect(await runRepair(ctx(engine, false), visibilityRepair, scope, { apply: true })).toMatchObject({ applied: 1, complete: true });
+        expect(await runRepair(ctx(engine, false), visibilityRepair, scope, { apply: true })).toMatchObject({ affected: 0, applied: 0, complete: true });
+      });
+      expect(await visibilityOf(engine, 'concepts/unstamped-orphan')).toBe('private');
+      expect(await visibilityOf(engine, 'concepts/world-orphan')).toBe('world');
+      expect(await remoteSees(engine, 'concepts/unstamped-orphan')).toBe(false);
+      expect((await derivedVisibilityCheck(engine)).status).toBe('ok');
+    }
+  }, 120_000);
+});
+
+describe('GST-2687 the backfill follows an atom origin a rename moved under a dropped alias', () => {
+  test('repair previews the moved-origin atoms and concept doctor reports and stamps them private, never world', async () => {
+    for (const engine of engines) {
+      await reset(engine);
+      await engine.executeRaw("DELETE FROM slug_aliases"); await engine.executeRaw("DELETE FROM slug_rename_history");
+      await seed(engine, 'notes/secret', 'note', { visibility: 'private' });
+      await seed(engine, 'notes/other', 'note', { visibility: 'world' });
+      await seed(engine, 'atoms/moved-world', 'atom', { visibility: 'world', source_slug: 'notes/secret' });
+      await seed(engine, 'atoms/moved-unstamped', 'atom', { source_slug: 'notes/secret' });
+      await seed(engine, 'concepts/moved', 'concept', { synthesized_by: 'synthesize_concepts-v0.41' });
+      await engine.addLink('concepts/moved', 'atoms/moved-unstamped', 'input', 'synthesized_from', 'concept-provenance', undefined, undefined, { fromSourceId: 'default', toSourceId: 'default' });
+      expect(await renamePageOntoSlug(engine, { sourceId: 'default', oldSlug: 'notes/secret', newSlug: 'archive/secret', to: 'archive/secret.md' })).toBe('renamed');
+      expect(await renamePageOntoSlug(engine, { sourceId: 'default', oldSlug: 'notes/other', newSlug: 'notes/secret', to: 'notes/secret.md' })).toBe('renamed');
+      expect((await derivedVisibilityCheck(engine)).details).toMatchObject({ unstamped_atoms: 1, unstamped_concepts: 1, looser_atoms: 1 });
+      await withEnv({ GBRAIN_HOME: home }, async () => {
+        const scope = await resolveRepairScope(engine);
+        const preview = await runRepair(ctx(engine, false), visibilityRepair, scope, { apply: false });
+        expect(preview.affected).toBe(3);
+        expect(await runRepair(ctx(engine, false), visibilityRepair, scope, { apply: true })).toMatchObject({ applied: 3, complete: true });
+      });
+      expect({ world: await visibilityOf(engine, 'atoms/moved-world'), unstamped: await visibilityOf(engine, 'atoms/moved-unstamped'), concept: await visibilityOf(engine, 'concepts/moved') })
+        .toEqual({ world: 'private', unstamped: 'private', concept: 'private' });
+      expect((await derivedVisibilityCheck(engine)).details).toMatchObject({ unstamped_atoms: 0, unstamped_concepts: 0, looser_atoms: 0, looser_concepts: 0 });
     }
   }, 120_000);
 });

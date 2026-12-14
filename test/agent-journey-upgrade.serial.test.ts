@@ -184,16 +184,35 @@ describe('(1) existing scripts after the upgrade', () => {
     const assets = (backup.json as { assets: Array<Record<string, unknown>> }).assets;
     expect(assets.length).toBeGreaterThan(0);
     for (const asset of assets) expect('fix_argv' in asset).toBe(true);
+    // GST-6435: genuine nonexistent slug omits dead --include-deleted retry while keeping legacy error + suggestion keys.
     const err = (await run(h, ['call', 'get_page', JSON.stringify({ slug: 'no-such-page' })])).json as Record<string, any>;
     expect(err).toMatchObject({ error: 'page_not_found', code: 'page_not_found' });
     expect(typeof err.suggestion).toBe('string');
-    expect(err.fix?.argv).toEqual(['gbrain', 'get', 'no-such-page', '--include-deleted', '--brain', 'host', '--source', 'default']);
+    expect(err.fix).toBeUndefined();
+    // Seeded soft-deleted page still emits the legacy pinned --include-deleted fix.argv.
+    const seeded = await run(h, ['call', 'put_page', JSON.stringify({ slug: 'tombstone-legacy', content: '---\ntype: note\ntitle: Tombstone Legacy\n---\n\nDeleted note.' })]);
+    expect(seeded.exitCode, seeded.stderr).toBe(0);
+    const rev = (seeded.json as Record<string, any>).revision;
+    const deleted = await run(h, ['call', 'delete_page', JSON.stringify({ slug: 'tombstone-legacy', expected_revision: rev })]);
+    expect(deleted.exitCode, deleted.stderr).toBe(0);
+    const delErr = (await run(h, ['call', 'get_page', JSON.stringify({ slug: 'tombstone-legacy' })])).json as Record<string, any>;
+    expect(delErr).toMatchObject({ error: 'page_not_found', code: 'page_not_found' });
+    expect(delErr.fix?.argv).toEqual(['gbrain', 'get', 'tombstone-legacy', '--include-deleted', '--brain', 'host', '--source', 'default']);
   }, 120_000);
 });
 
 describe('(2) scheduled jobs: cron and autopilot invocations, non-TTY', () => {
   let h: DoctorHome;
-  beforeAll(async () => { h = await upgradedBrain('upgrade-cron'); }, 180_000);
+  beforeAll(async () => {
+    h = await upgradedBrain('upgrade-cron');
+    const engine = new PGLiteEngine();
+    await engine.connect({ engine: 'pglite', database_path: join(h.home, '.gbrain', 'brain.pglite') });
+    try {
+      await engine.executeRaw('UPDATE pages SET links_extracted_at = NULL');
+    } finally {
+      await engine.disconnect();
+    }
+  }, 180_000);
 
   test('the one listed flip: doctor --remediate with runnable work now stops for consent (exit 3, nothing submitted)', async () => {
     const table = changelogSection('### Behavior changes for scripts and agents');
@@ -279,14 +298,24 @@ describe('(3) harness configs registered before the upgrade', () => {
     return check;
   }
 
+  /** The registration still answers; the only warning is the brain-first block an older install never wrote, and its fix clears it. */
+  async function expectWiredThenBlockFixed(harness: 'claude-code' | 'codex') {
+    const before = harnessCheck(await run(h, ['doctor', '--only', 'harness_wiring', '--json']));
+    expect(before, JSON.stringify(before)).toMatchObject({ status: 'warn', details: { harness, reason: 'wired_running', smoke: 'smoke_passed', instructions: expect.arrayContaining([expect.objectContaining({ harness, state: 'missing' })]) }, fix: { argv: ['gbrain', 'setup', harness, '--instructions-only'] } });
+    const fixed = await run(h, ['setup', harness, '--instructions-only', '--json']);
+    expect(fixed.exitCode, fixed.stderr).toBe(0);
+    const after = harnessCheck(await run(h, ['doctor', '--only', 'harness_wiring', '--json']));
+    // The block is fixed; a registration written before the launcher (#8426) still starts serve in the session's directory, so doctor hands it to the user.
+    expect(after, JSON.stringify(after)).toMatchObject({ status: 'warn', details: { harness, reason: 'wired_running', smoke: 'smoke_passed', code: 'hook_session_cwd', hook_launcher: { harness, lane: 'mcp', reason: 'session_cwd', owner: 'none' }, instructions: expect.arrayContaining([expect.objectContaining({ harness, state: 'current' })]) }, fix: { actor: 'user' } });
+  }
+
   test('a pre-surface Claude Code registration (`serve`, no --surface) keeps the full catalog and recalls', async () => {
     clear();
     const regEnv = { GBRAIN_HOME: h.home, GBRAIN_SKIP_STARTUP_HOOKS: '1' };
     writeFileSync(join(h.home, '.claude.json'), JSON.stringify({ mcpServers: { gbrain: { type: 'stdio', command: process.execPath, args: ['--no-env-file', CLI, 'serve'], env: regEnv } } }));
     const tools = await registeredRecall(process.execPath, ['--no-env-file', CLI, 'serve'], regEnv);
     expect(tools).toContain('search');
-    const check = harnessCheck(await run(h, ['doctor', '--only', 'harness_wiring', '--json']));
-    expect(check).toMatchObject({ status: 'ok', details: { harness: 'claude-code', reason: 'wired_running', smoke: 'smoke_passed' } });
+    await expectWiredThenBlockFixed('claude-code');
   }, 120_000);
 
   test('a Codex config.toml registration keeps working and doctor reports it', async () => {
@@ -298,8 +327,7 @@ describe('(3) harness configs registered before the upgrade', () => {
       `env = { GBRAIN_HOME = ${JSON.stringify(h.home)}, GBRAIN_SKIP_STARTUP_HOOKS = "1" }`, '',
     ].join('\n'));
     await registeredRecall(process.execPath, ['--no-env-file', CLI, 'serve', '--surface', 'verbs'], { GBRAIN_HOME: h.home, GBRAIN_SKIP_STARTUP_HOOKS: '1' });
-    const check = harnessCheck(await run(h, ['doctor', '--only', 'harness_wiring', '--json']));
-    expect(check, JSON.stringify(check)).toMatchObject({ status: 'ok', details: { harness: 'codex', reason: 'wired_running', smoke: 'smoke_passed' } });
+    await expectWiredThenBlockFixed('codex');
   }, 120_000);
 
   test('a bare `gbrain serve` registration still answers on a PATH that has gbrain; doctor flags it with the rewire fix', async () => {

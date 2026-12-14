@@ -43,7 +43,10 @@
  *    double-DELETE.
  */
 
-const CLEANUP_DEADLINE_MS = 3_000;
+import { noteInterrupted } from './read-heartbeat.ts';
+import { noteJsonReaderClosedPipe } from './json-document-delegation.ts';
+
+export const CLEANUP_DEADLINE_MS = 3_000;
 
 interface CleanupEntry {
   name: string;
@@ -55,7 +58,7 @@ const registry = new Map<symbol, CleanupEntry>();
  *  recent registration wins; while one is registered, termination signals
  *  and a broken stdout/stderr pipe go to it instead of the generic
  *  cleanup-then-exit pass. */
-const signalOwners: Array<{ key: symbol; onSignal: (signal: NodeJS.Signals) => void }> = [];
+const signalOwners: Array<{ key: symbol; onSignal: (signal: NodeJS.Signals) => void; signals?: readonly NodeJS.Signals[] }> = [];
 let installed = false;
 let cleanupPass: Promise<void> | null = null;
 /** Refs to every listener attached by installSignalHandlers, keyed by
@@ -110,20 +113,26 @@ export function abortOnCleanupPass(name: string): { signal: AbortSignal; release
  * then calls `triggerCleanupAndExit` (or exits) itself. Repeated signals are
  * forwarded again, so `onSignal` must be idempotent. Crashes
  * (uncaughtException / unhandledRejection) keep the generic path.
+ * GST-2869: `signals` narrows the claim; a signal it leaves out (a broken pipe for `gbrain sync`) takes the generic path.
  *
  * Returns a deregister handle (idempotent).
  */
-export function registerSignalOwner(name: string, onSignal: (signal: NodeJS.Signals) => void): () => void {
+export function registerSignalOwner(name: string, onSignal: (signal: NodeJS.Signals) => void, signals?: readonly NodeJS.Signals[]): () => void {
   const key = Symbol(name);
-  signalOwners.push({ key, onSignal });
+  signalOwners.push({ key, onSignal, ...(signals ? { signals } : {}) });
   return () => {
     const i = signalOwners.findIndex((o) => o.key === key);
     if (i >= 0) signalOwners.splice(i, 1);
   };
 }
 
+/** Whether a command already claimed the termination signals (`registerSignalOwner`). */
+export function hasSignalOwner(): boolean {
+  return signalOwners.length > 0;
+}
+
 function forwardToSignalOwner(signal: NodeJS.Signals): boolean {
-  const owner = signalOwners[signalOwners.length - 1];
+  const owner = signalOwners.findLast(o => !o.signals || o.signals.includes(signal));
   if (!owner) return false;
   try { owner.onSignal(signal); }
   catch (err) {
@@ -152,13 +161,24 @@ export async function triggerCleanupAndExit(code: number): Promise<void> {
   process.exit(code);
 }
 
+/**
+ * Run every registered cleanup callback (DB lock release, checkpoint flush, child
+ * abort) bounded by CLEANUP_DEADLINE_MS without exiting. Used by signal owners
+ * (e.g. stdio `gbrain serve`) right before `engine.disconnect()`.
+ */
+export function drainRegisteredCleanups(): Promise<void> {
+  const entries = Array.from(registry.entries());
+  if (entries.length === 0) return Promise.resolve();
+  for (const [key] of entries) registry.delete(key);
+  return runCleanupEntries(entries.map(([, e]) => e));
+}
+
 function runCleanupPass(): Promise<void> {
-  cleanupPass ??= runCleanupCallbacks();
+  cleanupPass ??= runCleanupEntries(Array.from(registry.values()));
   return cleanupPass;
 }
 
-async function runCleanupCallbacks(): Promise<void> {
-  const entries = Array.from(registry.values());
+async function runCleanupEntries(entries: CleanupEntry[]): Promise<void> {
   if (entries.length === 0) return;
 
   const deadline = new Promise<'deadline'>((resolve) => {
@@ -204,6 +224,9 @@ export function installSignalHandlers(opts: { keepServingOnLogEpipe?: boolean } 
 
   const handleSignal = (signal: NodeJS.Signals) => {
     if (forwardToSignalOwner(signal)) return;
+    // A slow read (sync status, doctor, ...) says it was cut off before cleanup runs, so a harness that follows its
+    // SIGTERM with SIGKILL still sees the note.
+    if (signal !== 'SIGPIPE') noteInterrupted(signal);
     void runCleanupPass().finally(() => {
       // Match GNU `kill` exit-code convention: 128 + signal number for
       // signal-terminated processes. The actual integer doesn't matter
@@ -245,6 +268,7 @@ export function installSignalHandlers(opts: { keepServingOnLogEpipe?: boolean } 
   attach(process.stdout, 'error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EPIPE' && !keepServing) {
       if (forwardToSignalOwner('SIGPIPE')) return;
+      noteJsonReaderClosedPipe();
       void triggerCleanupAndExit(0);
     }
   });
@@ -253,6 +277,7 @@ export function installSignalHandlers(opts: { keepServingOnLogEpipe?: boolean } 
   attach(process.stderr, 'error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EPIPE' && !keepServing) {
       if (forwardToSignalOwner('SIGPIPE')) return;
+      noteJsonReaderClosedPipe();
       // No stderr means no useful logs on the way out; still cleanup.
       void triggerCleanupAndExit(0);
     }

@@ -135,6 +135,20 @@ export interface MarkdownCodeMap {
 }
 
 export function scanMarkdownCode(markdown: string): MarkdownCodeMap {
+  const { fenced, unclosedAt, mispaired, hasCR } = walkMarkdownCode(markdown);
+  return { body: markdown, fenced: mispaired || unclosedAt !== -1 ? [] : fenced, unclosedAt, hasCR, line: null };
+}
+
+/**
+ * Whether scanMarkdownCode trusts this body's fenced blocks: every opener
+ * closes and no block holds a line that could open a block as long as its own.
+ */
+export function markdownFenceTrusted(markdown: string): boolean {
+  const { unclosedAt, mispaired } = walkMarkdownCode(markdown);
+  return unclosedAt === -1 && !mispaired;
+}
+
+function walkMarkdownCode(markdown: string): { fenced: Array<[number, number]>; unclosedAt: number; mispaired: boolean; hasCR: boolean } {
   const fenced: Array<[number, number]> = [];
   const len = markdown.length;
   const hasCR = markdown.includes('\r');
@@ -167,11 +181,11 @@ export function scanMarkdownCode(markdown: string): MarkdownCodeMap {
       }
       // Unclosed: this is the block every fence writer must stay above. No
       // block is trusted any more, so there is nothing left to pair.
-      return { body: markdown, fenced: [], unclosedAt: start, hasCR, line: null };
+      return { fenced, unclosedAt: start, mispaired, hasCR };
     }
     start = next;
   }
-  return { body: markdown, fenced: mispaired ? [] : fenced, unclosedAt: -1, hasCR, line: null };
+  return { fenced, unclosedAt: -1, mispaired, hasCR };
 }
 
 /**
@@ -245,7 +259,7 @@ function fenceRunStart(s: string, start: number, end: number): number {
 }
 
 /** The opener run (e.g. "```") when the line opens a fenced code block. */
-function fenceOpenerAt(s: string, start: number, end: number): string | null {
+export function fenceOpenerAt(s: string, start: number, end: number): string | null {
   const p = fenceRunStart(s, start, end);
   if (p === -1) return null;
   const c = s[p]!;
@@ -264,7 +278,7 @@ function opensFenceAsLong(s: string, start: number, end: number, opener: string)
   return !!inner && inner[0] === opener[0] && inner.length >= opener.length;
 }
 
-function closesFence(s: string, start: number, end: number, opener: string): boolean {
+export function closesFence(s: string, start: number, end: number, opener: string): boolean {
   const p = fenceRunStart(s, start, end);
   if (p === -1 || s[p] !== opener[0]) return false;
   let q = p;
@@ -272,6 +286,19 @@ function closesFence(s: string, start: number, end: number, opener: string): boo
   if (q - p < opener.length) return false;
   for (let k = q; k < end; k++) if (s[k] !== ' ' && s[k] !== '\t') return false;
   return true;
+}
+
+/**
+ * Advance CommonMark code-fence state across one line (no trailing `\n`; optional `\r` stripped):
+ * returns the next open fence run (`null` when outside) and whether this line opened or closed a fence.
+ */
+export function stepCodeFence(line: string, open: string | null): { open: string | null; isFenceLine: boolean } {
+  const end = line.endsWith('\r') ? line.length - 1 : line.length;
+  if (open !== null) {
+    return closesFence(line, 0, end, open) ? { open: null, isFenceLine: true } : { open, isFenceLine: false };
+  }
+  const opened = fenceOpenerAt(line, 0, end);
+  return opened !== null ? { open: opened, isFenceLine: true } : { open: null, isFenceLine: false };
 }
 
 function pushInlineCodeRanges(s: string, start: number, end: number, out: Array<[number, number]>): void {
@@ -298,6 +325,13 @@ function pushInlineCodeRanges(s: string, start: number, end: number, out: Array<
     out.push([k, close + len]);
     k = close + len;
   }
+}
+
+/** Same-line inline code spans of one line (no line terminator), as `inlineCodeEndAt` computes them. */
+export function inlineCodeSpans(line: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  if (line.includes('`')) pushInlineCodeRanges(line, 0, line.length, spans);
+  return spans;
 }
 
 function insideRange(ranges: Array<[number, number]>, at: number): number {
@@ -333,6 +367,22 @@ export function indexOfOutsideCode(
     if (at === -1) return -1;
   }
   return at;
+}
+
+/** How many times `needle` occurs in `body` outside markdown code: the count the fence readers see (indexOfOutsideCode). */
+export function countOutsideCode(body: string, needle: string, code?: MarkdownCodeMap): number {
+  let n = 0;
+  if (!body.includes(needle)) return n;
+  code ??= scanMarkdownCode(body);
+  for (let at = indexOfOutsideCode(body, needle, 0, code); at !== -1; at = indexOfOutsideCode(body, needle, at + needle.length, code)) n++;
+  return n;
+}
+
+export function repeatsOutsideCode(body: string, marker: string, code?: MarkdownCodeMap): boolean {
+  if (!body.includes(marker)) return false;
+  code ??= scanMarkdownCode(body);
+  const first = indexOfOutsideCode(body, marker, 0, code);
+  return first !== -1 && indexOfOutsideCode(body, marker, first + marker.length, code) !== -1;
 }
 
 /**
@@ -385,10 +435,10 @@ export function findLineOutsideFencedCode(
   return walk.opener || walk.mispaired ? firstQuoted : firstOutside;
 }
 
-interface FenceWalk { opener: string | null; mispaired: boolean }
+export interface FenceWalk { opener: string | null; mispaired: boolean }
 
 /** Advance the fence pairing by one line (a trailing CR is its line ending). */
-function stepFenceWalk(walk: FenceWalk, line: string): void {
+export function stepFenceWalk(walk: FenceWalk, line: string): void {
   // A fence line starts with indent, ` or ~; every other line is prose to it.
   const c0 = line.charCodeAt(0);
   if (c0 !== 32 && c0 !== 96 && c0 !== 126) return;
@@ -412,9 +462,10 @@ export function locateOutsideCode(
   body: string,
   begin: string,
   end: string,
+  code?: MarkdownCodeMap,
 ): { beginIdx: number; endIdx: number } {
   if (!body.includes(begin) && !body.includes(end)) return { beginIdx: -1, endIdx: -1 };
-  const code = scanMarkdownCode(body);
+  code ??= scanMarkdownCode(body);
   const beginIdx = indexOfOutsideCode(body, begin, 0, code);
   return { beginIdx, endIdx: indexOfOutsideCode(body, end, beginIdx + begin.length, code) };
 }

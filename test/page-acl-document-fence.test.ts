@@ -3,6 +3,11 @@ import { sealPageTextProjection } from '../src/core/page-state/projections.ts';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { DocumentVersionConflictError } from '../src/core/engine.ts';
+import { publishMutation } from '../src/core/persistence/coordinator.ts';
+import { localHostId } from '../src/core/persistence/identity.ts';
+import { admitWrite, claimNextWrite, reclaimReleasedWrite } from '../src/core/persistence/journal.ts';
+import { preparePageAdmission } from '../src/core/persistence/page-mutations.ts';
+import { preparePageMutation } from '../src/core/persistence/page-prepare.ts';
 import type { PageInput } from '../src/core/types.ts';
 import {
   OperationError,
@@ -60,6 +65,7 @@ beforeEach(async () => {
     DELETE FROM page_aliases;
     DELETE FROM content_chunks;
     DELETE FROM pages;
+    DELETE FROM document_publication_fences;
   `);
 });
 
@@ -190,7 +196,8 @@ describe('page-level ACL is fail-closed on PGLite read surfaces', () => {
     const visible = await op('get_page').handler(remoteCtx(['user:alice']), {
       slug: 'docs/private',
     }) as any;
-    expect(visible.compiled_truth).toBe('historical private body');
+    // Upstream GST-687: a remote reader gets below-owner-tier text quoted; the body is still the page's own.
+    expect(visible.compiled_truth).toContain('historical private body');
 
     expect(await op('get_versions').handler(remoteCtx(['user:bob']), {
       slug: 'docs/private',
@@ -199,7 +206,7 @@ describe('page-level ACL is fail-closed on PGLite read surfaces', () => {
       slug: 'docs/private', include_body: true,
     }) as any[];
     expect(history).toHaveLength(1);
-    expect(history[0].compiled_truth).toBe('historical private body');
+    expect(history[0].compiled_truth).toContain('historical private body');
   });
 
   test('remote history applies the same Takes and Facts redaction as get_page', async () => {
@@ -397,6 +404,10 @@ test('same-body writes publish ACL and document changes with server-derived clie
 });
 
 
+// Value: protects=put_page returns committed page identity and exact document receipts on writes and no-op retries;
+// fails_when=normal or canonical no-op publication omits identity or returns a fabricated document receipt;
+// why_new=the existing version-fence test checked stored versions but not the consumer-facing receipt;
+// seam=none; no_claim=HTTP authentication, PostgreSQL parity, or production deployment.
 test('Platform document writes retain the complete version fence without a new revision parameter', async () => {
   const ctx=remoteCtx(['user:alice'],['versioned_document_write']);
   const slug='documents/platform-compatibility';
@@ -404,9 +415,18 @@ test('Platform document writes retain the complete version fence without a new r
     slug,content:`---\ntitle: Platform document\n---\n${body}`,allowed_subject_ids:['user:alice'],
     document_id:'platform-document',document_version_sequence:sequence,document_version_hash:hash,...extra,
   });
-  await write(1,'version one');
-  await write(2,'version two');
-  await write(2,'version two');
+  for (const [sequence,body] of [[1,'version one'],[2,'version two'],[2,'version two']] as const) {
+    const result=await write(sequence,body) as Record<string,unknown>;
+    expect(result.page_id).toBe((await engine.getPage(slug))?.id);
+    expect(result.receipt).toEqual({document_id:'platform-document',version_sequence:sequence,version_hash:String(sequence).repeat(64)});
+  }
+  const canonical=await op('get_page').handler(ctx,{slug,include_content:true}) as {content:string};
+  const replay=await op('put_page').handler(ctx,{slug,content:canonical.content,allowed_subject_ids:['user:alice'],
+    document_id:'platform-document',document_version_sequence:2,document_version_hash:'2'.repeat(64)}) as Record<string,unknown>;
+  expect(replay.noop).toBe(true);
+  expect(replay.chunk_skip_reason).toBe('write_skipped');
+  expect(replay.page_id).toBe((await engine.getPage(slug))?.id);
+  expect(replay.receipt).toEqual({document_id:'platform-document',version_sequence:2,version_hash:'2'.repeat(64)});
   expect((await engine.getPage(slug))?.document_version_sequence).toBe(2);
   await expect(write(1,'stale version')).rejects.toThrow();
   await expect(write(2,'conflicting same version','f'.repeat(64))).rejects.toThrow();
@@ -418,6 +438,16 @@ test('Platform document writes retain the complete version fence without a new r
   expect((await engine.getPage(slug))?.document_version_sequence).toBe(3);
   await engine.putPage('notes/ordinary-revision',{type:'note',title:'Ordinary',compiled_truth:'before'});
   await expect(op('put_page').handler(ctx,{slug:'notes/ordinary-revision',content:'after'})).rejects.toMatchObject({code:'revision_required'});
+  const ordinarySlug='notes/ordinary-receipt';
+  const ordinary=await op('put_page').handler(ctx,{slug:ordinarySlug,content:'An ordinary page without a document fence.'}) as Record<string,unknown>;
+  expect(ordinary.page_id).toBe((await engine.getPage(ordinarySlug))!.id);
+  expect(ordinary).not.toHaveProperty('receipt');
+  const ordinaryCanonical=await op('get_page').handler(ctx,{slug:ordinarySlug,include_content:true}) as {content:string;revision:string};
+  const ordinaryReplay=await op('put_page').handler(ctx,{slug:ordinarySlug,content:ordinaryCanonical.content,expected_revision:ordinaryCanonical.revision}) as Record<string,unknown>;
+  expect(ordinaryReplay.noop).toBe(true);
+  expect(ordinaryReplay.chunk_skip_reason).toBe('write_skipped');
+  expect(ordinaryReplay.page_id).toBe(ordinary.page_id);
+  expect(ordinaryReplay).not.toHaveProperty('receipt');
 });
 
 
@@ -439,4 +469,168 @@ test('evidence assembly and entity anchoring cannot expand hidden pages', async(
   expect(JSON.stringify(await anchored('user:bob'))).not.toContain('HIDDENANCHORSECRET');
   await engine.executeRaw("UPDATE pages SET acl_subject_ids=ARRAY['user:bob']::text[] WHERE id=$1",[hidden.id]);
   expect(JSON.stringify(await assembly('user:alice'))).not.toContain('HIDDENANCHORSECRET');
+});
+
+describe('document ACL generation fence', () => {
+  const slug = 'documents/acl-generation';
+  const allowed = ['user:alice', 'user:bob'];
+  const restricted = ['user:alice'];
+  const write = {
+    slug,
+    content: '---\ntitle: ACL fence\ntype: note\n---\nImmutable document body.',
+    document_id: 'acl-generation-document',
+    document_version_sequence: 1,
+    document_version_hash: '1'.repeat(64),
+  };
+
+  test('publishes revocation on the same content version and rejects late admission, collision and legacy replacement', async () => {
+    const ctx = remoteCtx(['user:alice'], ['versioned_document_write']);
+    const publish = (request_id: string, document_acl_generation?: number, allowed_subject_ids = allowed) =>
+      op('put_page').handler(ctx, { ...write, request_id, document_acl_generation, allowed_subject_ids });
+
+    await publish('generation-legacy-seed');
+    const original = (await engine.getPage(slug))!;
+    const initial = await publish('generation-initial', 0);
+    expect(await engine.getPage(slug, { aclSubjectIds: ['user:bob'] })).not.toBeNull();
+
+    const revoke = await publish('generation-revoke', 1, restricted);
+    expect(await engine.getPage(slug, { aclSubjectIds: ['user:bob'] })).toBeNull();
+
+    const conflict = { writeError: 'DOCUMENT_VERSION_CONFLICT' };
+    await expect(publish('generation-late', 0)).rejects.toMatchObject(conflict);
+    expect(initial).toMatchObject({ receipt: { acl_generation: 0 } });
+    expect(revoke).toMatchObject({ receipt: {
+      document_id: write.document_id, version_sequence: 1, version_hash: write.document_version_hash, acl_generation: 1,
+    } });
+    const current = (await engine.getPage(slug))!;
+    expect(current).toMatchObject({ id: original.id, content_hash: original.content_hash, document_acl_generation: 1 });
+    await expect(publish('generation-collision', 1)).rejects.toMatchObject(conflict);
+    await expect(publish('generation-legacy-noop', undefined, restricted)).rejects.toMatchObject(conflict);
+    const replay = await publish('generation-revoke', 1, restricted);
+    expect(replay).toMatchObject({
+      request_id: (revoke as { request_id: string }).request_id, receipt: { acl_generation: 1 },
+    });
+    await expect(publish('generation-equivalent', 1, restricted)).resolves.toMatchObject({
+      noop: true, receipt: { acl_generation: 1 },
+    });
+    expect(await engine.getPage(slug, { aclSubjectIds: ['user:bob'] })).toBeNull();
+  });
+
+  test.each([false, true])('a prepared no-op loses to an ACL revocation or physical page removal (removed=%s)', async removed => {
+    const ctx = remoteCtx(['user:alice'], ['versioned_document_write']);
+    const params = { ...write, document_acl_generation: 0, allowed_subject_ids: allowed };
+    await op('put_page').handler(ctx, { ...params, request_id: `generation-before-pending-${removed}` });
+
+    const pending = await preparePageAdmission(ctx, { operation: 'put_page', params: {
+      ...params, request_id: `generation-pending-noop-${removed}`,
+    } });
+    const accepted = await admitWrite(engine, pending.admission!);
+    const hostId = localHostId();
+    const claimed = (await claimNextWrite(engine, hostId))!;
+    expect(claimed.id).toBe(accepted.id);
+    const prepared = await preparePageMutation(engine, claimed, ctx.config);
+    expect(prepared.noop).toBe(true);
+
+    if (removed) {
+      await engine.deletePage(slug, { sourceId: 'default' });
+    } else {
+      const old = (await engine.getPage(slug))!;
+      const revoked = await engine.putPage(slug, { ...old, acl_subject_ids: restricted, document_acl_generation: 1 });
+      expect(revoked.knowledge_revision).toBe(old.knowledge_revision);
+    }
+
+    await expect(publishMutation(engine, claimed, prepared, hostId)).resolves.toMatchObject({
+      state: 'conflict', error_code: removed ? 'page_identity_changed' : 'DOCUMENT_VERSION_CONFLICT',
+    });
+    expect(await engine.getPage(slug, { aclSubjectIds: ['user:bob'] })).toBeNull();
+  });
+
+  test('retirement of an absent page fences a previously admitted creation', async () => {
+    const ctx = { ...remoteCtx([]), auth: undefined, remote: false };
+    const { content, ...fence } = write;
+    const publication = { ...fence, document_acl_generation: 0 };
+    const pending = await preparePageAdmission(ctx, { operation: 'put_page', params: {
+      ...publication, content, allowed_subject_ids: allowed, request_id: 'retirement-delayed-creation',
+    } });
+    const accepted = await admitWrite(engine, pending.admission!);
+    const claimed = (await claimNextWrite(engine, localHostId()))!;
+    expect(claimed.id).toBe(accepted.id);
+    const prepared = await preparePageMutation(engine, claimed, ctx.config);
+
+    const retirementParams = { ...publication, expected_absent: true, request_id: 'retirement-absent' };
+    await expect(op('delete_page').handler(remoteCtx(['user:alice'], ['versioned_document_write']), retirementParams))
+      .rejects.toMatchObject({ code: 'permission_denied' });
+    const retirement = await preparePageAdmission(ctx, { operation: 'delete_page', params: retirementParams });
+    const retireAccepted = await admitWrite(engine, retirement.admission!);
+    const retireClaimed = (await reclaimReleasedWrite(engine, retireAccepted.id))!;
+    const retirePrepared = await preparePageMutation(engine, retireClaimed, ctx.config);
+    const host = localHostId();
+    await expect(publishMutation(engine, retireClaimed, retirePrepared, host)).resolves.toMatchObject({
+      state: 'committed', outcome: { status: 'document_retired', receipt: {
+        document_id: write.document_id, version_sequence: 1, version_hash: write.document_version_hash, acl_generation: 0,
+      } },
+    });
+    await expect(publishMutation(engine, claimed, prepared, host)).resolves.toMatchObject({
+      state: 'conflict', error_code: 'DOCUMENT_VERSION_CONFLICT',
+    });
+    expect(await engine.getPage(slug, { includeDeleted: true })).toBeNull();
+  });
+
+  test('retirement retries against an appearing page and the fence survives physical purge', async () => {
+    const ctx = { ...remoteCtx([]), auth: undefined, remote: false };
+    const { content, ...fence } = write;
+    const publication = { ...fence, document_acl_generation: 0 };
+    const put = { ...publication, content, allowed_subject_ids: allowed };
+    await op('put_page').handler(ctx, { ...put, request_id: 'retirement-page-appears' });
+
+    await expect(op('delete_page').handler(ctx, { ...publication, expected_absent: true, request_id: 'retirement-stale-absence' }))
+      .rejects.toMatchObject({ writeError: 'revision_conflict' });
+    expect(await engine.getPage(slug, { aclSubjectIds: ['user:bob'] })).not.toBeNull();
+
+    const revision = (await engine.readPageSnapshot(slug))!.revision;
+    const retire = { ...publication, expected_revision: revision, request_id: 'retirement-current-revision' };
+    const receipt = await op('delete_page').handler(ctx, retire);
+    expect(receipt).toMatchObject({ status: 'document_retired', receipt: { acl_generation: 0 } });
+    expect(await engine.getPage(slug)).toBeNull();
+
+    await engine.deletePage(slug, { sourceId: 'default' });
+    await expect(op('delete_page').handler(ctx, retire)).resolves.toMatchObject({
+      status: 'document_retired', receipt: { acl_generation: 0 },
+    });
+    await expect(op('put_page').handler(ctx, { ...put, request_id: 'retirement-stale-after-purge' }))
+      .rejects.toMatchObject({ writeError: 'DOCUMENT_VERSION_CONFLICT' });
+    expect(await engine.getPage(slug)).toBeNull();
+  });
+
+  test('rolls back generation with its ACL and keeps retirement closed to delayed same-version writes', async () => {
+    const page = {
+      ...basePage('ACL fence', 'Immutable document body.'),
+      document_id: write.document_id,
+      document_version_sequence: 1,
+      document_version_hash: write.document_version_hash,
+      document_acl_generation: 0,
+      acl_subject_ids: allowed,
+    };
+    await engine.putPage(slug, page);
+    await expect(engine.transaction(async tx => {
+      await tx.putPage(slug, { ...page, document_acl_generation: 1, acl_subject_ids: restricted });
+      throw new Error('fixture rollback');
+    })).rejects.toThrow('fixture rollback');
+    expect(await engine.getPage(slug, { aclSubjectIds: ['user:bob'] })).toMatchObject({ document_acl_generation: 0 });
+    await expect(engine.putPage(slug, page)).resolves.toMatchObject({ document_acl_generation: 0 });
+
+    await engine.softDeletePage(slug, { sourceId: 'default' });
+    for (const generation of [undefined, 0, 1]) {
+      await expect(engine.putPage(slug, { ...page, document_acl_generation: generation }))
+        .rejects.toBeInstanceOf(DocumentVersionConflictError);
+    }
+    expect(await engine.getPage(slug)).toBeNull();
+
+    const nextVersion = { ...page, document_version_sequence: 2, document_version_hash: '2'.repeat(64) };
+    await expect(engine.putPage(slug, { ...nextVersion, document_acl_generation: undefined }))
+      .rejects.toBeInstanceOf(DocumentVersionConflictError);
+    await expect(engine.putPage(slug, nextVersion)).resolves.toMatchObject({ document_version_sequence: 2, document_acl_generation: 0 });
+    await expect(engine.putPage(slug, { ...page, document_acl_generation: 999 }))
+      .rejects.toBeInstanceOf(DocumentVersionConflictError);
+  });
 });

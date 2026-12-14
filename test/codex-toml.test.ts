@@ -10,6 +10,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import * as codexToml from '../src/core/bootstrap/codex-toml.ts';
 import {
   detectForeignCodexServer,
   removeCodexHttpServerBlock,
@@ -19,6 +20,8 @@ import {
 } from '../src/core/bootstrap/codex-toml.ts';
 import { CODEX_TOML_BLOCK_BEGIN, CODEX_TOML_BLOCK_END } from '../src/core/bootstrap/host-specs.ts';
 
+// Read through the namespace so a tree without it reports the missing behaviour, not an import error.
+const codexToolsOutsideBlock = (text: string, name: string): string[] => (codexToml as Record<string, any>).codexToolsOutsideBlock(text, name);
 const BLOCK = { name: 'gbrain', url: 'http://127.0.0.1:3131/mcp', bearerToken: 'gbrain_deadbeef' };
 
 function tmpConfig(): string {
@@ -173,6 +176,38 @@ describe('writeCodexHttpServerBlock', () => {
   });
 });
 
+describe('Codex tool settings (#6799)', () => {
+  const approval = '[mcp_servers.gbrain.tools.search]\napproval_mode = "approve"\n';
+  const parsedEntry = (path: string) => (Bun.TOML.parse(readFileSync(path, 'utf8')) as any).mcp_servers.gbrain;
+
+  test('settings inside the block are carried through a rewrite', () => {
+    const path = tmpConfig();
+    writeCodexHttpServerBlock(path, BLOCK);
+    writeFileSync(path, readFileSync(path, 'utf8').replace(CODEX_TOML_BLOCK_END, `${approval}${CODEX_TOML_BLOCK_END}`));
+    writeCodexHttpServerBlock(path, { ...BLOCK, bearerToken: 'gbrain_rotated' });
+    const text = readFileSync(path, 'utf8');
+    expect(text.indexOf('[mcp_servers.gbrain.tools.search]')).toBeLessThan(text.indexOf(CODEX_TOML_BLOCK_END));
+    expect(parsedEntry(path)).toEqual({ url: BLOCK.url, http_headers: { Authorization: 'Bearer gbrain_rotated' }, tools: { search: { approval_mode: 'approve' } } });
+  });
+
+  test('a settings-only table outside the block is not a foreign server; one with server keys still is', () => {
+    const path = tmpConfig();
+    writeCodexHttpServerBlock(path, BLOCK);
+    writeFileSync(path, `${readFileSync(path, 'utf8')}\n${approval}`);
+    expect(detectForeignCodexServer(readFileSync(path, 'utf8'), 'gbrain')).toBe(false);
+    expect(codexToolsOutsideBlock(readFileSync(path, 'utf8'), 'gbrain')).toEqual(['search']);
+    writeCodexHttpServerBlock(path, { ...BLOCK, bearerToken: 'gbrain_rotated' });
+    expect(parsedEntry(path).tools).toEqual({ search: { approval_mode: 'approve' } });
+    expect(readFileSync(path, 'utf8').split('[mcp_servers.gbrain.tools.search]').length - 1).toBe(1);
+
+    const foreign = tmpConfig();
+    const text = `[mcp_servers.gbrain]\ncommand = "npx"\n${approval}`;
+    writeFileSync(foreign, text);
+    expect(detectForeignCodexServer(text, 'gbrain')).toBe(true);
+    expect(() => writeCodexHttpServerBlock(foreign, BLOCK)).toThrow(/already defined/);
+  });
+});
+
 describe('removeCodexHttpServerBlock', () => {
   test('removes exactly the block; foreign content byte-identical; .bak 0600', () => {
     const path = tmpConfig();
@@ -268,5 +303,157 @@ describe('renderCodexHttpServerBlock', () => {
     const path = tmpConfig();
     writeFileSync(path, `${renderCodexHttpServerBlock(BLOCK)}\n`);
     expect(() => writeCodexHttpServerBlock(path, BLOCK)).toThrow(/already defined/);
+  });
+});
+
+describe('replaceCodexTomlTable', () => {
+  test('swaps one table in a single write and leaves every other setting alone', () => {
+    const config = tmpConfig();
+    writeFileSync(config, 'model = "example"\n\n[mcp_servers.gbrain]\ncommand = "/opt/example/gbrain"\nargs = ["serve"]\n\n[mcp_servers.other]\ncommand = "/opt/example/other"\n');
+    expect(codexToml.replaceCodexTomlTable(config, ['mcp_servers', 'gbrain'], { command: '/opt/example/launcher', args: ['serve', '--surface', 'full'] }, 'gbrain setup (gbrain): owned')).toBe('replaced');
+    const text = readFileSync(config, 'utf8');
+    expect(text).toContain('model = "example"');
+    expect(text).toContain('[mcp_servers.other]\ncommand = "/opt/example/other"');
+    expect(text).toContain('[mcp_servers.gbrain]\ncommand = "/opt/example/launcher"');
+    expect(text).not.toContain('args = ["serve"]\n');
+  });
+
+  test('a table it cannot locate as one block leaves the file as it was', () => {
+    const config = tmpConfig();
+    const original = 'mcp_servers.gbrain.command = "/opt/example/gbrain"\n';
+    writeFileSync(config, original);
+    expect(codexToml.replaceCodexTomlTable(config, ['mcp_servers', 'gbrain'], { command: '/opt/example/launcher' })).toBe('unlocatable');
+    expect(readFileSync(config, 'utf8')).toBe(original);
+  });
+
+  test('preserveSubtables keeps [mcp_servers.gbrain.tools.*] and [mcp_servers.gbrain.env] verbatim across replace, remove, and syncSubtable', () => {
+    const config = tmpConfig();
+    writeFileSync(config, [
+      '# gbrain setup (gbrain): owned',
+      '[mcp_servers.gbrain]',
+      'command = "/opt/example/gbrain"',
+      'args = ["serve"]',
+      '',
+      '# user overrides',
+      '[mcp_servers.gbrain.env]',
+      'GBRAIN_HOME = "/opt/example/home"',
+      'CUSTOM_VAR = "keep"',
+      '',
+      '# gskills guard',
+      '[mcp_servers.gbrain.tools.put_page]',
+      'approval_mode = "prompt"',
+      '',
+    ].join('\n'));
+
+    const inspected = codexToml.inspectCodexTomlTable(config, ['mcp_servers', 'gbrain']);
+    expect(inspected.hasOwnHeader).toBe(true);
+    expect(inspected.subtables).toEqual({
+      env: { GBRAIN_HOME: '/opt/example/home', CUSTOM_VAR: 'keep' },
+      tools: { put_page: { approval_mode: 'prompt' } },
+    });
+
+    expect(codexToml.replaceCodexTomlTable(
+      config,
+      ['mcp_servers', 'gbrain'],
+      { command: '/opt/example/launcher', args: ['serve', '--surface', 'verbs'] },
+      'gbrain setup (gbrain): owned',
+      {
+        preserveSubtables: ['env', 'tools'],
+        syncSubtable: {
+          key: 'env',
+          managedKeys: new Set(['GBRAIN_HOME', 'GBRAIN_SOURCE', 'GBRAIN_BRAIN_ID']),
+          values: { GBRAIN_HOME: '/opt/example/home', GBRAIN_SOURCE: 'wiki' },
+        },
+      },
+    )).toBe('replaced');
+
+    const text = readFileSync(config, 'utf8');
+    expect(text).toContain('# user overrides\n[mcp_servers.gbrain.env]');
+    expect(text).toContain('CUSTOM_VAR = "keep"');
+    expect(text).toContain('# gskills guard\n[mcp_servers.gbrain.tools.put_page]\napproval_mode = "prompt"');
+    const parsed = Bun.TOML.parse(text) as any;
+    expect(parsed.mcp_servers.gbrain).toEqual({
+      command: '/opt/example/launcher',
+      args: ['serve', '--surface', 'verbs'],
+      env: { GBRAIN_HOME: '/opt/example/home', GBRAIN_SOURCE: 'wiki', CUSTOM_VAR: 'keep' },
+      tools: { put_page: { approval_mode: 'prompt' } },
+    });
+
+    expect(codexToml.removeCodexTomlTable(config, ['mcp_servers', 'gbrain'], {
+      preserveSubtables: ['env', 'tools'],
+      syncSubtable: {
+        key: 'env',
+        managedKeys: new Set(['GBRAIN_HOME', 'GBRAIN_SOURCE', 'GBRAIN_BRAIN_ID']),
+        values: {},
+        dropIfEmpty: true,
+      },
+    })).toBe('removed');
+    const afterRemove = Bun.TOML.parse(readFileSync(config, 'utf8')) as any;
+    expect(afterRemove.mcp_servers.gbrain).toEqual({
+      env: { CUSTOM_VAR: 'keep' },
+      tools: { put_page: { approval_mode: 'prompt' } },
+    });
+
+    // When [mcp_servers.gbrain.env] holds only managed keys, dropIfEmpty removes the empty header too.
+    const managedOnly = tmpConfig();
+    writeFileSync(managedOnly, [
+      '[mcp_servers.gbrain]',
+      'command = "/opt/example/launcher"',
+      'args = ["serve"]',
+      '',
+      '[mcp_servers.gbrain.env]',
+      'GBRAIN_HOME = "/opt/example/home"',
+      'GBRAIN_SOURCE = "wiki"',
+      '',
+    ].join('\n'));
+    expect(codexToml.removeCodexTomlTable(managedOnly, ['mcp_servers', 'gbrain'], {
+      preserveSubtables: ['env', 'tools'],
+      syncSubtable: {
+        key: 'env',
+        managedKeys: new Set(['GBRAIN_HOME', 'GBRAIN_SOURCE', 'GBRAIN_BRAIN_ID']),
+        values: {},
+        dropIfEmpty: true,
+      },
+    })).toBe('removed');
+    expect(readFileSync(managedOnly, 'utf8')).toBe('');
+
+    // Quoted/spaced headers and single-quoted keys are located and synced cleanly.
+    const quoted = tmpConfig();
+    writeFileSync(quoted, [
+      '[ mcp_servers."gbrain" ]',
+      'command = "/opt/example/launcher"',
+      'args = ["serve"]',
+      '',
+      '[ mcp_servers."gbrain".env ]',
+      `'GBRAIN_HOME' = "/opt/example/home"`,
+      'USER_VAR = "keep"',
+      '',
+    ].join('\n'));
+    expect(codexToml.replaceCodexTomlTable(
+      quoted,
+      ['mcp_servers', 'gbrain'],
+      { command: '/opt/example/launcher', args: ['serve', '--surface', 'verbs'] },
+      'gbrain setup (gbrain): owned',
+      {
+        preserveSubtables: ['env', 'tools'],
+        syncSubtable: {
+          key: 'env',
+          managedKeys: new Set(['GBRAIN_HOME', 'GBRAIN_SOURCE', 'GBRAIN_BRAIN_ID']),
+          values: { GBRAIN_HOME: '/opt/example/home', GBRAIN_SOURCE: 'wiki' },
+        },
+      },
+    )).toBe('replaced');
+    expect((Bun.TOML.parse(readFileSync(quoted, 'utf8')) as any).mcp_servers.gbrain.env).toEqual({
+      GBRAIN_HOME: '/opt/example/home',
+      GBRAIN_SOURCE: 'wiki',
+      USER_VAR: 'keep',
+    });
+
+    // Dotted-key subtable definition is NOT reported as appendable subtables (appending [mcp_servers.gbrain] would fail TOML parse).
+    const dotted = tmpConfig();
+    writeFileSync(dotted, 'mcp_servers.gbrain.tools.search.approval_mode = "prompt"\n');
+    const dottedInsp = codexToml.inspectCodexTomlTable(dotted, ['mcp_servers', 'gbrain']);
+    expect(dottedInsp.hasOwnHeader).toBe(false);
+    expect(dottedInsp.subtables).toBeUndefined();
   });
 });

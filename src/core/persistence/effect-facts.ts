@@ -1,5 +1,6 @@
 import type { BrainEngine } from '../engine.ts';
 import type { ParsedPage } from '../import-file.ts';
+import { factsAbsorbWriteKey } from '../facts/dead-absorb-retry.ts';
 import { isFactsBackstopEligible } from '../facts/eligibility.ts';
 import { isFactsExtractionEnabled } from '../facts/extract.ts';
 import { resolvePageWriteNotabilityFilter } from '../facts/notability-filter.ts';
@@ -9,10 +10,14 @@ import type { PageSnapshot } from '../page-state/types.ts';
 import { OperationError, opError } from '../ops/contract.ts';
 import { readFix } from '../ops/op-fix.ts';
 import { readManagedMode } from './managed-mode.ts';
+import { isConnectorIntentKind } from './connector-identity.ts';
+import { connectorFactsSession } from '../facts/retire.ts';
 import { authorizeStoredRequest, authorizeWrite } from './authority.ts';
 import { completeEffect } from './effect-journal.ts';
 import { guardEffectSource } from './effect-recovery.ts';
 import { derivedExtractionSkip } from './derived-extraction-gate.ts';
+import { isGuestWrite, skipsGuestNote } from '../guests/derived.ts';
+import { bodyUnread, isSegmentedPage } from '../page-body/page-shape.ts';
 import type { PersistenceEffect } from './effect-model.ts';
 import type { WriteRequest } from './model.ts';
 
@@ -61,7 +66,8 @@ async function extractionPendingForPage(engine: BrainEngine, pageId: number): Pr
 async function extractionCompletedForPage(engine: BrainEngine, pageId: number): Promise<boolean> {
   const [row] = await engine.executeRaw<{ done: boolean }>(
     `SELECT EXISTS (SELECT 1 FROM minion_jobs
-                     WHERE name = 'facts-absorb' AND status = 'completed' AND data->>'page_id' = $1) AS done`,
+                     WHERE name = 'facts-absorb' AND status = 'completed' AND data->>'page_id' = $1
+                       AND result->>'skipped' IS NULL) AS done`,
     [String(pageId)]);
   return row?.done === true;
 }
@@ -78,7 +84,8 @@ async function extractionCompletedForPage(engine: BrainEngine, pageId: number): 
  */
 async function bodyAlreadyOffered(engine: BrainEngine, slug: string, page: ParsedPage, before: PageSnapshot | null): Promise<boolean> {
   const live = before && !before.page.deleted_at ? before.page : null;
-  if (!live || live.compiled_truth !== page.compiled_truth) return false;
+  // A segmented prior body is not compared; the extraction's watermark finds nothing appended and calls no model.
+  if (!live || isSegmentedPage(live) || bodyUnread(page) || live.compiled_truth !== page.compiled_truth) return false;
   if (!isFactsBackstopEligible(slug, live).ok) return false;
   if (!(await extractionCompletedForPage(engine, live.id))) return false;
   return !(await extractionPendingForPage(engine, live.id));
@@ -91,6 +98,7 @@ async function bodyAlreadyOffered(engine: BrainEngine, slug: string, page: Parse
 export async function prepareFactsBackstop(engine: BrainEngine, row: WriteRequest, page: ParsedPage, before: PageSnapshot | null = null): Promise<FactsBackstopStatus> {
   const confined = derivedExtractionSkip(row.authority);
   if (confined) return { skipped: confined };
+  if (skipsGuestNote('facts_backstop', await isGuestWrite(engine, row.source_id, row.intent))) return { skipped: 'guest_source' };
   if (!(await isFactsExtractionEnabled(engine))) return { skipped: 'extraction_disabled' };
   const eligible = isFactsBackstopEligible(row.slug, page);
   if (!eligible.ok) return { skipped: eligible.reason };
@@ -144,11 +152,19 @@ export async function dispatchFactsBackstopEffect(engine: BrainEngine, effect: P
     if (skipped) { await completeEffect(tx, effect, { facts: 'skipped', reason: skipped }); return; }
     // #6231: the page-write filter in force when the effect dispatches; the job keeps it across retries.
     const notabilityFilter = await resolvePageWriteNotabilityFilter(tx);
+    // #9552: a connector page keeps the connector path's session (its facts are retired with the item) and its high-only filter.
+    const connector = isConnectorIntentKind(row!.intent?.kind);
     const job = await new MinionQueue(tx).add('facts-absorb', {
-      slug: effect.data.slug, sourceId: effect.source_id, source: 'mcp:put_page', notabilityFilter,
+      // #6333: a stable per-page session (mirrors sync's `sync:<slug>`) so a re-extraction feeds the same-page shadow counter.
+      slug: effect.data.slug, sourceId: effect.source_id, source: connector ? 'sync:import' : 'mcp:put_page',
+      sessionId: connector ? connectorFactsSession(effect.source_id, effect.data.slug!) : `put_page:${effect.data.slug}`,
+      notabilityFilter: connector ? 'high-only' : notabilityFilter,
       visibility: effect.data.visibility === 'world' ? 'world' : 'private',
       persistence_request_id: effect.request_id, page_id: effect.data.page_id, revision: effect.revision,
-    }, { queue: 'default', idempotency_key: `facts-absorb:write:${effect.request_id}`, max_attempts: 5, backoff_delay: 60_000 });
+      // A remote write's job runs as a remote caller (facts-absorb handler): the owner socket sends none of its writes. Set
+      // only to narrow, so a local write's job data stays as it was.
+      ...(row!.authority?.remote !== false ? { remote_write: true } : {}),
+    }, { queue: 'default', idempotency_key: factsAbsorbWriteKey(effect.request_id), max_attempts: 5, backoff_delay: 60_000 });
     await completeEffect(tx, effect, { facts: 'queued', job_id: job.id });
   });
 }

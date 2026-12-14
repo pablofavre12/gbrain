@@ -39,6 +39,7 @@ const REGISTRATIONS: Record<string, Kind> = {
   'src/core/ai/decide/injection.ts': 'cli-only',
   'src/core/ai/decide/intent.ts': 'cli-only',
   'src/core/ai/decide/recall-needed.ts': 'cli-only',
+  'src/core/access/read-log.ts': 'owns-queue',
   'src/core/ai/decide/runtime.ts': 'owns-queue',
   'src/core/ai/decide/store.ts': 'owns-queue',
   'src/core/context/volunteer-events.ts': 'owns-queue',
@@ -46,8 +47,10 @@ const REGISTRATIONS: Record<string, Kind> = {
   'src/core/facts/queue.ts': 'owns-queue',
   'src/core/feedback/record.ts': 'owns-queue',
   'src/core/last-retrieved.ts': 'owns-queue',
+  'src/core/persistence/sync-ghosts.ts': 'owns-queue',
   'src/core/search/hybrid.ts': 'owns-queue',
   'src/core/search/telemetry.ts': 'owns-queue',
+  'src/shadow/writer-observations.ts': 'owns-queue',
   'src/core/ai/gateway.ts': 'self',
   'src/core/backfill-registry.ts': 'self',
   'src/core/search/decide-stage.ts': 'self',
@@ -94,7 +97,9 @@ describe('load-time registries under per-op loading', () => {
   test('every op loaded alone misses only registrations that cannot be observed incomplete', async () => {
     const registering = new Set(Object.keys(REGISTRATIONS));
     const full = (await loadedModules("await import('./src/core/operations.ts');")).filter(f => registering.has(f));
-    const names = Object.keys(OPERATION_LOADERS);
+    const byLoader = new Map<unknown, string>();
+    for (const [name, [load]] of Object.entries(OPERATION_LOADERS)) if (!byLoader.has(load)) byLoader.set(load, name);
+    const names = [...byLoader.values()];
     const missing = new Map<string, Set<string>>();
     for (let i = 0; i < names.length; i += 8) {
       await Promise.all(names.slice(i, i + 8).map(async (name) => {
@@ -119,6 +124,6 @@ describe('load-time registries under per-op loading', () => {
     };
     const alone = probe('');
     expect(alone).toEqual(probe("await import('./src/core/operations.ts');"));
-    expect(alone).toEqual(['forget', 'lower_page', 'supersede_fact', 'supersede_take']);
+    expect(alone).toEqual(['confirm', 'forget', 'lower_page', 'supersede_fact', 'supersede_take']);
   });
 });

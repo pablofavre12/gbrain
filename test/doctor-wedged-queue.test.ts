@@ -13,6 +13,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { doctorSource } from './helpers/doctor-source.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { withQueueMembers } from './helpers/queue-engine-members.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import {
   computeOrphanedPrivateQueueCheck,
@@ -28,11 +29,11 @@ beforeAll(async () => {
   base = new PGLiteEngine();
   await base.connect({});
   await base.initSchema();
-  // computeWedgedQueueCheck only reads .kind + .executeRaw.
-  pgLike = {
+  // computeWedgedQueueCheck reads .kind and the queue-health members, which run their statements on .executeRaw.
+  pgLike = withQueueMembers({
     kind: 'postgres',
     executeRaw: base.executeRaw.bind(base),
-  } as unknown as BrainEngine;
+  }) as unknown as BrainEngine;
 });
 
 afterAll(async () => {
@@ -126,6 +127,23 @@ describe('issue #1801 fix #3 — computeWedgedQueueCheck', () => {
     expect(check.message).not.toContain('worker alive but not claiming work');
     expect(check.message).not.toContain('No worker subscribed');
     expect(check.details?.worker_registry_unreadable).toBe(true);
+    expect(check.details?.worker_registry_errno).toBe('Error');
+    expect(check.details?.worker_registry_path).toBeNull();
+  });
+
+  it('a remote caller never sees the registry path; the local caller does', async () => {
+    await seed('default', 'cycle', 'waiting');
+    await seed('default', 'cycle', 'completed', { updatedAtSql: "now() - interval '20 min'" });
+    const { WorkerRegistryUnreadableError } = await import('../src/core/minions/worker-registry.ts');
+    const readWorkers = () => { throw new WorkerRegistryUnreadableError('/home/alice-example/.gbrain/workers', 'EACCES', null); };
+    const remote = await computeWedgedQueueCheck(pgLike, { readWorkers, remote: true });
+    expect(remote.status).toBe('fail');
+    expect(JSON.stringify(remote)).not.toContain('/home/alice-example');
+    expect(remote.details).toMatchObject({ worker_registry_unreadable: true, worker_registry_errno: 'EACCES', worker_registry_path_redacted: true });
+    expect(remote.details).not.toHaveProperty('worker_registry_path');
+    const local = await computeWedgedQueueCheck(pgLike, { readWorkers });
+    expect(local.details?.worker_registry_path).toBe('/home/alice-example/.gbrain/workers');
+    expect(local.message).toContain('EACCES at /home/alice-example/.gbrain/workers');
   });
 
   it('mixed stuck + no-worker queues → both messages, details count each subset', async () => {
@@ -454,8 +472,8 @@ describe('orphaned private dream queues — classify cap, buckets, flagged-only 
 
   it('ok-path truncation honesty: 100 live + 1 never-classified is NOT a clean bill of health', async () => {
     // First 100 candidates classify 'live' (future lease + fresh updated_at);
-    // the 101st never gets classified. Status stays ok but the message and
-    // details must still surface the unclassified remainder.
+    // the 101st never gets classified. #7145: that is health unknown (warn),
+    // and the message and details still surface the unclassified remainder.
     await base.executeRaw(
       `INSERT INTO minion_jobs (submission_authority, name, queue, status, created_at, updated_at, private_queue_lease_until)
        SELECT '{"version":1,"kind":"application"}'::jsonb, 'subagent', 'dream-inline-live-' || i, 'waiting',
@@ -463,7 +481,8 @@ describe('orphaned private dream queues — classify cap, buckets, flagged-only 
          FROM generate_series(1, 101) AS i`,
     );
     const check = await computeOrphanedPrivateQueueCheck(pgLike);
-    expect(check.status).toBe('ok');
+    expect(check.status).toBe('warn');
+    expect(check.details).toMatchObject({ health: 'unknown', reason: 'bound', bound: 'rows', limit: 100 });
     expect(check.message).toContain('unclassified');
     expect((check.details as any).unclassified_candidates).toBe(1);
     expect((check.details as any).suppressed_by_live_lease).toBe(100);

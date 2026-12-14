@@ -19,9 +19,14 @@
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, unlinkSync, chmodSync, statSync } from 'fs';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
+import { exitCliError } from '../cli/cli-error.ts';
+import { autopilotNoRepoRefusal, autopilotPgliteRefusal } from './autopilot-refusals.ts';
+import { readGlobalMaintenanceVerdict } from '../core/minions/global-maintenance-stall.ts';
+import { readAutopilotStatusHeartbeat } from '../core/autopilot-heartbeat.ts';
 import { detectExecutionEnvironment } from '../core/execution-env.ts';
 import { join, dirname, isAbsolute, resolve as resolvePath } from 'path';
 import { execSync } from '../core/spawn.ts';
+import { defaultRelaunchDeps, relaunchAfterSwap, type RelaunchDeps } from './autopilot/relaunch.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { loadConfig, saveConfig, gbrainPath as gbrainHomePath } from '../core/config.ts';
 import {
@@ -32,6 +37,8 @@ import {
 import { OwnerProcessingState, readAutopilotProcessingStatus } from '../core/minions/processing-state.ts';
 import { VERSION } from '../version.ts';
 import {
+  AUTO_CHECK_INTERVAL_MS,
+  CRASH_ON_LAUNCH_REASON_PREFIX,
   canSelfUpdate,
   decideSelfUpgrade,
   gateOnTargetRuntime,
@@ -40,13 +47,18 @@ import {
   reconcileBreadcrumb,
   resolveQuietHoursWindow,
   resolveSelfUpgradeMode,
+  SWAP_RECEIPT_ENV,
+  SWAPPED_REASON,
 } from '../core/self-upgrade.ts';
+import { prepareSwapReceipt, settleAutopilotSwap } from '../core/self-upgrade-swap.ts';
+import { installAddonWithInstalledBinary } from './rust-addon-upgrade.ts';
 import { logSelfUpgrade } from '../core/audit/self-upgrade-audit.ts';
-import { BUN_FLOOR_EXIT_CODE, BUN_FLOOR_FIX, readHostBun } from '../core/bun-floor.ts';
+import { readHostBun } from '../core/bun-floor.ts';
 import { detectInstallMethod, readInstallTargetFloor } from './upgrade.ts';
 import { evaluateQuietHours } from '../core/minions/quiet-hours.ts';
 import { inspectLock } from '../core/db-lock.ts';
 import { relativeSourceLocalPathSkipWarning } from '../core/sources-load.ts';
+import { installRepoFallback } from './autopilot/install-repo.ts';
 // Path helpers live in a LEAF core module so other commands (gbrain migrate)
 // can read the daemon's state files without importing this one — a dynamic
 // import of a command module drags its whole flag surface into the importer's
@@ -355,7 +367,7 @@ export function reconcileSelfUpgradeAtBoot(): void {
       reason:
         transition === 'applied'
           ? 'running version is at or past the attempted version'
-          : 'crash-on-launch: running version is not at or past the attempted version (recorded known-bad)',
+          : `${CRASH_ON_LAUNCH_REASON_PREFIX} running version is not at or past the attempted version (recorded known-bad)`,
     });
     if (transition === 'applied') {
       console.log(`[autopilot] self-upgrade confirmed: attempted ${attempted}, now running ${VERSION}.`);
@@ -369,7 +381,7 @@ export function reconcileSelfUpgradeAtBoot(): void {
 
 /** Conservative idle: no cycle running AND (Postgres) no active/waiting jobs.
  * Any ambiguity / error → NOT idle (we'd rather skip an upgrade window). */
-async function computeAutopilotIdle(engine: BrainEngine, engineType: string): Promise<boolean> {
+export async function computeAutopilotIdle(engine: BrainEngine, engineType: string): Promise<boolean> {
   try {
     const cycle = await inspectLock(engine, 'gbrain-cycle');
     if (cycle) return false; // a cycle (sync/extract/embed/...) is running
@@ -387,19 +399,18 @@ async function computeAutopilotIdle(engine: BrainEngine, engineType: string): Pr
 }
 
 export function guardAutopilotEngine(engine: BrainEngine, state: OwnerProcessingState): BrainEngine {
-  const refuse = (): never => {
-    throw new Error('Autopilot processing is configuration-blocked; repair and restart the owner.');
-  };
+  const refuse = (): never => { throw new Error('Autopilot processing is configuration-blocked; repair and restart the owner.'); };
   return new Proxy(engine, {
     get(target, property) {
       const value = Reflect.get(target, property);
       if (typeof value !== 'function') return value;
       return (...args: unknown[]) => {
         if (property !== 'disconnect' && state.blocked) refuse();
-        if (property === 'transaction' || property === 'transactionDirect') {
+        if (property === 'transaction' || property === 'transactionDirect' || property === 'admitJob') {
           const fn = args[0] as (tx: BrainEngine) => Promise<unknown>;
-          return Reflect.apply(value, target, [async (tx: BrainEngine) => {
-            const result = await fn(guardAutopilotEngine(tx, state));
+          const transaction = property === 'admitJob' ? target.transaction : value;
+          return Reflect.apply(transaction, target, [async (tx: BrainEngine) => {
+            const result = property === 'admitJob' ? await tx.admitJob(...args as Parameters<BrainEngine['admitJob']>) : await fn(guardAutopilotEngine(tx, state));
             if (state.blocked) refuse();
             return result;
           }]);
@@ -423,6 +434,7 @@ export async function attemptAutopilotSelfUpgrade(
   engineType: string,
   lockPath: string,
   mayContinue: () => boolean = () => true,
+  relaunchDeps: RelaunchDeps = defaultRelaunchDeps(resolveGbrainCliPath),
 ): Promise<void> {
   try {
     const cfg = loadConfig();
@@ -440,7 +452,7 @@ export async function attemptAutopilotSelfUpgrade(
         /* fail-open */
       }
     }
-    if (!entry || entry.marker.kind !== 'upgrade_available' || !entry.marker.latest) return;
+    if (!entry || entry.error || entry.marker?.kind !== 'upgrade_available' || !entry.marker.latest) return;
     const latestVersion = entry.marker.latest;
 
     const idle = await computeAutopilotIdle(engine, engineType);
@@ -456,11 +468,14 @@ export async function attemptAutopilotSelfUpgrade(
       idle,
       inQuietHours: verdict !== 'allow',
       canSelfUpdate: canSelfUpdate(installMethod),
-      throttledByInterval: false, // cache TTL is the fetch throttle
+      // The cache TTL throttles the fetch; last_check_ts (written when a swap
+      // installed nothing, #6828) keeps a no-op swap to one attempt a day.
+      throttledByInterval: typeof cfg.self_upgrade?.last_check_ts === 'number'
+        && Date.now() - cfg.self_upgrade.last_check_ts < AUTO_CHECK_INTERVAL_MS,
     });
     // #5855: never swap in a release the host's Bun cannot start (a binary carries its own Bun).
     if (decision.action === 'apply' && installMethod !== 'binary') {
-      decision = gateOnTargetRuntime(decision, await readInstallTargetFloor(installMethod), readHostBun());
+      decision = gateOnTargetRuntime(decision, await readInstallTargetFloor(installMethod), readHostBun(), cfg.self_upgrade?.failed_versions);
     }
 
     if (decision.action !== 'apply') {
@@ -484,42 +499,43 @@ export async function attemptAutopilotSelfUpgrade(
     logSelfUpgrade({ channel: 'autopilot', action: 'apply', current: VERSION, latest: latestVersion, reason: decision.reason });
     console.log(`[autopilot] self-upgrade: applying ${VERSION} -> ${latestVersion} (idle, quiet hours).`);
 
+    // #6828: the swap writes what it installed to the receipt; exit 0 alone cannot tell a swap from a no-op.
+    const receiptPath = prepareSwapReceipt();
+    let swapError: unknown = null;
     try {
       execSync('gbrain upgrade --swap-only', {
         stdio: 'inherit',
         timeout: 300_000,
-        env: { ...process.env, GBRAIN_SKIP_STARTUP_HOOKS: '1' },
+        env: { ...process.env, GBRAIN_SKIP_STARTUP_HOOKS: '1', [SWAP_RECEIPT_ENV]: receiptPath },
       });
     } catch (e) {
-      const fresh = loadConfig();
-      // #5855: the swap's own floor re-check refused; hold, never known-bad.
-      const held = (e as { status?: number }).status === BUN_FLOOR_EXIT_CODE;
-      if (fresh) {
-        const failed = new Set(fresh.self_upgrade?.failed_versions ?? []);
-        if (!held) failed.add(latestVersion);
-        fresh.self_upgrade = { ...(fresh.self_upgrade ?? {}), failed_versions: [...failed] };
-        delete fresh.self_upgrade.attempting_version;
-        saveConfig(fresh);
-      }
-      logSelfUpgrade(held
-        ? { channel: 'autopilot', action: 'unsupported_runtime', current: VERSION, latest: latestVersion, outcome: 'skipped', reason: `gbrain upgrade refused the swap: the Bun floor of ${latestVersion} is not met or unreadable. ${BUN_FLOOR_FIX}` }
-        : { channel: 'autopilot', action: 'apply', current: VERSION, latest: latestVersion, outcome: 'failed', error: e instanceof Error ? e.message : String(e) });
-      console.error(`[autopilot] self-upgrade swap failed; staying on ${VERSION}.`);
-      return;
+      swapError = e;
     }
+    const swap = settleAutopilotSwap(VERSION, latestVersion, swapError, receiptPath);
+    if (!swap.relaunch) return;
+    installAddonWithInstalledBinary({ ...process.env, GBRAIN_SKIP_STARTUP_HOOKS: '1' }); // relaunch runs no post-upgrade; outside the swap's deadline
 
     if (!mayContinue()) return;
     // Swap done + smoke-verified by `upgrade --swap-only`. Exit cleanly so the
-    // supervisor relaunches the NEW binary, which reconciles the breadcrumb.
+    // supervisor (or the relauncher, #8840) starts the NEW binary, which reconciles the breadcrumb.
+    const relaunch = await relaunchAfterSwap(relaunchDeps);
+    if (relaunch.by === 'stay') {
+      const held = loadConfig();
+      if (held) { held.self_upgrade = { ...(held.self_upgrade ?? {}), last_check_ts: Date.now() }; saveConfig(held); }
+      console.error(`[autopilot] self-upgrade swapped to ${swap.installed}, but nothing would start this daemon again (${relaunch.reason}), so it keeps running v${VERSION}; restart it to load the new build.`);
+      return;
+    }
     logSelfUpgrade({
       channel: 'autopilot',
       action: 'apply',
       current: VERSION,
-      latest: latestVersion,
+      latest: swap.installed,
       outcome: 'applied',
-      reason: 'swapped; exiting for supervisor relaunch',
+      reason: SWAPPED_REASON,
     });
-    console.log('[autopilot] self-upgrade swapped; exiting for relaunch.');
+    console.log(relaunch.by === 'self'
+      ? `[autopilot] self-upgrade swapped; no supervisor relaunches this daemon, so it starts itself again once it exits: ${relaunch.argv!.join(' ')}`
+      : '[autopilot] self-upgrade swapped; exiting for relaunch.');
     try {
       unlinkSync(lockPath);
     } catch {
@@ -532,7 +548,7 @@ export async function attemptAutopilotSelfUpgrade(
 }
 
 /** Flags that consume the following argv token as their value (#1525). */
-const AUTOPILOT_VALUE_FLAGS = new Set(['--repo', '--interval', '--target', '--reason']);
+const AUTOPILOT_VALUE_FLAGS = new Set(['--repo', '--interval', '--target', '--reason', '--phase']);
 
 /** Positional spellings → their canonical flags. A Map (not a plain object)
  * so prototype-chain words like `constructor` stay unknown positionals. */
@@ -619,6 +635,7 @@ const AUTOPILOT_MODES: Array<{ flags: string[]; run: (engine: BrainEngine, args:
   { flags: ['--uninstall'], run: () => { uninstallDaemon(); } },
   { flags: ['--status'], run: (_engine, args) => { runAutopilotStatus(args); } },
   { flags: ['--pause', '--resume'], run: async (_engine, args) => (await import('./autopilot-pause.ts')).runAutopilotPauseCommand(args) },
+  { flags: ['--retry-global'], run: async (engine, args) => (await import('./autopilot-retry-global.ts')).runAutopilotRetryGlobal(engine, args) },
 ];
 
 export async function runAutopilot(engine: BrainEngine, args: string[]) {
@@ -629,7 +646,8 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
       '       gbrain autopilot --install [--repo <path>]\n' +
       '       gbrain autopilot --uninstall\n' +
       '       gbrain autopilot --status [--json]\n' +
-      '       gbrain autopilot pause [--reason <text>] | resume   (operator hold; upgrade and --install keep it)\n\n' +
+      '       gbrain autopilot pause [--reason <text>] | resume   (operator hold; upgrade and --install keep it)\n' +
+      '       gbrain autopilot --retry-global [--phase <name>] [--json]   (end a failing maintenance phase\'s back-off)\n\n' +
       'Self-maintaining brain daemon. Runs the full maintenance cycle\n' +
       '(lint + backlinks + sync + extract + embed + orphans) on an interval.\n\n' +
       'For a one-shot cron-triggered cycle, see `gbrain dream`.',
@@ -857,9 +875,9 @@ export function writeWrapperScript(repoPath: string, target: InstallTarget, job:
 # or which init file the OS loaded.
 export PATH=${runtimePathPrefix}"$HOME/.bun/bin:$PATH"
 ${process.env.GBRAIN_HOME ? `# Baked at install: the supervisor does not pass the installer's env, and\n# without this the daemon would read/write a different home than the\n# install that configured it.\nexport GBRAIN_HOME='${(process.env.GBRAIN_HOME).replace(/'/g, "'\\''")}'\n` : ''}
-${generateSelfDisableGuard(repoPath, target, job)}# #3696: daemon cwd = the repo, so any legacy RELATIVE sources.local_path /
-# sync.repo_path row resolves against it instead of a phantom path under the
-# supervisor's cwd. Done HERE — after the guard has proven the repo exists —
+${generateSelfDisableGuard(repoPath, target, job)}# #3696: daemon cwd = the repo. Sync refuses a legacy RELATIVE local_path /
+# sync.repo_path row and guarded readers skip it (#7630); the few readers #7646
+# tracks still resolve one against this cwd, so the cd stays. Done HERE — after the guard has proven the repo exists —
 # and NOT via launchd's plist WorkingDirectory: launchd chdir()s before exec,
 # so a deleted repo would fail every respawn and the self-disable guard above
 # could never run. Fail-open (|| true): a repo deleted between the guard and
@@ -898,19 +916,13 @@ async function installDaemon(engine: BrainEngine, args: string[]) {
   // sweep, embed) then fails to connect. Refuse with guidance; --force for
   // operators who genuinely want a daemon-owned brain.
   const guardMsg = pgliteDaemonGuardMessage(engine.kind, args.includes('--force'));
-  if (guardMsg) {
-    console.error(guardMsg);
-    process.exit(1);
-  }
-  const rawRepoPath = parseArg(args, '--repo') || await engine.getConfig('sync.repo_path');
-  if (!rawRepoPath) {
-    console.error('No repo path. Use --repo or run gbrain sync --repo first.');
-    process.exit(1);
-  }
+  if (guardMsg) exitCliError(autopilotPgliteRefusal(guardMsg), 'autopilot');
+  const rawRepoPath = parseArg(args, '--repo') || await installRepoFallback(engine);
+  if (!rawRepoPath) exitCliError(autopilotNoRepoRefusal(engine.kind), 'autopilot');
   // #3696: the daemon runs with an arbitrary cwd (launchd: `/`), so a
   // relative `--repo .` baked into the wrapper script resolves to a phantom
   // path at daemon runtime. Resolve NOW, against the installer's cwd.
-  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- rawRepoPath is the local operator's own --repo CLI arg or the operator-written sync.repo_path config row; installDaemon is reachable only via `gbrain autopilot --install` on the trusted local CLI (never MCP/remote), and absolutizing it here IS the #3696 fix
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- rawRepoPath is the local operator's own --repo CLI arg, the operator-written sync.repo_path config row or the default source's local_path; installDaemon is reachable only via `gbrain autopilot --install` on the trusted local CLI (never MCP/remote), and absolutizing it here IS the #3696 fix
   const repoPath = resolvePath(rawRepoPath);
 
   const forcedTarget = parseArg(args, '--target') as InstallTarget | undefined;
@@ -1002,9 +1014,9 @@ export function pgliteDaemonGuardMessage(engineKind: string, force: boolean): st
 // self-disable guard — would never run again, leaving a zombie KeepAlive
 // job that can never take itself out of rotation. $HOME exists for the
 // job's whole lifetime; the WRAPPER cd's into the repo AFTER the guard has
-// proven it exists (writeWrapperScript), which is what makes legacy
-// RELATIVE sources.local_path / sync.repo_path rows resolve against the
-// repo instead of a phantom path.
+// proven it exists (writeWrapperScript). Sync refuses a legacy RELATIVE
+// sources.local_path / sync.repo_path row and the guarded readers skip it
+// (#7630); the few readers #7646 tracks still resolve one against that cwd.
 export function generateLaunchdPlist(wrapperPath: string, home: string, job?: AutopilotJob): string {
   const logPath = job?.logPath ?? `${home}/.gbrain/autopilot.log`;
   const errPath = job?.errPath ?? `${home}/.gbrain/autopilot.err`;
@@ -1014,7 +1026,7 @@ export function generateLaunchdPlist(wrapperPath: string, home: string, job?: Au
 <dict>
   <key>Label</key><string>${escapeXml(job?.launchdLabel ?? autopilotLaunchdLabel())}</string>
   <key>ProgramArguments</key><array>
-    <string>${escapeXml(wrapperPath)}</string>
+${(job?.launchdViaBash ? ['/bin/bash', wrapperPath] : [wrapperPath]).map(arg => `    <string>${escapeXml(arg)}</string>`).join('\n')}
   </array>
   <key>WorkingDirectory</key><string>${escapeXml(home)}</string>
   <key>RunAtLoad</key><true/>
@@ -1040,7 +1052,7 @@ function installLaunchd(wrapperPath: string, home: string, repoPath: string, job
 
   try {
     const agentsDir = join(home, 'Library', 'LaunchAgents');
-    mkdirSync(agentsDir, { recursive: true });
+    for (const dir of [agentsDir, dirname(job.logPath)]) mkdirSync(dir, { recursive: true });
     replaceLegacySharedJob(job, 'macos');
     writeFileSync(plistPath(job.launchdLabel), plist, { mode: 0o644 });
     // launchd rejects group/world-writable agent plists: bootstrap/load fails
@@ -1474,11 +1486,15 @@ export type AutopilotState = 'not_installed' | 'disabled' | 'paused' | 'never_ru
 export interface AutopilotStatusReport {
   installed: boolean;
   install_target: InstallTarget | null;
+  externally_managed?: true;
   state: AutopilotState;
   disabled_reason: string | null;
   paused_reason: string | null;
   heartbeat_age_seconds: number | null;
   stale_after_seconds: number;
+  /** #7003: threshold from the running daemon's heartbeat sidecar or the --interval flag; its next tick while it sleeps. */
+  stale_after_source: 'daemon' | 'flag';
+  next_tick_at: string | null;
   last_log: string;
 }
 
@@ -1489,29 +1505,36 @@ export interface AutopilotStatusReport {
  *       cooperative pause marker — a live migrate, or one that died without
  *       cleaning up; either way the brain is not being kept current)
  *   2 — the daemon took itself out of rotation (repo gone)
+ * A daemon that ticks but reports brain-wide maintenance stalled (its latest
+ * verdict file, GBRA-130 C-6) turns a 0 into 1.
  */
-export function autopilotStatusExitCode(state: AutopilotState): number {
+export function autopilotStatusExitCode(state: AutopilotState, globalMaintenanceStalled = false): number {
   if (state === 'disabled') return 2;
   if (state === 'stale' || state === 'never_run' || state === 'paused') return 1;
-  return 0;
+  return globalMaintenanceStalled ? 1 : 0;
 }
 
 /**
  * Pure classifier so the tri-state is testable without an installed daemon.
  *
  * The heartbeat is the lock mtime, which the tick loop already refreshes every
- * pass (`utimesSync(lockPath, ...)`). Deliberately NOT a new artifact: a second
- * one could disagree with the first, and a daemon still running a pre-upgrade
- * binary would never write it, so a healthy install would report stale until it
- * happened to relaunch.
+ * pass (`utimesSync(lockPath, ...)`). #7003: the threshold comes from the
+ * daemon's own heartbeat sidecar when one matches the lock (its next tick, so an
+ * adaptive 2x sleep is not stale); a missing, foreign or older sidecar (a daemon
+ * still on a pre-#7003 binary) falls back to the flag rule below, so liveness
+ * never depends on the sidecar existing.
  */
 export function classifyAutopilotStatus(input: {
   installed: boolean;
   installTarget: InstallTarget | null;
+  runtimeObserved?: boolean;
   disabledReason: string | null;
   pausedReason?: string | null;
   heartbeatAgeSeconds: number | null;
+  heartbeatOwnerExited?: boolean;
   intervalSeconds: number;
+  /** #7003: the running daemon's own threshold (autopilot-heartbeat.ts daemonStaleAfterSeconds); wins over intervalSeconds. */
+  daemon?: { staleAfter: number; nextTickAt: string | null } | null;
   lastLog: string;
 }): AutopilotStatusReport {
   // Tolerance = 6 intervals. The adaptive scheduler sleeps TWO intervals
@@ -1523,13 +1546,16 @@ export function classifyAutopilotStatus(input: {
   // non-positive interval (a typo'd flag upstream) would make staleAfter NaN
   // and every age comparison false — reading a long-dead daemon as 'fresh' —
   // so the pure layer defends itself too.
-  const staleAfter = Number.isFinite(input.intervalSeconds) && input.intervalSeconds > 0
+  const daemon = input.daemon && Number.isFinite(input.daemon.staleAfter) && input.daemon.staleAfter > 0 ? input.daemon : null;
+  const staleAfter = daemon ? daemon.staleAfter
+    : Number.isFinite(input.intervalSeconds) && input.intervalSeconds > 0
     ? input.intervalSeconds * 6
     : 1800;
   const pausedReason = input.pausedReason ?? null;
+  const externallyManaged = !input.installed && input.runtimeObserved === true;
   let state: AutopilotState;
   if (input.disabledReason !== null) state = 'disabled';
-  else if (!input.installed) state = 'not_installed';
+  else if (!input.installed && !externallyManaged) state = 'not_installed';
   // Paused outranks the heartbeat states: the tick loop refreshes its
   // heartbeat BEFORE honoring the pause marker, so a parked daemon looks
   // 'fresh' by mtime while doing no work. Without this state a pause marker
@@ -1537,16 +1563,19 @@ export function classifyAutopilotStatus(input: {
   // status swears everything is fine (the 71-day incident's shape again).
   else if (pausedReason !== null) state = 'paused';
   else if (input.heartbeatAgeSeconds === null) state = 'never_run';
-  else state = input.heartbeatAgeSeconds > staleAfter ? 'stale' : 'fresh';
+  else state = input.heartbeatOwnerExited || input.heartbeatAgeSeconds > staleAfter ? 'stale' : 'fresh';
 
   return {
     installed: input.installed,
     install_target: input.installTarget,
+    ...(externallyManaged ? { externally_managed: true as const } : {}),
     state,
     disabled_reason: input.disabledReason,
     paused_reason: pausedReason,
     heartbeat_age_seconds: input.heartbeatAgeSeconds,
     stale_after_seconds: staleAfter,
+    stale_after_source: daemon ? 'daemon' : 'flag',
+    next_tick_at: daemon?.nextTickAt ?? null,
     last_log: input.lastLog,
   };
 }
@@ -1572,28 +1601,21 @@ function showStatus(json: boolean, intervalSeconds: number) {
 
   const pausedReason = autopilotPauseReason();
 
-  let heartbeatAgeSeconds: number | null = null;
-  try {
-    const { mtimeMs } = statSync(autopilotLockPath());
-    heartbeatAgeSeconds = Math.max(0, Math.floor((Date.now() - mtimeMs) / 1000));
-  } catch { /* never ran, or already cleaned up */ }
-
+  const heartbeat = readAutopilotStatusHeartbeat();
   const jobStatus = autopilotJobStatus(job);
   const installTarget = jobStatus.installTarget;
-  const report = classifyAutopilotStatus({
-    installed: installTarget !== null,
-    installTarget,
-    disabledReason,
-    pausedReason,
-    heartbeatAgeSeconds,
-    intervalSeconds,
-    lastLog: lastLine,
-  });
   const processing = readAutopilotProcessingStatus();
+  const report = classifyAutopilotStatus({
+    installed: installTarget !== null, installTarget, runtimeObserved: processing !== null || heartbeat.daemonObserved,
+    disabledReason, pausedReason, ...heartbeat, intervalSeconds, lastLog: lastLine,
+  });
+  const globalMaintenance = readGlobalMaintenanceVerdict();
+  const stalled = globalMaintenance !== null && globalMaintenance.status !== 'ok';
 
   if (json) {
-    console.log(JSON.stringify({ ...report, ...processing, job: jobStatus.report }));
+    console.log(JSON.stringify({ ...report, ...processing, job: jobStatus.report, global_maintenance: globalMaintenance }));
   } else {
+    const manager = report.externally_managed ? 'externally managed' : report.install_target;
     switch (report.state) {
       case 'not_installed':
         console.log('Autopilot: not installed. Install with `gbrain autopilot --install`.');
@@ -1610,19 +1632,13 @@ function showStatus(json: boolean, intervalSeconds: number) {
         console.log('  pid it names is dead and no daemon is running to clean it up.');
         break;
       case 'never_run':
-        console.log(`Autopilot: installed (${report.install_target}) but has NEVER run.`);
+        console.log(`Autopilot: ${report.externally_managed ? 'no heartbeat recorded (externally managed)' : `installed (${manager}) but has NEVER run`}.`);
         break;
       case 'stale':
-        console.log(
-          `Autopilot: installed (${report.install_target}) but NOT ticking — last heartbeat ` +
-          `${report.heartbeat_age_seconds}s ago (stale after ${report.stale_after_seconds}s).`,
-        );
+        console.log(`Autopilot: ${report.externally_managed ? 'not ticking (externally managed)' : `installed (${manager}) but NOT ticking`} — last heartbeat ${report.heartbeat_age_seconds}s ago ${heartbeat.heartbeatOwnerExited ? '(the last daemon exited).' : `(stale after ${report.stale_after_seconds}s).`}`);
         break;
       case 'fresh':
-        console.log(
-          `Autopilot: running (${report.install_target}) — last heartbeat ` +
-          `${report.heartbeat_age_seconds}s ago.`,
-        );
+        console.log(`Autopilot: running (${manager}) — last heartbeat ${report.heartbeat_age_seconds}s ago.`);
         break;
     }
     if (processing) {
@@ -1631,10 +1647,11 @@ function showStatus(json: boolean, intervalSeconds: number) {
       if (processing.processing_state === 'configuration_blocked') console.log('Repair the worker and selected child installation, then explicitly restart autopilot.');
     }
     for (const line of jobStatus.lines) console.log(line);
+    if (stalled) console.log(`Global maintenance: ${globalMaintenance.status.toUpperCase()}. ${globalMaintenance.message}`);
     if (lastLine) console.log(`Last log: ${lastLine}`);
   }
 
-  setCliExitVerdict(autopilotStatusExitCode(report.state));
+  setCliExitVerdict(autopilotStatusExitCode(report.state, stalled));
 }
 
 function escapeXml(s: string): string {

@@ -18,7 +18,7 @@ import {
 } from '../src/core/cycle/nightly-quality-probe.ts';
 import type { CrossModalBatchSummary } from '../src/core/cycle/nightly-probe-adapters.ts';
 import type { QualityProbeFailure } from '../src/core/audit-quality-probe.ts';
-import { estimateChatCostUsd, recordChatUsage } from '../src/core/ai/chat-usage.ts';
+import { estimateChatCostUsd, recordChatUsage, registerChatUsageSink, withChatPhase } from '../src/core/ai/chat-usage.ts';
 import { DEFAULT_SLOTS } from '../src/core/cross-modal-eval/runner.ts';
 import { withEnv } from './helpers/with-env.ts';
 
@@ -766,6 +766,36 @@ describe('runNightlyQualityProbe: metered chat spend (#5506)', () => {
     });
   });
 
+  test('#10425: both stages record under phase:nightly_quality_probe; calls outside the run and an enclosing phase keep theirs', async () => {
+    const phases: Array<[string, string | null]> = [];
+    const unregister = registerChatUsageSink(record => { phases.push([record.model, record.phase]); });
+    try {
+      await withEnv({ GBRAIN_AUDIT_DIR: auditTmp }, async () => {
+        const deps = (now: Date) => makeDeps({
+          now: () => now,
+          runLongMemEval: async () => { recordChatUsage({ model: 'acme:reader', usage }); },
+          runCrossModalBatch: async () => {
+            recordChatUsage({ model: 'acme:judge', usage });
+            return { exitCode: 0, summary: { pass_count: 10, fail_count: 0, inconclusive_count: 0, error_count: 0, est_cost_usd: 0, verdict: 'pass' } };
+          },
+        });
+        recordChatUsage({ model: 'acme:direct', usage });
+        expect((await runNightlyQualityProbe(deps(new Date()))).outcome).toBe('pass');
+        const nextNight = new Date(Date.now() + 25 * 60 * 60 * 1000);
+        expect((await withChatPhase('job:example', () => runNightlyQualityProbe(deps(nextNight)))).outcome).toBe('pass');
+      });
+      expect(phases).toEqual([
+        ['acme:direct', null],
+        ['acme:reader', 'phase:nightly_quality_probe'],
+        ['acme:judge', 'phase:nightly_quality_probe'],
+        ['acme:reader', 'job:example'],
+        ['acme:judge', 'job:example'],
+      ]);
+    } finally {
+      unregister();
+    }
+  });
+
   test('a run that fails part-way records the spend metered up to the failure', async () => {
     await withEnv({ GBRAIN_AUDIT_DIR: auditTmp }, async () => {
       const r = await runNightlyQualityProbe(makeDeps({
@@ -883,5 +913,37 @@ describe('computeNightlyQualityProbeHealthCheck: judge panel (#5506)', () => {
       expect(events).toHaveLength(1);
       expect(computeNightlyQualityProbeHealthCheck(true, events).message).toBe(WARN);
     });
+  });
+});
+
+describe('#7145 nightly_quality_probe_health explains a failing judge dimension', () => {
+  const failure = (id: string, dimension: string, mean: number, scores: number[]) =>
+    ({ question_id: id, verdict: 'fail', dimensions: [{ dimension, mean, scores, fail_reason: 'mean_below_7' }] });
+
+  test('one dimension failing while correctness never does: named, observed against the bar, with what it asks and where to look', async () => {
+    const { computeNightlyQualityProbeHealthCheck } = await import('../src/commands/doctor.ts');
+    const { PROBE_QA_DIMENSIONS } = await import('../src/core/cycle/nightly-probe-adapters.ts');
+    const events = [
+      { outcome: 'fail', ts: '2026-05-20T03:00:00Z', reader_model: 'anthropic:reader-example', failures: [failure('nightly-1', 'directness', 6.3, [6, 7, 6]), failure('nightly-2', 'directness', 5.7, [5, 6, 6])] },
+      { outcome: 'fail', ts: '2026-05-21T03:00:00Z', reader_model: 'anthropic:reader-example', receipt_dir: '/synthetic/audit/nightly-probe/run-2', failures: [failure('nightly-1', 'directness', 6.7, [7, 7, 6])] },
+    ];
+    const check = computeNightlyQualityProbeHealthCheck(true, events, PROBE_QA_DIMENSIONS);
+    expect(check.status).toBe('warn');
+    expect(check.message).toContain('Failing judge dimension(s): directness in 2 runs (3 questions, judge mean 5.7-6.7; mean_below_7).');
+    expect(check.message).toContain('a mean of at least 7 across judges and no judge below 5, on a 1-10 scale');
+    expect(check.message).toContain('directness asks: Does it answer THIS question without hedging or padding or answering something else?');
+    expect(check.message).toContain('Correctness never failed');
+    expect(check.message).toContain('(reader anthropic:reader-example)');
+    expect(check.message).toContain('/synthetic/audit/nightly-probe/run-2 (lme-output.jsonl, summary.json)');
+    expect(check.details).toMatchObject({ failing_dimensions: [{ dimension: 'directness', runs: 2, questions: 3, mean_min: 5.7, mean_max: 6.7 }],
+      bar: { mean_at_least: 7, every_judge_at_least: 5, scale: '1-10' }, correctness_failed: false });
+  });
+
+  test('a correctness failure is not called a style problem', async () => {
+    const { computeNightlyQualityProbeHealthCheck } = await import('../src/commands/doctor.ts');
+    const check = computeNightlyQualityProbeHealthCheck(true, [{ outcome: 'fail', ts: '2026-05-21T03:00:00Z', failures: [failure('nightly-3', 'correctness', 3, [3, 3, 3])] }]);
+    expect(check.message).toContain('correctness in 1 run');
+    expect(check.message).not.toContain('Correctness never failed');
+    expect(check.details).toMatchObject({ correctness_failed: true });
   });
 });

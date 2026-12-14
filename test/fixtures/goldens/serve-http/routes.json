@@ -457,6 +457,210 @@
     {
       "handlers": [
         "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/access/members",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/access/members",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/access/member-links",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/access/member-links",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/access/attest",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/access/handover/:id",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/access/handover",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/memory-proposals",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/memory-proposals/:request_id",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/memory-proposals/:request_id",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/policy",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/policy/accept",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/policy/enforce",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/policy/approve",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/summary",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/sessions",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/sessions/:id/timeseries",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/sessions/:id",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/cache-health",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/runs",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/status",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
         "express.json()",
         "<inline>"
       ],
@@ -523,7 +727,10 @@
     },
     {
       "handlers": [
+        "ipLimit",
         "withBearerScopeHint(requireBearerAuth({ verifier : resourceVerifier , resourceMetadataUrl }), [ 'read' , 'write' ])",
+        "mcpForegroundMiddleware",
+        "tokenLimit",
         "<inline>"
       ],
       "method": "post",

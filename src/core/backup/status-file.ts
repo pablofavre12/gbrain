@@ -72,7 +72,7 @@ export interface BackupAssetVerdict {
   configured_remote?: boolean;
   verification?: {
     state: 'verified' | 'not_checked' | 'unavailable' | 'missing_ref' | 'mismatch' | 'budget_exhausted' | 'stale';
-    /** Why an `unavailable` probe failed: the full two-second slot ran out, or git exited with an error. */
+    /** Why an `unavailable` probe failed: its full slot (`backup.remote_timeout_ms`, default 2 s) ran out, or git exited with an error. */
     cause?: 'timeout' | 'exit';
     checked_at?: string;
     local_commit?: string;
@@ -91,6 +91,8 @@ export interface BackupTotals {
   /** Pages at risk on disk loss (db_only + undeclared DB-only signal). */
   pages_at_risk: number;
   configured_repos?: number;
+  /** #6907: repositories whose remote probe ran out of time: their backup is unconfirmed, not known missing. */
+  remote_timeouts?: number;
 }
 
 export interface BackupStatus {
@@ -146,13 +148,21 @@ export function isVerifiedRecoverable(a: BackupAssetVerdict): boolean {
   return a.state === 'ok' && a.verification?.state === 'verified';
 }
 
+/** #6907: a remote probe that ran out of its slot; nothing says the remote lacks the commits. */
+export function isRemoteTimeout(a: BackupAssetVerdict): boolean {
+  return a.verification?.state === 'unavailable' && a.verification.cause === 'timeout';
+}
+
 /**
  * True when this asset keeps the verdict in warn: an unverified repository,
  * or any asset counted in the no_remote / unpushed / failing totals.
  * currentBackupEvidence and the doctor message both read this.
  */
 export function assetBlocksRecovery(a: BackupAssetVerdict): boolean {
-  return isRepoAsset(a) ? !isVerifiedRecoverable(a) : a.state === 'no_remote' || a.state === 'unpushed' || a.state === 'failing';
+  if (isRepoAsset(a)) return !isVerifiedRecoverable(a);
+  // An unreadable gbrain.yml leaves the db_only tiering unknown: that is not an all-clear.
+  if (a.kind === 'db_only' && a.state === 'unknown') return true;
+  return a.state === 'no_remote' || a.state === 'unpushed' || a.state === 'failing';
 }
 
 /**
@@ -160,7 +170,7 @@ export function assetBlocksRecovery(a: BackupAssetVerdict): boolean {
  * aggregate surface echoes only these, so a future free-text detail cannot
  * carry a path or a branch name to a remote reader.
  */
-const UNKNOWN_DETAIL_CODES = new Set(['not_a_git_repo', 'probes_skipped', 'probe_cap', 'probe_failed', 'local_path not found on this machine']);
+const UNKNOWN_DETAIL_CODES = new Set(['not_a_git_repo', 'probes_skipped', 'probe_cap', 'probe_failed', 'receipt_unreadable', 'storage_config_unreadable', 'local_path not found on this machine']);
 
 /**
  * #5505: one entry per asset that keeps the verdict in warn, with the reason
@@ -176,7 +186,7 @@ export function blockingAssetReasons(
     state: a.state,
     reason: a.state === 'no_remote' ? (a.configured_remote === true ? 'remote configured, nothing pushed' : 'no git remote')
       : a.state === 'unknown' ? (surface === 'local' || UNKNOWN_DETAIL_CODES.has(a.detail ?? '') ? a.detail ?? 'unknown' : 'unknown')
-      : a.state === 'ok' ? `remote not verified: ${a.verification?.state ?? 'not_checked'}`
+      : a.state === 'ok' ? (isRemoteTimeout(a) ? 'remote check timed out' : `remote not verified: ${a.verification?.state ?? 'not_checked'}`)
       : a.state,
   }));
 }
@@ -197,7 +207,7 @@ export function currentBackupEvidence(s: BackupStatus, now = Date.now()): Backup
     assets,
     recovery_scope: BACKUP_RECOVERY_SCOPE,
     totals: { ...s.totals, recoverable_repos: recoverable },
-    overall: s.degraded || stale || repos.length > recoverable || s.totals.no_remote > 0 || s.totals.unpushed > 0 || s.totals.failing > 0 ? 'warn' : s.overall,
+    overall: s.degraded || stale || repos.length > recoverable || s.totals.no_remote > 0 || s.totals.unpushed > 0 || s.totals.failing > 0 || assets.some(assetBlocksRecovery) ? 'warn' : s.overall,
   };
 }
 

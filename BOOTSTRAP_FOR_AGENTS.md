@@ -1,4 +1,4 @@
-<!-- gbrain-runbook-stamp: 0.60.238.0 -->
+<!-- gbrain-runbook-stamp: 0.60.847.0 -->
 <!-- This stamp must equal the VERSION file at every release; CI enforces it
      (scripts/check-bootstrap-tag.sh). `gbrain bootstrap status` compares it to
      the installed binary and warns on skew. -->
@@ -43,7 +43,7 @@ read it and relay it to the human in plain language. Never work around a refusal
 ⛔ **VERIFY BEFORE CLAIMING DONE.** The install is done when `gbrain bootstrap
 verify` exits 0 — not when the transcript looks good. Paste its report to the human.
 
-⛔ **RESPECT THE TOOLCHAIN TRUST RULES.** GBrain needs Bun 1.4.0 or newer (`bun upgrade`
+⛔ **RESPECT THE TOOLCHAIN TRUST RULES.** GBrain needs Bun 1.4.4 or newer (`bun upgrade`
 updates an older Bun). Install bun via a platform package manager
 when available (`brew install oven-sh/bun/bun`); the only permitted fallback is the
 checksum-verified variant: download the pinned release to a file, verify it against
@@ -51,7 +51,7 @@ that release's SHASUMS256.txt, and only then execute. Install gh the same way �
 platform package manager first (`brew install gh`, `apt install gh`, `dnf install gh`,
 `winget install GitHub.cli` per the official instructions); never a piped
 curl-to-shell one-liner. Install gbrain ONLY as
-`bun install -g github:garrytan/gbrain#latest-stable` — the npm package named
+`bun install -g github:garrytan/gbrain#stable` — the npm package named
 "gbrain" is an unrelated project. (Cloud-sandbox exception: bun's package fetching
 is proxy-incompatible there — use the `gbrain bootstrap cloud-setup-script` recipe,
 which installs from the same pinned GitHub source through npm.)
@@ -101,8 +101,8 @@ registration only with `--mcp-even-if-plugin`.
      hook lane too: the IPC listener is engine-uniform and keys its socket off
      the connection URL, so the hooks fire whenever a `gbrain serve` for the
      brain is running, same as PGLite (the degradation matrix in
-     `docs/guides/bootstrap.md` carries the row; INSTALL_FOR_AGENTS.md "Engine
-     preference for harness installs" carries the ladder detail).
+     `docs/guides/bootstrap.md` carries the row; INSTALL_FOR_AGENTS.md Step 3
+     and docs/ENGINES.md carry the ladder detail).
 
    Search mode is
    auto-selected silently (conservative when keyless, tokenmax with an
@@ -277,6 +277,7 @@ placeholder). Trust the CLI's detection over your own guesses.
 | Hook reports "brain context unavailable" | serve not running or degraded | `gbrain doctor` names it; hooks fail open by design. | agent | none | `gbrain doctor --only bootstrap_hooks_heartbeat --json` |
 | gh answers 403 "not enabled for this session" | Cloud proxy scoping — the repo is not attached to the session | Expected in cloud; the visibility ladder falls back to git protocol. NEVER shim gh. | agent (nothing to fix) | none | none needed |
 | "crontab: command not found" / cron skipped | Containers and cloud sandboxes ship without a scheduler | Expected; event-driven pushes cover it — the skip message says exactly this. | agent (nothing to fix) | none | none needed |
+| A scheduled job, workspace script or hook finds nothing in the brain, or refuses `refresh_not_owner`, while the same command works in the session | The job runs with another `HOME`, so it reads another gbrain home (no database, or a second host identity) | Call gbrain from every job through one wrapper that sets `GBRAIN_HOME` (never `HOME`) and keeps stderr ([the wrapper](docs/guides/cron-schedule.md#calling-gbrain-unattended)). | agent | none | the job's log shows results and no refusal |
 | A turn shows "workspace push is FAILING" | The background push is refusing (visibility, secret-scan, or network reasons) | Run `gbrain doctor`; the banner repeats every 30 min until fixed. | agent | none | `gbrain doctor --only bootstrap_push_health --json` |
 
 ## Hand off

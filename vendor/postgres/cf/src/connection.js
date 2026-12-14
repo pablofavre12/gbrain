@@ -31,6 +31,16 @@ const retryRoutines = new Set([
   'transformAssignedExpr'
 ])
 
+// GBrain (GST-2260): a statement whose result type changed (another session added, renamed or dropped a column of a
+// table it reads with SELECT * or RETURNING *) fails on every connection that prepared it. Stock postgres.js forgets it
+// only on the connection that failed, so each pooled connection failed once, and inside a transaction the caller saw
+// the failure. The first one in the process starts a new plan generation: each connection drops its prepared
+// statements before it builds its next query, and prepares them again. Only a statement this connection had cached
+// in the current generation starts one: not one already in flight when another connection started it, and not a
+// fresh statement that fails this way (a pooler mapping it onto an older server-side statement), which preparing
+// again cannot heal.
+let planGeneration = 0
+
 const errorFields = {
   83  : 'severity_local',    // S
   86  : 'severity',          // V
@@ -56,6 +66,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
   const {
     sslnegotiation,
     ssl,
+    ssl_min_protocol_version,
+    sslrootcert_pem,
+    channel_binding,
+    allow_md5_auth,
     max,
     user,
     host,
@@ -67,6 +81,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
     onnotify,
     onparameter,
     max_pipeline,
+    transaction_pipeline,
     keep_alive,
     backoff,
     target_session_attrs
@@ -94,6 +109,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
     , statements = {}
     , statementId = Math.random().toString(36).slice(2)
     , statementCount = 1
+    , statementGeneration = planGeneration
     , closedTime = 0
     , remaining = 0
     , hostIndex = 0
@@ -101,7 +117,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
     , length = 0
     , delay = 0
     , rows = 0
-    , serverSignature = null
+    , scram = null
+    , hostSsl = ssl
     , nextWriteTimer = null
     , lastWritten = null
     , lastExecuted = null
@@ -114,7 +131,6 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
     , stream = null
     , chunk = null
     , ended = null
-    , nonce = null
     , query = null
     , queryStart = 0
     , received = 0
@@ -122,6 +138,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
     , sessionBudget = undefined
     , recovering = null
     , final = null
+    , inTransactionAfterSent = false
 
   const connection = {
     queue: queues.closed,
@@ -130,6 +147,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
     inflightCap: 0,
     connect(query) {
       initial = query
+      retries = 0
       reconnect()
     },
     terminate,
@@ -137,7 +155,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
     cancel,
     end,
     count: 0,
-    id
+    id,
+    // GBrain: the pid the server sent this connection in BackendKeyData at startup (null before it), read by sql.backend_pids.
+    get backend_pid() { return backend.pid }
   }
 
   queues.closed && queues.closed.push(connection)
@@ -193,12 +213,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
       build(q)
       mayPipeline = mayPipeline || q.options.onexecute(connection)
       noteBudget(q)
+      noteTransaction(q)
       lastWritten = q
-      lastExecuted = q
+      lastExecuted = { string: q.string, strings: q.strings }
       return write(toBuffer(q))
         && !q.describeFirst
         && !q.cursorFn
-        && sent.length < max_pipeline
+        && sent.length < pipelineLimit()
         && mayPipeline
     } catch (error) {
       // GBrain (#6383), the approach of porsager/postgres#1236: q already has its place in the queue of
@@ -222,10 +243,44 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
     }
   }
 
+  // GBrain (#6930): a transaction-mode pooler cannot carry statements pipelined across a transaction boundary (#6543,
+  // max_pipeline 0), but it pins one server connection from BEGIN until the transaction ends. So on a connection its
+  // owner holds (sql.begin, sql.reserve) a statement may follow others still in flight when every one of them leaves the
+  // connection inside a transaction: the last ReadyForQuery said T or E, or an in-flight statement began one, and none
+  // since may end it (COMMIT, ROLLBACK, END, ABORT, PREPARE TRANSACTION). Nothing is ever sent behind a statement that
+  // may end a transaction, so the next owner's statements never reach the server connection this one held.
+  function noteTransaction(q) {
+    const control = transactionControl(q.string || '')
+    control === 'end'
+      ? inTransactionAfterSent = false
+      : control === 'begin'
+        ? inTransactionAfterSent = true
+        : q === query && (inTransactionAfterSent = connection.status === 84 || connection.status === 69)
+  }
+
+  function pipelineLimit() {
+    return transaction_pipeline > max_pipeline && inTransactionAfterSent && connection.reserved
+      ? transaction_pipeline
+      : max_pipeline
+  }
+
   function reportBuildError(q, error) {
     try {
       options.onbuilderror(error && error.code ? error.code : 'BUILD_FAILED', statementText(q), error && error.parameter)
     } catch (_) {}
+  }
+
+  // GBrain (#6930): 'begin' when the text opens a transaction, 'end' when any statement in it may end one.
+  function transactionControl(text) {
+    let control = null
+    for (const part of text.replace(/^(?:\s|\/\*[\s\S]*?\*\/|--[^\n]*(?:\n|$))*/, '').split(';')) {
+      const statement = part.replace(/^(?:\s|\/\*[\s\S]*?\*\/|--[^\n]*(?:\n|$))*/, '')
+      if (/^(?:commit|end|abort|rollback(?!\s+to\b)|prepare\s+transaction)\b/i.test(statement))
+        return 'end'
+      if (/^(?:begin|start\s+transaction)\b/i.test(statement))
+        control = 'begin'
+    }
+    return control
   }
 
   // The statement's text with $n placeholders, never its parameter values.
@@ -369,6 +424,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
     q.prepare = options.prepare && ('prepare' in q.options ? q.options.prepare : true)
     q.string = string
     q.signature = q.prepare && types + string
+    statementGeneration !== planGeneration && (statements = {}, statementGeneration = planGeneration)
+    q.generation = statementGeneration
     q.onlyDescribe && (delete statements[q.signature])
     q.parameters = q.parameters || parameters
     q.prepared = q.prepare && q.signature in statements
@@ -408,27 +465,51 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
   async function secure() {
     if (sslnegotiation !== 'direct') {
       write(SSLRequest)
-      const canSSL = await new Promise(r => socket.once('data', x => r(x[0] === 83))) // S
-
-      if (!canSSL && ssl === 'prefer')
+      const reply = await new Promise(r => socket.once('data', x => r(x.length === 1 ? x[0] : null)))
+      if (reply === 78 && hostSsl === 'prefer')
         return connected()
+      if (reply !== 83) {
+        error(Errors.generic('SSL_REFUSED', 'The server does not support SSL connections'))
+        socket.destroy()
+        return
+      }
     }
 
-    const options = {
+    const host = socket.host
+    const tlsOptions = {
       socket,
-      servername: net.isIP(socket.host) ? undefined : socket.host
+      servername: net.isIP(host) ? undefined : host,
+      minVersion: ssl_min_protocol_version || 'TLSv1.3'
     }
 
     if (sslnegotiation === 'direct')
-      options.ALPNProtocols = ['postgresql']
+      tlsOptions.ALPNProtocols = ['postgresql']
 
-    if (ssl === 'require' || ssl === 'allow' || ssl === 'prefer')
-      options.rejectUnauthorized = false
-    else if (typeof ssl === 'object')
-      Object.assign(options, ssl)
+    if (hostSsl && typeof hostSsl === 'object') {
+      Object.assign(tlsOptions, hostSsl)
+      tlsOptions.minVersion ??= ssl_min_protocol_version || 'TLSv1.3'
+      if (tlsOptions.rejectUnauthorized !== false && !tlsOptions.checkServerIdentity && net.isIP(host) && typeof tls.checkServerIdentity === 'function')
+        tlsOptions.checkServerIdentity = (_, cert) => tls.checkServerIdentity(host, cert)
+    } else if (hostSsl === 'verify-ca' || ['require', 'allow', 'prefer'].includes(hostSsl)) {
+      tlsOptions.rejectUnauthorized = hostSsl === 'verify-ca' || !!sslrootcert_pem
+      if (tlsOptions.rejectUnauthorized)
+        tlsOptions.checkServerIdentity = noop
+    } else {
+      tlsOptions.rejectUnauthorized = true
+      if (net.isIP(host) && typeof tls.checkServerIdentity === 'function')
+        tlsOptions.checkServerIdentity = (_, cert) => tls.checkServerIdentity(host, cert)
+    }
+    if (sslrootcert_pem && !tlsOptions.ca) tlsOptions.ca = sslrootcert_pem
 
     socket.removeAllListeners()
-    socket = tls.connect(options)
+    try {
+      socket = tls.connect(tlsOptions)
+    } catch (err) {
+      socket.on('close', closed)
+      error(err)
+      socket.destroy()
+      return
+    }
     socket.on('secureConnect', connected)
     socket.on('error', error)
     socket.on('close', closed)
@@ -465,6 +546,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
 
       try {
         handle(incoming.subarray(0, length + 1))
+        if (!socket || socket.destroyed) return
       } catch (e) {
         query && (query.cursorFn || query.describeFirst) && write(Sync)
         errored(e)
@@ -473,9 +555,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
       remaining = 0
       incomings = null
     }
+
+    if (incoming.length === 0)
+      incoming = Buffer.alloc(0)
   }
 
   async function connect() {
+    scram = null
     terminated = false
     backendParameters = {}
     socket || (socket = await createSocket())
@@ -485,15 +571,24 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
 
     connectTimer.start()
 
-    if (options.socket)
-      return ssl ? secure() : connected()
+    const targetHost = options.path || host[hostIndex]
+    try {
+      hostSsl = typeof options.ssl_for_host === 'function' ? options.ssl_for_host(targetHost) : ssl
+    } catch (err) {
+      error(err)
+      socket.destroy()
+      return
+    }
 
-    socket.on('connect', ssl ? secure : connected)
+    if (options.socket)
+      return hostSsl ? secure() : connected()
+
+    socket.on('connect', hostSsl ? secure : connected)
 
     if (options.path)
       return socket.connect(options.path)
 
-    socket.ssl = ssl
+    socket.ssl = hostSsl
     socket.connect(port[hostIndex], host[hostIndex])
     socket.host = host[hostIndex]
     socket.port = port[hostIndex]
@@ -509,6 +604,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
     try {
       statements = {}
       needsTypes = options.fetch_types
+      inTransactionAfterSent = false
       statementId = Math.random().toString(36).slice(2)
       statementCount = 1
       lifeTimer.start()
@@ -586,15 +682,24 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
     if (socket) {
       socket.removeListener('data', data)
       socket.removeListener('connect', connected)
-      socket.readyState === 'open' && socket.end(b().X().end())
+      // GBrain (#8155 follow-up): a peer that never answers the Terminate never sends the FIN that closes the socket, and
+      // the pool counts the connection as open until it closes. Destroy it once the grace for a clean close has passed.
+      if (socket.readyState === 'open') {
+        const closing = socket
+        closing.end(b().X().end())
+        const grace = setTimeout(() => closing.destroyed || closing.destroy(), 2000)
+        grace && grace.unref && grace.unref()
+      }
     }
     ended && (ended(), ending = ended = null)
   }
 
   async function closed(hadError) {
+    scram = null
     incoming = Buffer.alloc(0)
     remaining = 0
     incomings = null
+    lastWritten = null
     clearImmediate(nextWriteTimer)
     // GBrain (#6355): bytes still waiting for the cleared immediate belonged to this socket. Left in place, the next
     // connection's StartupMessage is appended to them and never scheduled for writing (the timer handle is not
@@ -625,12 +730,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
       // rejecting with nobody to hear it.
       query && query !== initial && queryError(query, Errors.connection('CONNECTION_CLOSED', options, socket))
       query = results = errorResponse = null
+      retries++
       return reconnect()
     }
 
     // GBrain (#6543 A6): a socket that closed under statements is a recovery the next completed startup reports.
     ;(query || sent.length) && (recovering = recovering || 'closed')
-    !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
+    // GBRA-133: a socket error rejects the statements in flight, but their rejection handlers run before 'close' and may
+    // issue more on this connection (a transaction's settings restore in its finally). Skipped on hadError, those stayed
+    // queued: the next socket's startup ReadyForQuery made one the current statement without ever sending it, so it hung
+    // until the in-flight watchdog (330 s) and the reservation waiting for that startup never got its connection.
+    ;(query || sent.length || deferredRetries.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
     // GBrain (#6543): the dead socket's ErrorResponse (a FATAL 57P01, a pooler's XX000) and its partial result belonged
     // to statements that just failed. Left in place, the replacement connection's startup ReadyForQuery handed that
     // error to its first statement, and a stale row count left holes at the start of the next result.
@@ -756,6 +866,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
   }
 
   function ReadyForQuery(x) {
+    if (initial && (channel_binding === 'require' || scram) && !authenticationComplete())
+      return
     connection.status = x[5]
     query && query === lastWritten && (lastWritten = null)
     connection.inflightSince = connection.inflightCap = 0
@@ -766,6 +878,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
       if (errorResponse) {
         // GBrain: a failed statement describes again next time instead of trusting shared parameter types.
         query.sharedTypes && options.shared_types.delete(query.typesKey)
+        query.prepared && query.generation === planGeneration && errorResponse.routine === 'RevalidateCachedQuery' && planGeneration++
         query.retried
           ? errored(query.retried)
           : query.prepared && retryRoutines.has(errorResponse.routine) && !query.cancelled
@@ -801,6 +914,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
           return terminate()
       }
 
+      // GBrain (#6930): the array types a pool for this database already fetched are applied without a round trip.
+      if (needsTypes && options.array_types && options.array_types.rows) {
+        needsTypes = false
+        options.array_types.rows.forEach(([oid, typarray]) => addArrayType(oid, typarray))
+      }
+
       if (needsTypes) {
         initial.reserve && (initial = null)
         return fetchArrayTypes()
@@ -817,7 +936,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
           options.onrecovered && options.onrecovered({ connection: id, cause })
         } catch (_) {}
       }
-      if (!reserving)
+      if (!reserving && (query || terminated))
         return
     }
 
@@ -891,7 +1010,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
     for (let i = 0; i < length; ++i)
       !query.statement.types[i] && (query.statement.types[i] = x.readUInt32BE(7 + i * 4))
 
-    query.prepare && (statements[query.signature] = query.statement)
+    // GBrain (GST-2260): a statement built before this connection's plan generation moved stays out of its new map.
+    query.prepare && query.generation === statementGeneration && (statements[query.signature] = query.statement)
     // GBrain: only built-in parameter types are shared; a database's own types may be recreated under a new oid.
     query.typesKey && query.statement.types.every(t => t > 0 && t < 16384)
       && options.shared_types.set(query.typesKey, query.statement.types.slice())
@@ -936,27 +1056,59 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
       return (query.resolve(query.statement), write(Sync))
   }
 
-  async function Authentication(x, type = x.readUInt32BE(5)) {
-    (
-      type === 3 ? AuthenticationCleartextPassword :
-      type === 5 ? AuthenticationMD5Password :
-      type === 10 ? SASL :
-      type === 11 ? SASLContinue :
-      type === 12 ? SASLFinal :
-      type !== 0 ? UnknownAuth :
-      noop
-    )(x, type)
+  async function Authentication(x) {
+    const peer = socket
+    try {
+      const type = x.readUInt32BE(5)
+      const handler = type === 0 ? authenticationComplete :
+        type === 3 ? AuthenticationCleartextPassword :
+        type === 5 ? AuthenticationMD5Password :
+        type === 10 ? SASL :
+        type === 11 ? SASLContinue :
+        type === 12 ? SASLFinal : UnknownAuth
+      await handler(x, type, peer)
+    } catch (err) {
+      if (socket === peer && !peer.destroyed) {
+        errored(err)
+        peer.destroy()
+      }
+    }
+  }
+
+  function authFailure(code, message) {
+    errored(Errors.generic(code, message))
+    socket.destroy()
+    return false
+  }
+
+  function bindingRequired() {
+    return authFailure('POSTGRES_CHANNEL_BINDING_REQUIRED', 'Postgres channel_binding=require could not be satisfied: server completed authentication without SCRAM-SHA-256-PLUS.')
+  }
+
+  function authenticationComplete() {
+    if (channel_binding === 'require' && !(scram && scram.usedPlus && scram.verified))
+      return bindingRequired()
+    if (scram && !scram.verified)
+      return authFailure('SASL_SIGNATURE_MISMATCH', 'The server did not return the correct signature')
+    return true
   }
 
   /* c8 ignore next 5 */
-  async function AuthenticationCleartextPassword() {
+  async function AuthenticationCleartextPassword(x, type, peer) {
+    if (channel_binding === 'require')
+      return bindingRequired()
     const payload = await Pass()
+    if (socket !== peer || peer.destroyed) return
     write(
       b().p().str(payload).z(1).end()
     )
   }
 
-  async function AuthenticationMD5Password(x) {
+  async function AuthenticationMD5Password(x, type, peer) {
+    if (channel_binding === 'require')
+      return bindingRequired()
+    if (!allow_md5_auth)
+      return authFailure('POSTGRES_MD5_AUTH_REFUSED', 'Postgres server requested legacy MD5 password authentication, which is refused by default. Migrate the database role to scram-sha-256, or explicitly opt in with allow_md5_auth=true or GBRAIN_PG_ALLOW_MD5_AUTH=1.')
     const payload = 'md5' + (
       await md5(
         Buffer.concat([
@@ -965,51 +1117,64 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
         ])
       )
     )
-    write(
-      b().p().str(payload).z(1).end()
-    )
+    if (socket === peer && !peer.destroyed)
+      write(b().p().str(payload).z(1).end())
   }
 
-  async function SASL() {
-    nonce = (await crypto.randomBytes(18)).toString('base64')
-    b().p().str('SCRAM-SHA-256' + b.N)
-    const i = b.i
-    write(b.inc(4).str('n,,n=*,r=' + nonce).i32(b.i - i - 4, i).end())
+  async function SASL(x, type, peer) {
+    const mechanisms = x.toString('utf8', 9).split(b.N).filter(Boolean)
+    const offersPlus = mechanisms.includes('SCRAM-SHA-256-PLUS')
+    const cbHash = channel_binding !== 'disable' && tlsServerEndPointHash(peer)
+    const usedPlus = offersPlus && !!cbHash
+    if (!usedPlus && channel_binding === 'require')
+      return authFailure('POSTGRES_CHANNEL_BINDING_REQUIRED', 'Postgres channel_binding=require could not negotiate SCRAM-SHA-256-PLUS.')
+    if (!usedPlus && !mechanisms.includes('SCRAM-SHA-256'))
+      return authFailure('SASL_MECHANISM_UNSUPPORTED', 'Server did not offer SCRAM-SHA-256 or SCRAM-SHA-256-PLUS')
+    const gs2 = usedPlus ? 'p=tls-server-end-point,,' : !offersPlus && cbHash ? 'y,,' : 'n,,'
+    const cbindInput = (usedPlus ? Buffer.concat([Buffer.from(gs2), cbHash]) : Buffer.from(gs2)).toString('base64')
+    const nonce = (await crypto.randomBytes(18)).toString('base64')
+    if (socket !== peer || peer.destroyed) return
+    const clientFirstBare = 'n=*,r=' + nonce
+    scram = { nonce, clientFirstBare, gs2, cbindInput, usedPlus, continued: false, serverSignature: null, verified: false }
+    const first = gs2 + clientFirstBare
+    write(b().p().str((usedPlus ? 'SCRAM-SHA-256-PLUS' : 'SCRAM-SHA-256') + b.N).i32(Buffer.byteLength(first)).str(first).end())
   }
 
-  async function SASLContinue(x) {
-    const res = x.toString('utf8', 9).split(',').reduce((acc, x) => (acc[x[0]] = x.slice(2), acc), {})
-
-    const saltedPassword = await crypto.pbkdf2Sync(
-      await Pass(),
-      Buffer.from(res.s, 'base64'),
-      parseInt(res.i), 32,
-      'sha256'
-    )
-
+  async function SASLContinue(x, type, peer) {
+    const state = scram
+    const serverFirst = x.toString('utf8', 9)
+    const res = Object.create(null)
+    for (const attr of serverFirst.split(',')) {
+      if (!/^[a-zA-Z]=/.test(attr) || attr[0] in res || attr[0] === 'm')
+        return authFailure('SASL_INVALID_MESSAGE', 'Invalid SCRAM server-first attributes')
+      res[attr[0]] = attr.slice(2)
+    }
+    const iterations = Number(res.i)
+    if (!state || state.continued || !res.r || !res.r.startsWith(state.nonce) || res.r.length === state.nonce.length
+      || !res.s || !/^[1-9][0-9]*$/.test(res.i) || !Number.isSafeInteger(iterations) || iterations > 1000000)
+      return authFailure('SASL_INVALID_MESSAGE', 'Invalid SCRAM server nonce, salt, or iteration count')
+    state.continued = true
+    const password = await Pass()
+    const salt = Buffer.from(res.s, 'base64')
+    const saltedPassword = typeof crypto.pbkdf2 === 'function'
+      ? await new Promise((resolve, reject) => crypto.pbkdf2(password, salt, iterations, 32, 'sha256', (err, key) => err ? reject(err) : resolve(key)))
+      : await crypto.pbkdf2Sync(password, salt, iterations, 32, 'sha256')
     const clientKey = await hmac(saltedPassword, 'Client Key')
-
-    const auth = 'n=*,r=' + nonce + ','
-               + 'r=' + res.r + ',s=' + res.s + ',i=' + res.i
-               + ',c=biws,r=' + res.r
-
-    serverSignature = (await hmac(await hmac(saltedPassword, 'Server Key'), auth)).toString('base64')
-
-    const payload = 'c=biws,r=' + res.r + ',p=' + xor(
+    const finalWithoutProof = 'c=' + state.cbindInput + ',r=' + res.r
+    const auth = state.clientFirstBare + ',' + serverFirst + ',' + finalWithoutProof
+    state.serverSignature = (await hmac(await hmac(saltedPassword, 'Server Key'), auth)).toString('base64')
+    const payload = finalWithoutProof + ',p=' + xor(
       clientKey, Buffer.from(await hmac(await sha256(clientKey), auth))
     ).toString('base64')
-
-    write(
-      b().p().str(payload).end()
-    )
+    if (socket === peer && !peer.destroyed && scram === state)
+      write(b().p().str(payload).end())
   }
 
   function SASLFinal(x) {
-    if (x.toString('utf8', 9).split(b.N, 1)[0].slice(2) === serverSignature)
-      return
-    /* c8 ignore next 5 */
-    errored(Errors.generic('SASL_SIGNATURE_MISMATCH', 'The server did not return the correct signature'))
-    socket.destroy()
+    const verifier = x.toString('utf8', 9).split(b.N, 1)[0].split(',')[0]
+    if (!scram || !scram.serverSignature || !verifier.startsWith('v=') || !equalSignature(verifier.slice(2), scram.serverSignature))
+      return authFailure('SASL_SIGNATURE_MISMATCH', 'The server did not return the correct signature')
+    scram.verified = true
   }
 
   function Pass() {
@@ -1049,6 +1214,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
       return
     }
     types.forEach(({ oid, typarray }) => addArrayType(oid, typarray))
+    options.array_types && (options.array_types.rows = types.map(({ oid, typarray }) => [oid, typarray]))
   }
 
   function addArrayType(oid, typarray) {
@@ -1299,6 +1465,83 @@ function parseError(x) {
     }
   }
   return error
+}
+
+function equalSignature(actual, expected) {
+  const a = Buffer.from(actual), b = Buffer.from(expected)
+  if (a.length !== b.length) return false
+  if (typeof crypto.timingSafeEqual === 'function') return crypto.timingSafeEqual(a, b)
+  let different = 0
+  for (let i = 0; i < a.length; i++) different |= a[i] ^ b[i]
+  return different === 0
+}
+
+function tlsServerEndPointHash(sock) {
+  if (!sock || !sock.encrypted || typeof sock.getPeerCertificate !== 'function') return null
+  try {
+    const peer = sock.getPeerCertificate(true)
+    if (!peer || !Buffer.isBuffer(peer.raw) || !peer.raw.length) return null
+    const raw = peer.raw
+    function tlv(offset, limit, tag) {
+      if (offset + 2 > limit || raw[offset++] !== tag) throw Error('Invalid DER tag')
+      let length = raw[offset++]
+      if (length >= 128) {
+        const n = length - 128
+        if (!n || n > 4 || offset + n > limit) throw Error('Invalid DER length')
+        length = raw.readUIntBE(offset, n)
+        offset += n
+      }
+      if (offset + length > limit) throw Error('Truncated DER')
+      return { start: offset, end: offset + length }
+    }
+    function oid(seq) {
+      const id = tlv(seq.start, seq.end, 6)
+      const arcs = []
+      let arc = 0
+      for (let i = id.start; i < id.end; i++) {
+        arc = arc * 128 + (raw[i] & 127)
+        if (!Number.isSafeInteger(arc)) throw Error('Invalid DER OID')
+        if (raw[i] < 128) {
+          if (!arcs.length) {
+            const first = Math.min(2, Math.floor(arc / 40))
+            arcs.push(first)
+            arc -= first * 40
+          }
+          arcs.push(arc)
+          arc = 0
+        }
+      }
+      if (!arcs.length || raw[id.end - 1] >= 128) throw Error('Incomplete DER OID')
+      return { value: arcs.join('.'), end: id.end }
+    }
+    const cert = tlv(0, raw.length, 48)
+    const tbs = tlv(cert.start, cert.end, 48)
+    const algorithm = tlv(tbs.end, cert.end, 48)
+    const signature = oid(algorithm)
+    let hash = {
+      '1.2.840.113549.1.1.4': 'sha256', '1.2.840.113549.1.1.5': 'sha256', '1.2.840.113549.1.1.11': 'sha256',
+      '1.2.840.10045.4.1': 'sha256', '1.2.840.10045.4.3.2': 'sha256', '1.2.840.10040.4.3': 'sha256', '2.16.840.1.101.3.4.3.2': 'sha256',
+      '1.2.840.113549.1.1.12': 'sha384', '1.2.840.10045.4.3.3': 'sha384',
+      '1.2.840.113549.1.1.13': 'sha512', '1.2.840.10045.4.3.4': 'sha512'
+    }[signature.value]
+    if (signature.value === '1.2.840.113549.1.1.10') {
+      hash = 'sha256'
+      if (signature.end < algorithm.end) {
+        const params = tlv(signature.end, algorithm.end, 48)
+        if (params.start < params.end && raw[params.start] === 160) {
+          const explicit = tlv(params.start, params.end, 160)
+          const hashId = oid(tlv(explicit.start, explicit.end, 48))
+          hash = {
+            '1.3.14.3.2.26': 'sha256', '2.16.840.1.101.3.4.2.1': 'sha256',
+            '2.16.840.1.101.3.4.2.2': 'sha384', '2.16.840.1.101.3.4.2.3': 'sha512'
+          }[hashId.value]
+        }
+      }
+    }
+    return hash ? crypto.createHash(hash).update(raw).digest() : null
+  } catch (_) {
+    return null
+  }
 }
 
 function md5(x) {

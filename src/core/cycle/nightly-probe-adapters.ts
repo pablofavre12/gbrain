@@ -20,6 +20,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import type { RunOpts } from '../../commands/eval-longmemeval.ts';
 import type { RunCrossModalOpts } from '../../commands/eval-cross-modal.ts';
 import { dimensionScoreKey } from '../cross-modal-eval/runner.ts';
+import { READER_SYSTEM_TEXT } from '../../eval/longmemeval/reader.ts';
 import { redactSecrets } from '../../eval/longmemeval/run-config.ts';
 import type { QualityProbeFailure } from '../audit-quality-probe.ts';
 import type { NightlyProbeModelRoutes, NightlyProbeSlotId } from './nightly-probe-routes.ts';
@@ -95,10 +96,36 @@ export async function runLongMemEvalForProbe(args: LongMemEvalProbeArgs): Promis
  * `--model` and the extractor `RunOpts.extractorModel`. `--no-embed-cache`
  * (C-N5): the cache swaps the gateway's process-global embed transport for
  * the run, which inside the daemon would also catch every other embed call.
+ * `--reader-mode direct` (#6627): the judge grades DIRECTNESS, and the notes
+ * reader's whole notes-plus-reasoning text becomes the hypothesis, so the
+ * probe uses the original terse reader. The shared reader prompts stay as-is.
  */
+export const PROBE_READER_PROMPT_VERSION = 'gbrain-lme-reader-v5-probe-direct';
+
+/**
+ * Nightly quality probe reader prompt: preserves the frozen LongMemEval direct
+ * reader's untrusted-session boundary and explicit abstention rule verbatim,
+ * while instructing the answerer to lead directly with the factual answer
+ * without retrieval/session provenance preambles unless provenance is asked
+ * for or the evidence is genuinely uncertain or conflicting.
+ */
+export const PROBE_READER_SYSTEM_TEXT =
+  `${READER_SYSTEM_TEXT} ` +
+  `When the retrieved sessions contain the answer, lead directly with the factual answer ` +
+  `without meta-provenance preambles or caveats (such as "According to the retrieved session..." ` +
+  `or "Note that this comes from the assistant's reply...") unless the question specifically ` +
+  `asks for provenance or there is genuine uncertainty or conflicting evidence.`;
+
 export function buildLongMemEvalProbeCall(args: LongMemEvalProbeArgs): { argv: string[]; runOpts: RunOpts } {
-  const argv = [args.fixturePath, '--output', args.outputPath, '--no-embed-cache'];
-  const runOpts: RunOpts = { searchConfigSnapshot: args.searchConfigSnapshot, exitOnError: false };
+  const argv = [args.fixturePath, '--output', args.outputPath, '--no-embed-cache', '--reader-mode', 'direct'];
+  const runOpts: RunOpts = {
+    searchConfigSnapshot: args.searchConfigSnapshot,
+    exitOnError: false,
+    readerPromptOverride: {
+      system: PROBE_READER_SYSTEM_TEXT,
+      promptVersion: PROBE_READER_PROMPT_VERSION,
+    },
+  };
   if (args.modelRoutes) {
     argv.push('--model', args.modelRoutes.reader.model);
     runOpts.extractorModel = args.modelRoutes.extractor.model;
@@ -148,7 +175,11 @@ const SLOT_FLAGS: ReadonlyArray<readonly [NightlyProbeSlotId, string]> = [
  * `--slot-<x>-model` flag, which wins over the #4636 substitution, and with
  * routes the batch keeps the gateway the caller refreshed from the brain
  * (`useConfiguredGateway`) instead of rebuilding it from the file plane.
- * With no routes the call is the pre-#5872 one.
+ * With no routes the call is the pre-#5872 one. `--concurrent 1` (#7534):
+ * every judge call reserves its worst case against the run cap until it
+ * settles, so questions run one at a time (each question's judges still run
+ * together) and a cap that pays for the probe is not refused for holding
+ * several questions' worst cases at once.
  */
 export function buildCrossModalProbeCall(args: CrossModalProbeArgs): { argv: string[]; opts: RunCrossModalOpts } {
   const argv = [
@@ -158,6 +189,8 @@ export function buildCrossModalProbeCall(args: CrossModalProbeArgs): { argv: str
     args.summaryPath,
     '--max-usd',
     String(args.maxUsd),
+    '--concurrent',
+    '1',
     '--dimensions',
     PROBE_QA_DIMENSIONS.join(','),
     '--yes',

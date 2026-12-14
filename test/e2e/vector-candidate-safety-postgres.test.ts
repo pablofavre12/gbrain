@@ -83,13 +83,15 @@ import type { SearchOpts } from '../../src/core/types.ts';
   }, 60_000);
 
   test('older-extension compatibility uses one explicitly exact and identically scoped fallback', async () => {
-    const capability = engine as unknown as { vectorIterativeScan?: Promise<boolean> };
+    const capability = engine as unknown as { vectorIterativeScan?: Promise<boolean>; vectorIterativeScanSupported: () => Promise<boolean> };
     const previous = capability.vectorIterativeScan;
+    const hasIterative = await capability.vectorIterativeScanSupported();
     const start = statements.length;
-    capability.vectorIterativeScan = Promise.resolve(false);
-    await engine.executeRaw('SET enable_seqscan = off');
-    await engine.executeRaw('SET enable_sort = off');
     try {
+      capability.vectorIterativeScan = Promise.resolve(false);
+      await engine.executeRaw('SET enable_seqscan = off');
+      await engine.executeRaw('SET enable_sort = off');
+      if (hasIterative) await engine.executeRaw("SET hnsw.iterative_scan = 'off'");
       const events: unknown[] = [];
       const hits = await engine.searchVector(candidateVector, { ...opts, onVectorPoolMeta: meta => events.push(meta) });
       expect(hits).toHaveLength(75);
@@ -103,6 +105,7 @@ import type { SearchOpts } from '../../src/core/types.ts';
       capability.vectorIterativeScan = previous;
       await engine.executeRaw('RESET enable_seqscan');
       await engine.executeRaw('RESET enable_sort');
+      if (hasIterative) await engine.executeRaw('RESET hnsw.iterative_scan');
     }
   }, 60_000);
 
@@ -121,7 +124,7 @@ import type { SearchOpts } from '../../src/core/types.ts';
       const hits = await engine.searchVector(query, { limit: 75, embeddingColumn: candidateColumn });
       const annMs = performance.now() - annStart;
       const captured = statements[firstStatement];
-      const exactSql = captured.sql.replace('ORDER BY cc."embedding_candidate_fixture" <=> $1::vector', 'ORDER BY (cc."embedding_candidate_fixture" <=> $1::vector) + 0');
+      const exactSql = captured.sql.replace('ORDER BY cc."embedding_candidate_fixture" <=> $1::text::vector', 'ORDER BY (cc."embedding_candidate_fixture" <=> $1::text::vector) + 0');
       expect(exactSql).not.toBe(captured.sql);
       const params = [...captured.params];
       params[1] = null;
@@ -162,13 +165,15 @@ import type { SearchOpts } from '../../src/core/types.ts';
   });
 
   test('the exact fallback is server-cancelled at the remaining deadline and preserves ANN survivors', async () => {
-    const capability = engine as unknown as { vectorIterativeScan?: Promise<boolean> };
+    const capability = engine as unknown as { vectorIterativeScan?: Promise<boolean>; vectorIterativeScanSupported: () => Promise<boolean> };
     const previous = capability.vectorIterativeScan;
-    capability.vectorIterativeScan = Promise.resolve(false);
-    await engine.executeRaw('SET enable_seqscan = off');
-    await engine.executeRaw('SET enable_sort = off');
-    delayExact = true;
+    const hasIterative = await capability.vectorIterativeScanSupported();
     try {
+      capability.vectorIterativeScan = Promise.resolve(false);
+      await engine.executeRaw('SET enable_seqscan = off');
+      await engine.executeRaw('SET enable_sort = off');
+      if (hasIterative) await engine.executeRaw("SET hnsw.iterative_scan = 'off'");
+      delayExact = true;
       const events: Array<{ reason?: string; exactFallback?: boolean }> = [];
       const start = performance.now();
       const hits = await engine.searchVector(candidateVector, { ...opts, onVectorPoolMeta: meta => events.push(meta) });
@@ -183,6 +188,7 @@ import type { SearchOpts } from '../../src/core/types.ts';
       capability.vectorIterativeScan = previous;
       await engine.executeRaw('RESET enable_seqscan');
       await engine.executeRaw('RESET enable_sort');
+      if (hasIterative) await engine.executeRaw('RESET hnsw.iterative_scan');
     }
   }, 30_000);
 });

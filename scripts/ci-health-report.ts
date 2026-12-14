@@ -51,7 +51,7 @@ export const TARGETS = { master: 0.95, pr: 0.9 };
 export const STRESS_JOB = 'stress-changed-tests';
 const AGGREGATORS = new Set(['test-status', 'e2e-status']);
 const WORKFLOWS = [
-  { file: 'test.yml', name: 'Test', shard: /^test \(\d+\)$/, lane: 'unit' },
+  { file: 'test.yml', name: 'Test', shard: /^test \(\d+(?:, \d+)*\)$/, lane: 'unit' },
   { file: 'e2e.yml', name: 'E2E Tests', shard: /^Selected E2E \(diff-relevant\)/, lane: 'e2e' },
 ] as const;
 const WATCHED = ['test.yml', 'e2e.yml', 'heavy-tests.yml', 'scale-tier.yml', 'macos-validation.yml', 'semgrep.yml', 'osv-scanner.yml', 'ci-health.yml'];
@@ -131,7 +131,7 @@ export function coverage(runs: Run[]): Coverage {
 export function classify(jobs: Job[]): keyof Omit<Classification, 'unread'> {
   const failing = jobs.filter(j => (j.conclusion === 'failure' || j.conclusion === 'timed_out' || j.conclusion === 'startup_failure') && !AGGREGATORS.has(j.name));
   if (failing.length && failing.every(j => j.name === STRESS_JOB)) return 'stress_gate';
-  const setup = /^(set up job|initialize containers|.*(install|checkout|setup-bun|cache|download|docker|service).*)$/i;
+  const setup = /^(set up job|initialize containers|.*(install|check ?out|setup-bun|cache|download|docker|service).*)$/i;
   if (failing.some(j => j.conclusion !== 'failure' || (j.steps ?? []).some(s => s.conclusion === 'failure' && setup.test(s.name)))) return 'infrastructure';
   return 'test';
 }
@@ -250,7 +250,7 @@ export function renderHealth(data: HealthData): string {
   const steps: string[] = [];
   for (const f of data.failing_files.slice(0, 3)) steps.push(`Fix the flake or regression in \`${f.file}\` (${f.count} failure annotations in the window); reproduce with \`bun run test:stress ${f.file} --iterations 10\`.`);
   for (const w of data.workflows) {
-    if (w.miner && (w.spread.mean_ratio ?? 0) > SPREAD_LIMIT) steps.push(`Shards in ${w.workflow} are unbalanced (mean slowest/mean ${ratio(w.spread.mean_ratio)} > ${SPREAD_LIMIT}): \`${w.miner}\`, then commit the weights.`);
+    if (w.miner && (w.spread.mean_ratio ?? 0) > SPREAD_LIMIT) steps.push(`Shards in ${w.workflow} are unbalanced (mean slowest/mean ${ratio(w.spread.mean_ratio)} > ${SPREAD_LIMIT}): check the CI shard-weight cache or inspect locally with \`${w.miner}\`.`);
   }
   for (const c of data.criteria.filter(x => x.verdict === 'missed')) steps.push(`Exit criterion missed: ${c.name} at ${pct(c.rate)} (target ${pct(c.target)}). Record it on this issue and fix the top failing files above; a missed acceptance window gets a follow-up issue. Docs: ${DOCS}`);
   for (const c of data.criteria.filter(x => x.verdict === 'indeterminate')) steps.push(`Exit criterion indeterminate: ${c.name} (${c.why}). It is not satisfied; re-run the report (\`gh workflow run ci-health.yml -f since=${data.since} -f until=${data.until} -f dry_run=false\`) once the API reads in full.`);

@@ -56,7 +56,7 @@ for (const kind of testBackends()) {
       if (scratch) rmSync(scratch, { recursive: true, force: true });
     });
     const check = (name: string, fn: () => Promise<void>) => test(name, () => withEnv({ GBRAIN_HOME: scratch }, fn), 120_000);
-    async function fixture() {
+    async function fixture(body = 'Current') {
       await registerLocalWriter(engine, 'cli');
       const sourceId = `embedding-${randomUUID()}`;
       const [source] = await engine.executeRaw<{ incarnation: string }>('INSERT INTO sources(id,name) VALUES($1,$1) RETURNING incarnation', [sourceId]);
@@ -68,7 +68,7 @@ for (const kind of testBackends()) {
       const row = (await claimNextWrite(engine, localHostId()))!;
       expect(row.id).toBe(admitted.id);
       await publishMutation(engine, row, { observedRevision: null, apply: async tx => {
-        await tx.putPage('page', page('Current'), { sourceId }); return {};
+        await tx.putPage('page', page(body), { sourceId }); return {};
       } }, localHostId());
       const prepared = (await readProjectionSnapshot(engine, 'page', sourceId, { allowUnsealed: true }))!;
       await installPageProjection(engine, prepared, [{ chunk_index: 0, chunk_source: 'compiled_truth', chunk_text: 'Current' }], { seal: true });
@@ -100,10 +100,20 @@ for (const kind of testBackends()) {
         'SELECT state,attempts,error_code,EXTRACT(EPOCH FROM next_attempt_at-now())*1000 AS wait_ms FROM persistence_effects WHERE id=$1', [effectId]))[0];
     }
 
+    check('large pages: a page held by embed.max_usd_per_page completes its effect without calling the provider', async () => {
+      const f = await fixture('x'.repeat(1024 * 1024 + 10));
+      await engine.executeRaw("INSERT INTO page_embedding_budget (page_id, state, reason) VALUES ($1, 'held', 'upgrade_backfill')", [f.snapshot.page.id]);
+      let calls = 0;
+      await run(async () => { calls++; return vectors(); });
+      expect(calls).toBe(0);
+      expect((await state(f.effectId)).state).toBe('committed');
+      expect((await readProjectionSnapshot(engine, 'page', f.sourceId))!.chunks[0].embedding).toBeNull();
+    });
+
     check('already-complete projection uses provenance without reading vectors or calling the provider', async () => {
       const f = await fixture();
       const prepared = (await readProjectionSnapshot(engine, 'page', f.sourceId))!;
-      expect(await installPageEmbeddings(engine, prepared, [{ chunk_index: 0, chunk_source: 'compiled_truth', chunk_text: 'Current', embedding: vectors()[0], model }], signature)).toBe(true);
+      expect((await installPageEmbeddings(engine, prepared, [{ chunk_index: 0, chunk_source: 'compiled_truth', chunk_text: 'Current', embedding: vectors()[0], model }], signature)).complete).toBe(true);
       expect((await readProjectionSnapshot(engine, 'page', f.sourceId))!.chunks[0].embedding).toBeNull();
       let calls = 0;
       await run(async () => { calls++; return vectors(); });
@@ -252,6 +262,36 @@ for (const kind of testBackends()) {
       expect(await state(f.effectId)).toMatchObject({ state: 'failed', attempts: 1, error_code: 'embedding_budget_refused' });
     });
 
+    check('#7772 a stop signal that fires in the invocation preflight retries as embedding_aborted, not budget-refused', async () => {
+      const f = await fixture();
+      const controller = new AbortController();
+      let calls = 0;
+      let failure: unknown;
+      await run(async () => {
+        controller.abort(new Error('consumer stopped'));
+        try { return await invokeAI({ operation: 'embed', kind: 'embedding', model }, async () => { calls++; return vectors(); }, () => null); }
+        catch (error) { failure = error; throw error; }
+      }, controller.signal);
+      expect(calls).toBe(0);
+      expect(isAIInvocationPolicyError(failure)).toBe(true);
+      expect(await state(f.effectId)).toMatchObject({ state: 'queued', attempts: 1, error_code: 'embedding_aborted' });
+      await due(f.effectId);
+      await run(async () => { calls++; return vectors(); });
+      expect(calls).toBe(1);
+      expect(await state(f.effectId)).toMatchObject({ state: 'committed', attempts: 2 });
+    });
+
+    check('#7772 a real admission refusal while the stop signal is live still fails as budget-refused', async () => {
+      const f = await fixture();
+      const controller = new AbortController();
+      let calls = 0;
+      await withAIInvocationGuard(async () => { throw new Error('budget refused'); }, () => run(async () =>
+        invokeAI({ operation: 'embed', kind: 'embedding', model }, async () => { calls++; return vectors(); }, () => null), controller.signal));
+      expect(controller.signal.aborted).toBe(false);
+      expect(calls).toBe(0);
+      expect(await state(f.effectId)).toMatchObject({ state: 'failed', attempts: 1, error_code: 'embedding_budget_refused' });
+    });
+
     check('rate-limit failures retain the existing provider-hint backoff', async () => {
       const f = await fixture();
       await run(async () => { throw Object.assign(new Error('Please try again in 120s'), { status: 429 }); });
@@ -307,9 +347,9 @@ for (const kind of testBackends()) {
       const successor = randomUUID();
       let renewals = 0;
       const observed = new Proxy(engine, { get(target, key) {
-        if (key === 'executeRawDirect') return async (...args: Parameters<BrainEngine['executeRawDirect']>) => {
-          if (args[0].includes('UPDATE persistence_effects SET claim_expires_at')) renewals++;
-          return target.executeRawDirect(...args);
+        if (key === 'renewEffectClaim') return async (...args: Parameters<BrainEngine['renewEffectClaim']>) => {
+          renewals++;
+          return target.renewEffectClaim(...args);
         };
         const value = Reflect.get(target, key, target);
         return typeof value === 'function' ? value.bind(target) : value;
@@ -404,9 +444,9 @@ for (const kind of testBackends()) {
             if (boundary === 'policy' && inject && name === 'embedding_disabled') storageFailure();
             return target.getConfig(name);
           };
-          if (key === 'executeRawDirect') return async (...args: Parameters<BrainEngine['executeRawDirect']>) => {
-            if (boundary === 'renewal' && inject && args[0].includes('UPDATE persistence_effects SET claim_expires_at')) storageFailure();
-            return target.executeRawDirect(...args);
+          if (key === 'renewEffectClaim') return async (...args: Parameters<BrainEngine['renewEffectClaim']>) => {
+            if (boundary === 'renewal' && inject) storageFailure();
+            return target.renewEffectClaim(...args);
           };
           const value = Reflect.get(target, key, target);
           return typeof value === 'function' ? value.bind(target) : value;
@@ -518,9 +558,9 @@ for (const kind of testBackends()) {
     if (kind === 'postgres') check('success, provider failure, cancellation and invalid vectors all stop the heartbeat', async () => {
       let renewals = 0;
       const observed = new Proxy(engine, { get(target, key) {
-        if (key === 'executeRawDirect') return async (...args: Parameters<BrainEngine['executeRawDirect']>) => {
-          if (args[0].includes('UPDATE persistence_effects SET claim_expires_at')) renewals++;
-          return target.executeRawDirect(...args);
+        if (key === 'renewEffectClaim') return async (...args: Parameters<BrainEngine['renewEffectClaim']>) => {
+          renewals++;
+          return target.renewEffectClaim(...args);
         };
         const value = Reflect.get(target, key, target);
         return typeof value === 'function' ? value.bind(target) : value;

@@ -7,7 +7,7 @@
 # (`bun scripts/check-engine-sql-ratchet.ts --prune` drops stale rows). A new
 # SQL-bearing engine member never gets a row: move the SQL, or mark it
 # `// engine-sql-ok: <reason>`.
-# docs/TESTING.md#engine-sql-ratchet
+# docs/ci-guards.md#engine-sql-ratchet
 migrated	chunks
 migrated	cjk-search
 migrated	code-edges
@@ -15,6 +15,7 @@ migrated	facts
 migrated	files
 migrated	health
 migrated	links
+migrated	page-body
 migrated	pages
 migrated	salience
 migrated	sources
@@ -33,7 +34,6 @@ method	src/core/pglite-engine.ts	PGLiteEngine.getStats
 method	src/core/pglite-engine.ts	PGLiteEngine.listConfigKeys
 method	src/core/pglite-engine.ts	PGLiteEngine.listEvalCandidates
 method	src/core/pglite-engine.ts	PGLiteEngine.listEvalCaptureFailures
-method	src/core/pglite-engine.ts	PGLiteEngine.logEvalCandidate
 method	src/core/pglite-engine.ts	PGLiteEngine.logEvalCaptureFailure
 method	src/core/pglite-engine.ts	PGLiteEngine.logIngest
 method	src/core/pglite-engine.ts	PGLiteEngine.mergeOntologyFact
@@ -48,7 +48,6 @@ method	src/core/pglite-engine.ts	PGLiteEngine.unsetConfig
 method	src/core/pglite-engine.ts	probePgliteScratchStore
 method	src/core/pglite-engine/checkpoint-guard.ts	PgliteCheckpointGuard.issueProbe
 method	src/core/pglite-engine/code-edges.ts	getEdgesByChunk
-method	src/core/postgres-engine.ts	PostgresEngine._searchKeywordCJK
 method	src/core/postgres-engine.ts	PostgresEngine.deleteEvalCandidatesBefore
 method	src/core/postgres-engine.ts	PostgresEngine.getAllConfig
 method	src/core/postgres-engine.ts	PostgresEngine.getConfig
@@ -56,11 +55,9 @@ method	src/core/postgres-engine.ts	PostgresEngine.getDreamVerdict
 method	src/core/postgres-engine.ts	PostgresEngine.getIngestLog
 method	src/core/postgres-engine.ts	PostgresEngine.getRawData
 method	src/core/postgres-engine.ts	PostgresEngine.getStats
-method	src/core/postgres-engine.ts	PostgresEngine.initSchema
 method	src/core/postgres-engine.ts	PostgresEngine.listConfigKeys
 method	src/core/postgres-engine.ts	PostgresEngine.listEvalCandidates
 method	src/core/postgres-engine.ts	PostgresEngine.listEvalCaptureFailures
-method	src/core/postgres-engine.ts	PostgresEngine.logEvalCandidate
 method	src/core/postgres-engine.ts	PostgresEngine.logEvalCaptureFailure
 method	src/core/postgres-engine.ts	PostgresEngine.logIngest
 method	src/core/postgres-engine.ts	PostgresEngine.mergeOntologyFact
@@ -73,6 +70,4 @@ method	src/core/postgres-engine.ts	PostgresEngine.searchKeywordChunks
 method	src/core/postgres-engine.ts	PostgresEngine.setConfig
 method	src/core/postgres-engine.ts	PostgresEngine.sweepDreamVerdicts
 method	src/core/postgres-engine.ts	PostgresEngine.unsetConfig
-method	src/core/postgres-engine.ts	PostgresEngine.withScopedReadTransaction
 method	src/core/postgres-engine/init-schema-lock.ts	acquireInitSchemaAdvisoryLock
-method	src/core/postgres-engine/init-schema-lock.ts	lockHolderPid

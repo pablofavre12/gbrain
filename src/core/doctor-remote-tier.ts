@@ -18,8 +18,9 @@ import type { GBrainConfig } from './config.ts';
 import { callRemoteTool, listRemoteTools, RemoteMcpError, unpackToolResult } from './mcp-client.ts';
 import { isScopeErrorCode } from './error-catalogue.ts';
 import { opError } from './ops/contract.ts';
-import { renderCliError } from './agent-output.ts';
+import { renderCliError, shellQuote } from './agent-output.ts';
 import { setCliExitVerdict, writeJsonDocument } from './cli-force-exit.ts';
+import { PAGE_CHECK_NAMES } from './doctor-categories.ts';
 
 /** The checks `get_brain_health` answers, and the band each is read from. */
 export const BAND_CHECKS: ReadonlySet<string> = new Set(['persistence_capacity', 'persistence_terminal_failures']);
@@ -53,17 +54,60 @@ export function bandChecks(bands: BandsResult, only: ReadonlySet<string> | null)
   return checks;
 }
 
+const VALID_DOCTOR_TIERS: ReadonlySet<string> = new Set(['ops', 'quick', 'standard', 'deep']);
+
+/** Build the brain-host argv matching the thin-client doctor request so handoffs suggest the right flags. */
+function hostDoctorArgv(req: { tier?: string; only: ReadonlySet<string> | null; alert?: boolean; priority?: string }): string[] {
+  const argv = ['gbrain', 'doctor'];
+  if (req.alert) argv.push('--alert');
+  if (req.priority && req.priority !== 'all') argv.push('--priority', req.priority);
+  if (req.tier && VALID_DOCTOR_TIERS.has(req.tier)) argv.push('--tier', req.tier);
+  const isDefaultAlertOnly = Boolean(
+    req.alert && req.only && req.only.size === PAGE_CHECK_NAMES.size && [...req.only].every((n) => PAGE_CHECK_NAMES.has(n)),
+  );
+  if (req.only && req.only.size > 0 && !isDefaultAlertOnly) argv.push('--only', [...req.only].join(','));
+  if (argv.length === 2) argv.push('--tier', 'ops');
+  argv.push('--json');
+  return argv;
+}
+
 /** `tier` / `only` as parsed by the doctor dispatch (src/cli/commands/doctor.ts); `label` names the request in the handoff. */
-export async function runScopedRemoteDoctor(config: GBrainConfig, req: { tier?: string; only: ReadonlySet<string> | null; json: boolean; label: string }): Promise<void> {
+export async function runScopedRemoteDoctor(config: GBrainConfig, req: { tier?: string; only: ReadonlySet<string> | null; json: boolean; label: string; alert?: boolean; priority?: string }): Promise<void> {
   const { tier, only, json } = req;
-  const handoff = (why: string) => {
+  if (tier !== undefined && !VALID_DOCTOR_TIERS.has(tier)) {
+    const out = renderCliError(
+      opError('invalid_params', `Unknown doctor tier: ${tier}`, 'Valid tiers: ops, quick, standard, deep.'),
+      { json, command: 'doctor', tty: !!process.stderr.isTTY },
+    );
+    if (out.stdout) process.stdout.write(out.stdout);
+    if (out.stderr) process.stderr.write(out.stderr);
+    setCliExitVerdict(out.exitCode);
+    return;
+  }
+  const hostArgv = hostDoctorArgv(req);
+  const hostCmd = shellQuote(hostArgv);
+  const handoff = (why: string, canUpgradeServe = true) => {
+    const suggestion = canUpgradeServe
+      ? `Run ${hostCmd} on the brain host, or upgrade and restart its serve.`
+      : `Run ${hostCmd} on the brain host.`;
     const out = renderCliError(opError('doctor_tier_unavailable', `The remote brain cannot answer gbrain doctor ${req.label} for this client: ${why}`,
-      'Run gbrain doctor --tier ops --json on the brain host, or upgrade and restart its serve.'), { json, command: 'doctor', tty: !!process.stderr.isTTY });
+      suggestion, {
+        fix: {
+          argv: hostArgv,
+          consent: [],
+          actor: 'host_admin',
+          requires_exclusive: false,
+          why: canUpgradeServe
+            ? 'Runs the requested doctor command on the brain host (or after upgrading and restarting its serve).'
+            : 'Runs the requested doctor command on the brain host.',
+        },
+      }), { json, command: 'doctor', tty: !!process.stderr.isTTY });
     if (out.stdout) process.stdout.write(out.stdout);
     if (out.stderr) process.stderr.write(out.stderr);
     setCliExitVerdict(out.exitCode);
   };
-  if (tier !== undefined && tier !== 'ops') return handoff(`only the ops tier is served remotely (the ${tier} tier runs on the brain host).`);
+  if (req.priority !== undefined && req.priority !== 'all') return handoff(`--priority ${req.priority} runs only on the brain host (the serve does not filter by priority).`, false);
+  if (tier !== undefined && tier !== 'ops') return handoff(`only the ops tier is served remotely (the ${tier} tier runs on the brain host).`, false);
 
   const tools = await listRemoteTools(config);
   const runDoctor = tools.find((t) => t.name === 'run_doctor');
@@ -71,6 +115,7 @@ export async function runScopedRemoteDoctor(config: GBrainConfig, req: { tier?: 
   if (runDoctor && needs.every((p) => runDoctor.params.includes(p))) {
     try {
       const report = unpackToolResult<{ status: string; checks: unknown[] }>(await callRemoteTool(config, 'run_doctor', { ...(tier ? { tier } : {}), ...(only ? { only: [...only] } : {}) }));
+      if (req.alert) return printAlert(report, json);
       return print(report, json);
     } catch (e) {
       if (!(e instanceof RemoteMcpError && isScopeErrorCode(e.detail?.code, e.detail?.canonical_code, e.detail?.reason))) throw e;
@@ -86,6 +131,24 @@ export async function runScopedRemoteDoctor(config: GBrainConfig, req: { tier?: 
   return handoff(runDoctor || tools.some((t) => t.name === 'get_brain_health')
     ? `this token cannot run ${only ? `the ${[...only].join(', ')} check(s)` : 'the ops tier'} remotely and the read-scope bands do not cover ${only ? 'them' : 'every ops section'}.`
     : 'the serve predates the doctor ops tier (run_doctor lists no tier or only parameter and get_brain_health is not served).');
+}
+
+/**
+ * W4 `gbrain doctor --alert` on a thin client: the serve ran the page-class checks (run_doctor `only`); exit by its
+ * alert verdict with this client's consecutive-unknown count. A serve older than the alert reports none: unknown.
+ */
+async function printAlert(report: Record<string, unknown>, json: boolean): Promise<void> {
+  const { recordAlertStreak, alertExitCode, ALERT_DOCS } = await import('../commands/doctor/alert.ts');
+  const served = report.alert as import('../commands/doctor/alert.ts').DoctorAlert | undefined;
+  const alert = recordAlertStreak(served ?? { level: 'unknown', items: [], unknown: [], docs: ALERT_DOCS });
+  if (!served) process.stderr.write('[gbrain doctor] the remote serve predates doctor --alert, so the verdict is unknown; upgrade and restart it.\n');
+  if (json) void writeJsonDocument(JSON.stringify({ ...report, alert }));
+  else {
+    console.log(`Alert (remote): ${alert.level}`);
+    for (const item of alert.items) console.log(`  [ACT] ${item.check}: ${item.fix?.command ?? item.fix?.user_message ?? item.code}`);
+    for (const item of alert.unknown) console.log(`  [UNKNOWN] ${item.check}: ${item.message}`);
+  }
+  setCliExitVerdict(alertExitCode(alert.level));
 }
 
 function print(report: { status: string; checks: unknown[] } & Record<string, unknown>, json: boolean): void {

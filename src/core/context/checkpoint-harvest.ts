@@ -36,10 +36,13 @@ import type { BrainEngine } from '../engine.ts';
 import type { CapabilityReport } from '../capability.ts';
 import { acquireCorpusClaim, CORPUS_CLAIM_SUFFIX, CORPUS_INGESTED_SUFFIX } from '../sweep.ts';
 import { appendCheckpointManifest } from './session-state.ts';
-import { corpusFileSessionId, corpusTextForExtraction, parseSegmentFileName, readSegmentLedger, selfCaptureSidecarJson, HARVEST_RECEIPT_SUFFIX } from './corpus-segments.ts';
-import { corpusFileStat, readCorpusProgress, runCorpusWindows } from './corpus-windows.ts';
+import { corpusFileSessionId, parseSegmentFileName, readSegmentLedger, selfCaptureSidecarJson, HARVEST_RECEIPT_SUFFIX } from './corpus-segments.ts';
+import { extractableCorpusText } from './ambient-recall-strip.ts';
+import { corpusFileStat, readCorpusProgress, runCorpusTurn, runCorpusWindows } from './corpus-windows.ts';
 import { isClaudeCliSelfSessionId } from '../ai/providers/claude-cli-scratch.ts';
 import { writeHeartbeat } from './hook-heartbeat.ts';
+import { speakerOf } from './session-speaker.ts';
+import { resolveNoiseScrubberConfig } from '../facts/noise-scrubber-config.ts';
 import { OperationError } from '../ops/contract.ts';
 
 /** Bounded queue — overflow is a typed skip; the sweep backstop extracts later. */
@@ -409,6 +412,7 @@ async function runOne(job: HarvestJob): Promise<{
       if (!(await isFactsExtractionEnabled(job.engine))) {
         return { outcome: 'degraded', reason: 'extraction_disabled' };
       }
+      if (await writerRefused(job)) return { outcome: 'degraded', reason: 'writer_coordinator_required' };
 
       const fileStat = corpusFileStat(await stat(full));
       const raw = await readFile(full, 'utf-8');
@@ -427,15 +431,20 @@ async function runOne(job: HarvestJob): Promise<{
       currentAbort = abort;
       let run: Awaited<ReturnType<typeof runCorpusWindows>>;
       try {
-        // Paste stripping happens per turn inside the window planner (#5812).
+        // Paste stripping & noise projection happen per turn inside the window planner (#5812, GST-5464).
+        const noiseCfg = await resolveNoiseScrubberConfig(job.engine);
+        if (noiseCfg.modeReadError) return { outcome: 'degraded', reason: 'noise_config_read_error' };
+        const scrubberMode = noiseCfg.mode;
         run = await runCorpusWindows({
-          full, raw, fileStat, maxWindows: 1, overBudget: () => false, signal: abort.signal,
+          full, raw, fileStat, maxWindows: 1, overBudget: () => false, signal: abort.signal, scrubberMode,
+          failures: { fingerprint: await harvestFingerprint(job) },
           ...(job.sourceIncarnation ? { source: { id: job.sourceId, incarnation: job.sourceIncarnation } } : {}),
           extract: (text) => runFactsPipeline(text, {
             engine: job.engine,
             sourceId: job.sourceId,
             sessionId: job.sessionId,
             source: 'hook:compact',
+            ...speakerOf(full),
             mode: 'inline',
             remote: false,
             abortSignal: abort.signal,
@@ -452,6 +461,9 @@ async function runOne(job: HarvestJob): Promise<{
       if (abort.signal.aborted || run.status === 'aborted') return { outcome: 'degraded', reason: 'aborted' };
       if (run.status === 'contended') return { outcome: 'degraded', reason: 'claimed_elsewhere' };
       if (run.status === 'source_changed') return { outcome: 'degraded', reason: 'corpus_source_changed' };
+      // #6786/#6785: nothing was recorded for window 1; the sweep retries it under the same gates.
+      if (run.status === 'unavailable') return { outcome: 'degraded', reason: 'extract_skipped_chat_unavailable' };
+      if (run.status === 'backoff' || run.status === 'dead_lettered') return { outcome: 'degraded', reason: `corpus_window_${run.status}` };
       windowsPending = run.status !== 'complete';
       const r = run.result;
 
@@ -582,31 +594,52 @@ async function runWritebackTurn(job: HarvestJob, full: string, ingestedPath: str
   if (!(await isFactsExtractionEnabled(job.engine))) {
     return { outcome: 'degraded', reason: 'extraction_disabled' };
   }
+  if (await writerRefused(job)) return { outcome: 'degraded', reason: 'writer_coordinator_required' };
 
   const raw = await readFile(full, 'utf-8');
   const { runFactsPipeline } = await import('../facts/backstop.ts');
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), job.timeoutMs ?? HARVEST_JOB_TIMEOUT_MS);
   currentAbort = abort;
-  let r: Awaited<ReturnType<typeof runFactsPipeline>>;
+  let turn: Awaited<ReturnType<typeof runCorpusTurn>>;
   try {
-    r = await runFactsPipeline(corpusTextForExtraction(job.file, raw), {
-      engine: job.engine,
-      sourceId: job.sourceId,
-      sessionId: job.sessionId,
-      source: 'hook:writeback',
-      mode: 'inline',
-      remote: false,
-      abortSignal: abort.signal,
-      notabilityFilter: gate.mode === 'salient' ? 'medium-and-up' : 'all',
-      // visibility deliberately unset → resolveDefaultVisibility [ENG-8] —
-      // the backstop inherits extract_facts' contract, never widened (req 6).
+    // #6785: the same failure cap as the sweep's turn files (one record per file).
+    const noiseCfg = await resolveNoiseScrubberConfig(job.engine);
+    if (noiseCfg.modeReadError) return { outcome: 'degraded', reason: 'noise_config_read_error' };
+    const scrubberMode = noiseCfg.mode;
+    const wbText = extractableCorpusText(job.file, raw, { scrubberMode });
+    if (wbText.trim().length === 0) {
+      await writeFile(
+        ingestedPath,
+        JSON.stringify({ ingested_at: new Date().toISOString(), facts_inserted: 0, facts_duplicate: 0, facts_superseded: 0, skipped: 'agent_envelope_only', lane: 'writeback' }) + '\n',
+      );
+      return { outcome: 'ok', reason: 'agent_envelope_only', inserted: 0, duplicate: 0, superseded: 0 };
+    }
+    turn = await runCorpusTurn({
+      full, signal: abort.signal, incarnation: job.sourceIncarnation ?? null,
+      failures: { fingerprint: await harvestFingerprint(job) },
+      extract: () => runFactsPipeline(wbText, {
+        engine: job.engine,
+        sourceId: job.sourceId,
+        sessionId: job.sessionId,
+        source: 'hook:writeback',
+        ...speakerOf(full),
+        mode: 'inline',
+        remote: false,
+        abortSignal: abort.signal,
+        notabilityFilter: gate.mode === 'salient' ? 'medium-and-up' : 'all',
+        // visibility deliberately unset → resolveDefaultVisibility [ENG-8] —
+        // the backstop inherits extract_facts' contract, never widened (req 6).
+      }),
     });
   } finally {
     clearTimeout(timer);
     currentAbort = null;
   }
   if (abort.signal.aborted) return { outcome: 'degraded', reason: 'aborted' };
+  if (turn.status === 'unavailable') return { outcome: 'degraded', reason: 'extract_skipped_chat_unavailable' };
+  if (turn.status !== 'complete') return { outcome: 'degraded', reason: `corpus_window_${turn.status}` };
+  const r = turn.result;
   if (r.skipped_reason) {
     // Non-transport extraction skip (refusal / content_filter /
     // malformed_output / non_terminal_stop / chat_unavailable): NOT terminal
@@ -630,6 +663,31 @@ async function runWritebackTurn(job: HarvestJob, full: string, ingestedPath: str
     }) + '\n',
   );
   return { outcome: 'ok', inserted: r.inserted, duplicate: r.duplicate, superseded: r.superseded };
+}
+
+/**
+ * #6785: the facts-absorb owner-readiness preflight (#5362) before any model
+ * call. A claimed but not activated canonical worktree refuses the fence
+ * write after extraction; the turn stays banked (no sidecar) for the sweep,
+ * which holds it under the same check until `gbrain sources writer activate`.
+ */
+/** #6785: the extraction-config fingerprint a capped window re-arms on (null: never re-arms). */
+async function harvestFingerprint(job: HarvestJob): Promise<string | null> {
+  const { extractionConfigFingerprint } = await import('../facts/extraction-availability.ts');
+  return extractionConfigFingerprint(job.engine).catch(() => null);
+}
+
+async function writerRefused(job: HarvestJob): Promise<boolean> {
+  const { assertSourceLegacyWriter } = await import('../persistence/filesystem-guard.ts');
+  try {
+    await assertSourceLegacyWriter(job.engine, job.sourceId);
+    return false;
+  } catch (e) {
+    if ((e as { code?: unknown }).code !== 'writer_coordinator_required') throw e;
+    logFirstHarvestError(job, 'writer_coordinator_required', new Error(
+      `${e instanceof Error ? e.message : String(e)} Check the writer: gbrain sources writer status ${job.sourceId}`));
+    return true;
+  }
 }
 
 async function readReceipt(path: string): Promise<HarvestReceipt | null> {

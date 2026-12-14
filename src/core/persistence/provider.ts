@@ -3,16 +3,20 @@ import type { GBrainConfig } from '../config.ts';
 import { operations } from '../operations.ts';
 import { opError, OperationError, type AuthInfo } from '../ops/contract.ts';
 import { hasScope, operationScopesAllowed } from '../scope.ts';
-import { resolveSourceId } from '../source-resolver.ts';
+import { localFederatedSourceIds, resolveSourceId } from '../source-resolver.ts';
 import { dispatchToolCall } from '../../mcp/dispatch.ts';
 import { registerLocalWriter, withVerifiedLocalRegistration } from './identity.ts';
+import { rustOwnerServesPersistence } from '../rust-engine/owner-ipc/client.ts';
 import { startPersistenceConsumer, assertPersistenceAccepting } from './service.ts';
 import { isWriteErrorCode, isWriteReceipt } from './types.ts';
-import { LOCAL_CLI_OWNER_OPERATIONS, type PersistenceIpcProvider } from './ipc.ts';
+import { LOCAL_CLI_OWNER_OPERATIONS, PERSISTENCE_META_KEY, PERSISTENCE_ROOM_MARKED_KEY, restoreRecoveryContract, type PersistenceIpcProvider } from './ipc.ts';
+import { currentCallerAccess } from '../search/private-visibility.ts';
 import { runPersistenceAdministration } from './administration.ts';
 import { boundedWriteWaitMs } from './write-wait.ts';
+import { sourceNamedByCheckout } from './unsourced-put-fork.ts';
 export { residentPersistenceConfig } from './local-client.ts';
-import { projectionBacklog } from '../page-state/projections.ts';
+import { startProjectionStatusCache } from '../page-state/projection-status.ts';
+import { NoticeLedger } from '../notice-ledger.ts';
 import { trustedCliRequired } from '../ops/op-fix.ts';
 import type { Action } from '../agent-output.ts';
 
@@ -26,6 +30,16 @@ const localWritersFix: Action = { argv: ['gbrain', 'auth', 'local-writer', 'list
  */
 const LOCAL_CLI_LOCAL_ONLY_OPS = new Set(['takes_remove', 'takes_rebuild']);
 
+/**
+ * The persistence socket a serve process offers, or none when the engine has no persistence journal. The provider
+ * registers local writers and reads persistence_brain with SQL; a Rust brain has neither yet, so its callers take the
+ * engine path and get a typed refusal instead of a socket that fails on its first request. The same check decides
+ * whether a Rust owner publishes the socket and whether a CLI sends writes to it (owner-ipc/client.ts).
+ */
+export async function servePersistenceIpcProvider(engine: BrainEngine, config: GBrainConfig): Promise<PersistenceIpcProvider | undefined> {
+  return rustOwnerServesPersistence(engine.capabilities) ? createPersistenceIpcProvider(engine, config) : undefined;
+}
+
 /** Resident lifecycle owns the consumer; each connection proves its own durable registration. */
 export async function createPersistenceIpcProvider(engine: BrainEngine, config: GBrainConfig): Promise<PersistenceIpcProvider> {
   for (const lane of ['cli', 'stdio'] as const) {
@@ -37,7 +51,8 @@ export async function createPersistenceIpcProvider(engine: BrainEngine, config: 
   }
   const [brain] = await engine.executeRaw<{ brain_id: string }>('SELECT brain_id FROM persistence_brain WHERE singleton=1');
   startPersistenceConsumer(engine, config);
-  return { brainId: brain.brain_id, projectionStatus: () => projectionBacklog(engine), dispatch: request => withVerifiedLocalRegistration(engine, request.registration, async verified => {
+  const projectionStatus = startProjectionStatusCache(engine);
+  return { brainId: brain.brain_id, projectionStatus: () => projectionStatus.read(), dispatch: request => withVerifiedLocalRegistration(engine, request.registration, async verified => {
     assertPersistenceAccepting(engine);
     if (request.brain_id !== brain.brain_id) {
       throw opError('permission_denied', 'This registration belongs to a different brain.',
@@ -45,10 +60,15 @@ export async function createPersistenceIpcProvider(engine: BrainEngine, config: 
         { fix: localWritersFix });
     }
     const operation = operations.find(op => op.name === request.operation);
+    const unrestricted = verified.grant.sourceIds.includes('*');
     const localSkillAdministration = !verified.remote && verified.principal.kind === 'local_cli'
       && (['get_skill_policy', 'set_skill_policy', 'get_skill_retention', 'prune_skill_revisions', 'retain_skill_revision', 'import_skill_proposal'].includes(request.operation)
         || LOCAL_CLI_OWNER_OPERATIONS.has(request.operation));
-    if (!operation || (!localSkillAdministration && !hasScope(verified.grant.scopes, operation.scope ?? 'read'))
+    // GST-5927: trusted unrestricted local CLI reads of brain-wide stats (gbrain stats) delegate cleanly like everyday reads;
+    // restricted local_cli grants and untrusted stdio/remote callers still require explicit admin scope.
+    const localCliStatsRead = !verified.remote && verified.principal.kind === 'local_cli'
+      && request.operation === 'get_stats' && unrestricted && hasScope(verified.grant.scopes, 'read');
+    if (!operation || (!localSkillAdministration && !localCliStatsRead && !hasScope(verified.grant.scopes, operation.scope ?? 'read'))
       || (verified.remote && !operationScopesAllowed(verified.grant.scopes, operation))
       || (verified.grant.operations !== null && !verified.grant.operations.includes(operation.name))) {
       throw opError('permission_denied', 'The local writer grant excludes this operation.',
@@ -56,7 +76,6 @@ export async function createPersistenceIpcProvider(engine: BrainEngine, config: 
         { fix: localWritersFix });
     }
     const sourceId = await resolveSourceId(engine, request.routing.source, request.routing.cwd, { skipLocalSignals: true });
-    const unrestricted = verified.grant.sourceIds.includes('*');
     const sourceAllowed = (source: unknown) => typeof source === 'string' && (unrestricted || verified.grant.sourceIds.includes(source));
     if (!sourceAllowed(sourceId) || (request.params.source_id !== undefined && !sourceAllowed(request.params.source_id))) {
       throw opError('permission_denied', 'The local writer grant excludes this source.',
@@ -80,18 +99,41 @@ export async function createPersistenceIpcProvider(engine: BrainEngine, config: 
     }
     const localCliLocalOnly = !verified.remote && verified.principal.kind === 'local_cli' && LOCAL_CLI_LOCAL_ONLY_OPS.has(request.operation);
     const writeWaitMs = boundedWriteWaitMs(request.write_wait_ms);
-    const result = await dispatchToolCall(engine, request.operation, params, {
+    const unsourcedLocal = request.routing.source === null && !verified.remote;
+    // G8: an unpinned read from the trusted local CLI spans the source's federated set, as the same read does with no serve.
+    const federated = unrestricted && unsourcedLocal && verified.principal.kind === 'local_cli' ? await localFederatedSourceIds(engine, sourceId, 'local_path') : undefined;
+    // G8: the trusted local CLI's read comes back as a cold CLI run prints it: a fresh notice ledger per call, as per process.
+    const withMeta = request.with_meta === true && !verified.remote && verified.principal.kind === 'local_cli';
+    const marker = !verified.remote && verified.principal.kind === 'local_cli' ? request.agent_marker : undefined;
+    const result = await (await import('../interaction.ts')).withDelegatedAgentMarker(marker, async () => dispatchToolCall(engine, request.operation, params, {
       // #6696 (A5): a verified local registration is the user's CLI or agent, as on the in-process entry points.
-      admissionOrigin: 'interactive',
+      admissionOrigin: 'interactive', pendingAsError: true,
       config, remote: verified.remote, transport: verified.remote || localSkillAdministration || localCliLocalOnly ? 'stdio' : undefined, sourceId, auth,
       ...(writeWaitMs !== undefined ? { writeWaitMs } : {}),
-      ...(unrestricted ? {} : { localFederatedSourceIds: verified.grant.sourceIds }),
-    });
+      ...(withMeta ? { noticeLedger: new NoticeLedger() } : {}),
+      ...(unrestricted ? (federated ? { localFederatedSourceIds: federated } : {}) : { localFederatedSourceIds: verified.grant.sourceIds }),
+      ...(unsourcedLocal ? { localSourceImplicit: true } : {}),
+      ...(unsourcedLocal && await sourceNamedByCheckout(engine, request.operation, request.routing.cwd, sourceId) ? { localSourceFromCheckout: true } : {}),
+    }));
     const body = JSON.parse(result.content[0].text) as Record<string, unknown>;
-    if (!result.isError) return body;
+    // GBRA-498: the trusted local CLI's --room is marked here, where the brain is; any other lane's answer goes back
+    // unmarked and the CLI marks every item unknown.
+    const answer = async (): Promise<unknown> => {
+      if (withMeta) return { [PERSISTENCE_META_KEY]: { result: body, meta: { degraded: result._meta?.degraded, gbrain_notices: result._meta?.gbrain_notices, retrieval: result._meta?.retrieval } } };
+      if (request.room === undefined || verified.remote || verified.principal.kind !== 'local_cli') return body;
+      const { assessRoom, readRoomDeclaration } = await import('../access/room.ts');
+      const room = await assessRoom(engine, { op: request.operation, result: body, sourceId,
+        declaration: readRoomDeclaration({ requestMeta: { room: request.room } }, undefined).declaration!,
+        caller: { access: currentCallerAccess(), transport: 'cli', local: true } });
+      return { [PERSISTENCE_ROOM_MARKED_KEY]: { result: room.result, meta: room.meta, notices: room.stamped } };
+    };
+    if (!result.isError) return answer();
+    // GST-1387: a remember batch with a failed item keeps every item's receipt; the CLI exits 1 on its status.
+    if (Array.isArray(body.items) && body.status === 'error') return answer();
     const error = new OperationError(typeof body.error === 'string' ? body.error : 'unavailable',
       typeof body.message === 'string' ? body.message : 'The local operation could not complete.',
       typeof body.suggestion === 'string' ? body.suggestion : undefined);
+    restoreRecoveryContract(error, body);
     if (isWriteReceipt(body.write_request)) error.writeRequest = body.write_request;
     if (isWriteErrorCode(body.write_error)) error.writeError = body.write_error;
     if (body.protocol_version === 1) error.protocolVersion = 1;

@@ -14,6 +14,7 @@ import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from
 import { dirname } from 'node:path';
 import { gbrainPath } from './config.ts';
 import type { Effect, Transport } from './agent-output.ts';
+import { VERSION } from '../version.ts';
 
 const MAX_BYTES = 1024 * 1024;
 
@@ -27,6 +28,12 @@ export interface AgentContractEvent {
   outcome?: string;
   /** Internal normaliser fault class (never a message). */
   fault?: string;
+  /** #6629, #6758: the gbrain release that wrote the event (stamped on every event; absent on lines older builds wrote). */
+  version?: string;
+  /** #6629: the `--json` guard mode the event concerns. */
+  guard?: 'document' | 'ndjson';
+  /** #6629: the process exit code the event was recorded at. */
+  exit_code?: number;
 }
 
 export function agentContractLogPath(): string {
@@ -44,16 +51,21 @@ export function appendBoundedJsonl(path: string, record: Record<string, unknown>
   } catch { /* fail-open */ }
 }
 
+/** #6758: every event names the build that wrote it, so doctor can tell history from a current fault. */
 export function recordAgentContractEvent(event: AgentContractEvent): void {
-  appendBoundedJsonl(agentContractLogPath(), { ts: new Date().toISOString(), ...event });
+  appendBoundedJsonl(agentContractLogPath(), { ts: new Date().toISOString(), ...event, version: event.version ?? VERSION });
 }
 
-/** Read back recent events (newest last). Never throws. */
+/** Read back recent events (newest last). Never throws; a torn or non-event line is skipped, not fatal (#10447). */
 export function readAgentContractEvents(limit = 500): Array<AgentContractEvent & { ts: string }> {
-  try {
-    const lines = readFileSync(agentContractLogPath(), 'utf8').split('\n').filter(Boolean);
-    return lines.slice(-limit).map(l => JSON.parse(l));
-  } catch {
-    return [];
+  let text: string;
+  try { text = readFileSync(agentContractLogPath(), 'utf8'); } catch { return []; }
+  const events: Array<AgentContractEvent & { ts: string }> = [];
+  for (const line of text.split('\n')) {
+    let event: unknown;
+    try { event = line ? JSON.parse(line) : null; } catch { continue; }
+    const e = event as { ts?: unknown; code?: unknown } | null;
+    if (e && typeof e.ts === 'string' && typeof e.code === 'string') events.push(event as AgentContractEvent & { ts: string });
   }
+  return events.slice(-limit);
 }

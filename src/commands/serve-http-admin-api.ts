@@ -10,13 +10,17 @@ import type { BrainEngine } from '../core/engine.ts';
 import { safeHexEqual } from '../core/timing-safe.ts';
 import { normalizeTokenScopes } from '../core/legacy-token-scope.ts';
 import { rescopeClientGrant } from '../core/grants/service.ts';
-import { resolveOwnerHolder } from '../core/owner-holder.ts';
+import { resolveOwnerHolders } from '../core/owner-holder.ts';
 import { sqlQueryForEngine } from '../core/sql-query.ts';
+import { lifetimeUsage, readMcpLogRetentionDays } from '../core/mcp-request-log-retention.ts';
+import { readMcpUsageCoverage } from '../core/mcp-usage.ts';
 import { VERSION } from '../version.ts';
 import { mountAdminApiKeys } from './serve-http-api-keys.ts';
 import { mountAdminClients } from './serve-http-clients.ts';
 import { mountAdminRegistration } from './serve-http-registration.ts';
 import { parseAdminGrantRequest, grantHttpStatus, GRANT_TOKEN_IMPLICATIONS, mountAdminGrantDiscovery, mountAdminGrantEdits } from './serve-http-grants.ts';
+import { mountAdminAccess, mountAdminMemoryProposals, mountAdminPolicy } from './serve-http-access.ts';
+import { mountAdminUsage } from './serve-http-usage.ts';
 import { probeHealth } from './serve-http-metrics.ts';
 import type { ServeHttpContext } from './serve-http.ts';
 
@@ -86,7 +90,7 @@ export async function queryHealthIndicators(engine: BrainEngine): Promise<{
   // reported as pending in the last 24 hours later ended without committing.
   const [pending] = await sql`SELECT count(*)::int AS count,
     COALESCE(floor(extract(epoch FROM now() - min(created_at))), 0)::int AS oldest_age_seconds
-    FROM persistence_requests WHERE state IN ('queued', 'running', 'recovering')`;
+    FROM persistence_requests WHERE state IN ('queued', 'deferred', 'running', 'recovering')`;
   const [laterFailed] = await sql`SELECT count(DISTINCT r.id)::int AS count FROM mcp_request_log l
     JOIN persistence_requests r ON r.request_id::text = l.params->>'write_request_id'
     WHERE l.status = 'accepted_pending' AND l.created_at > now() - interval '24 hours'
@@ -257,8 +261,6 @@ function mountAdminOverviewApi(app: Express, ctx: ServeHttpContext): void {
           c.grant_types, c.scope, c.source_id, c.federated_read,
           c.created_at, c.token_ttl,
           CASE WHEN c.deleted_at IS NOT NULL THEN 'revoked' ELSE 'active' END as status,
-          (SELECT max(created_at) FROM mcp_request_log WHERE token_name = c.client_id) as last_used_at,
-          (SELECT count(*)::int FROM mcp_request_log WHERE token_name = c.client_id) as total_requests,
           (SELECT count(*)::int FROM mcp_request_log WHERE token_name = c.client_id AND created_at > now() - interval '24 hours') as requests_today
         FROM oauth_clients c ORDER BY c.created_at DESC
       `;
@@ -269,14 +271,16 @@ function mountAdminOverviewApi(app: Express, ctx: ServeHttpContext): void {
           a.created_at, null as token_ttl,
           CASE WHEN a.revoked_at IS NOT NULL THEN 'revoked' ELSE 'active' END as status,
           a.last_used_at,
-          (SELECT count(*)::int FROM mcp_request_log WHERE token_name = a.name) as total_requests,
           (SELECT count(*)::int FROM mcp_request_log WHERE token_name = a.name AND created_at > now() - interval '24 hours') as requests_today
         FROM access_tokens a ORDER BY a.created_at DESC
       `;
+      // #6770: lifetime totals = rows still in the log + the pruned tally (mcp-request-log-retention.ts).
+      const lifetime = await lifetimeUsage(engine, [...oauthClients.map(c => String(c.id)), ...legacyKeys.map(k => String(k.name))]);
       res.json([
-        ...oauthClients,
+        ...oauthClients.map(c => ({ ...c, last_used_at: lifetime.get(String(c.id))?.last_used_at ?? null, total_requests: lifetime.get(String(c.id))?.requests ?? 0 })),
         ...legacyKeys.map(({ scopes, ...key }) => ({
           ...key,
+          total_requests: lifetime.get(String(key.name))?.requests ?? 0,
           // The SAME normalizer the verify path uses — the dashboard must
           // never display a grant the serve doesn't enforce (NULL =
           // grandfathered full access; damaged/deny rows show empty).
@@ -317,19 +321,36 @@ function mountAdminOverviewApi(app: Express, ctx: ServeHttpContext): void {
   });
 
   app.get('/admin/api/stats', requireAdmin, async (_req: Request, res: Response) => {
+    const cancel = new AbortController();
+    const onClose = () => { if (!res.writableEnded) cancel.abort(); };
+    res.once('close', onClose);
     try {
-      const [clients] = await sql`SELECT count(*)::int as count FROM oauth_clients`;
-      const [tokens] = await sql`SELECT count(*)::int as count FROM oauth_tokens WHERE token_type = 'access' AND expires_at > ${Math.floor(Date.now() / 1000)}`;
-      const [requests] = await sql`SELECT count(*)::int as count FROM mcp_request_log WHERE created_at > now() - interval '24 hours'`;
-      const [apiKeys] = await sql`SELECT count(*)::int as count FROM access_tokens WHERE revoked_at IS NULL`;
-      res.json({
-        connected_agents: (clients as any).count,
-        active_tokens: (tokens as any).count,
-        active_api_keys: (apiKeys as any).count,
-        requests_today: (requests as any).count,
-      });
-    } catch {
-      res.status(503).json({ error: 'service_unavailable' });
+      const [row] = await engine.executeRaw<{
+        connected_agents: number;
+        active_tokens: number;
+        active_api_keys: number;
+        requests_today: number;
+      }>(
+        `SELECT
+           (SELECT count(*)::int FROM oauth_clients) AS connected_agents,
+           (SELECT count(*)::int FROM oauth_tokens WHERE token_type = 'access' AND expires_at > $1) AS active_tokens,
+           (SELECT count(*)::int FROM access_tokens WHERE revoked_at IS NULL) AS active_api_keys,
+           (SELECT count(*)::int FROM mcp_request_log WHERE created_at > now() - interval '24 hours') AS requests_today`,
+        [Math.floor(Date.now() / 1000)],
+        { signal: cancel.signal },
+      );
+      if (!res.writableEnded) {
+        res.json({
+          connected_agents: row?.connected_agents ?? 0,
+          active_tokens: row?.active_tokens ?? 0,
+          active_api_keys: row?.active_api_keys ?? 0,
+          requests_today: row?.requests_today ?? 0,
+        });
+      }
+    } catch { // capability-refusal-ok: HTTP 503 handler cannot rethrow an unhandled rejection into Express
+      if (!res.writableEnded) res.status(503).json({ error: 'service_unavailable' });
+    } finally {
+      res.off('close', onClose);
     }
   });
 
@@ -387,8 +408,9 @@ function mountAdminCalibrationApi(app: Express, ctx: ServeHttpContext): void {
   app.get('/admin/api/calibration/pattern/:id', requireAdmin, async (req: Request, res: Response) => {
     try {
       const { getLatestProfile } = await import('./calibration.ts');
-      const holder = resolveOwnerHolder({ override: (req.query.holder as string) || undefined, configValue: await engine.getConfig('emotional_weight.user_holder') });
-      const profile = await getLatestProfile(engine, { holder });
+      const resolvedOwner = await resolveOwnerHolders(engine, { override: typeof req.query.holder === 'string' && req.query.holder.trim() ? req.query.holder : undefined, configValue: await engine.getConfig('emotional_weight.user_holder'), remote: false });
+      const holder = resolvedOwner.canonical;
+      const profile = await getLatestProfile(engine, { holder, holders: resolvedOwner.holders });
       if (!profile) {
         res.status(404).json({ error: 'no_profile' });
         return;
@@ -417,10 +439,10 @@ function mountAdminCalibrationApi(app: Express, ctx: ServeHttpContext): void {
         // raw bigint ("cannot serialize BigInt"), so project it as a string.
         `SELECT t.id::text AS id, p.slug AS page_slug, t.row_num, t.claim, t.weight, t.resolved_quality, t.since_date
            FROM takes t JOIN pages p ON p.id = t.page_id
-           WHERE t.holder = $1 AND t.active = true AND t.resolved_at IS NOT NULL
+           WHERE ${resolvedOwner.holders.length > 1 ? 't.holder = ANY($1::text[])' : 't.holder = $1'} AND t.active = true AND t.resolved_at IS NOT NULL
            ORDER BY t.weight DESC, t.since_date DESC
            LIMIT 25`,
-        [holder],
+        [resolvedOwner.holders.length > 1 ? resolvedOwner.holders : holder],
       );
       res.json({
         pattern_statement: statement,
@@ -437,8 +459,8 @@ function mountAdminCalibrationApi(app: Express, ctx: ServeHttpContext): void {
   app.get('/admin/api/calibration/profile', requireAdmin, async (req: Request, res: Response) => {
     try {
       const { getLatestProfile } = await import('./calibration.ts');
-      const holder = resolveOwnerHolder({ override: (req.query.holder as string) || undefined, configValue: await engine.getConfig('emotional_weight.user_holder') });
-      const profile = await getLatestProfile(engine, { holder });
+      const resolvedOwner = await resolveOwnerHolders(engine, { override: typeof req.query.holder === 'string' && req.query.holder.trim() ? req.query.holder : undefined, configValue: await engine.getConfig('emotional_weight.user_holder'), remote: false });
+      const profile = await getLatestProfile(engine, { holder: resolvedOwner.canonical, holders: resolvedOwner.holders });
       res.json(profile);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'unknown' });
@@ -454,9 +476,9 @@ function mountAdminCalibrationApi(app: Express, ctx: ServeHttpContext): void {
         renderAbandonedThreadsCard,
         renderPatternStatementsCard,
       } = await import('../core/calibration/svg-renderer.ts');
-      const holder = resolveOwnerHolder({ override: (req.query.holder as string) || undefined, configValue: await engine.getConfig('emotional_weight.user_holder') });
+      const resolvedOwner = await resolveOwnerHolders(engine, { override: typeof req.query.holder === 'string' && req.query.holder.trim() ? req.query.holder : undefined, configValue: await engine.getConfig('emotional_weight.user_holder'), remote: false });
       const type = req.params.type;
-      const profile = await getLatestProfile(engine, { holder });
+      const profile = await getLatestProfile(engine, { holder: resolvedOwner.canonical, holders: resolvedOwner.holders });
 
       res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
       res.setHeader('Cache-Control', 'private, max-age=60');
@@ -579,7 +601,8 @@ function mountAdminKeyApi(app: Express, ctx: ServeHttpContext): void {
          WHERE 1=1 ${filterSql}`,
         params,
       );
-      res.json({ rows, total: countResult.total, page, pages: Math.ceil(countResult.total / limit) });
+      const [retention_days, pruned_before] = await Promise.all([readMcpLogRetentionDays(engine), readMcpUsageCoverage(engine, 1).then(c => c.pruned_before)]);
+      res.json({ rows, total: countResult.total, page, pages: Math.ceil(countResult.total / limit), retention_days, pruned_before });
     } catch {
       res.status(503).json({ error: 'service_unavailable' });
     }
@@ -610,6 +633,10 @@ function mountAdminClientApi(app: Express, ctx: ServeHttpContext): void {
   });
 
   mountAdminGrantEdits(app, requireAdmin, engine, oauthProvider);
+  mountAdminAccess(app, requireAdmin, engine);
+  mountAdminMemoryProposals(app, requireAdmin, engine);
+  mountAdminPolicy(app, requireAdmin, engine);
+  mountAdminUsage(app, requireAdmin, ctx.bind, ctx.usageGbrainHome);
 
   // Revoke OAuth client
   app.post('/admin/api/revoke-client', requireAdmin, express.json(), async (req: Request, res: Response) => {

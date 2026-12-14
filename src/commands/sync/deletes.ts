@@ -17,6 +17,7 @@ import { unsyncableReason, isPoisonedPath, DEFAULT_SOURCE_ID } from '../../core/
 import type { SyncResult } from '../sync.ts';
 import { partial, markCompleted, maybeYield } from './sync-run.ts';
 import type { SyncPlan, SyncRun, SyncProgress } from './sync-run.ts';
+import { noteCommittedProgress } from '../../core/forward-progress.ts';
 
 export async function sweepUnsyncableModified(
   engine: BrainEngine,
@@ -46,7 +47,10 @@ export async function sweepUnsyncableModified(
   // delete the page. That's the same pre-fix behavior — removing the
   // page requires `gbrain pages purge-deleted` or a direct MCP delete.
   // Filed as v0.42+ follow-up for a `gbrain pages remove <slug>` surface.
-  const unsyncableModified = manifest.modified.filter(p => inScope(p) && !isSelectedForRun(p, syncOpts));
+  // #10649: a one-off --strategy narrows what this run imports; a page the source's stored strategy still selects is
+  // not stale, so it keeps its row.
+  const persisted = opts.persistedStrategy !== undefined ? { ...syncOpts, strategy: opts.persistedStrategy } : null;
+  const unsyncableModified = manifest.modified.filter(p => inScope(p) && !isSelectedForRun(p, syncOpts) && !(persisted && isSelectedForRun(p, persisted)));
   // v0.18.0+ multi-source: scope getPage + deletePage to opts.sourceId so
   // unsyncable cleanup in source A doesn't accidentally sweep same-slug
   // pages in sources B/C/D.
@@ -189,6 +193,7 @@ export async function runDeletesPhase(
           // lookups.
           pagesAffected.push(...deleted);
           for (const s of deleted) deletedSlugs.add(s);
+          if (deleted.length) noteCommittedProgress();
           // v0.42.x (#1794): the whole batch is handled (soft-deleted,
           // already gone, or refused above); checkpoint every path so a
           // resume skips it.
@@ -203,6 +208,7 @@ export async function runDeletesPhase(
           for (let j = 0; j < slugs.length; j++) {
             try {
               await softDeleteSyncPages(engine, [slugs[j]], deleteScopedOpts);
+              noteCommittedProgress();
               pagesAffected.push(slugs[j]);
               deletedSlugs.add(slugs[j]);
               await markCompleted(run, deletable[j]);
@@ -240,6 +246,7 @@ export async function runDeletesPhase(
           // optional-opts deletePage call applied on this legacy lane
           // (opts.sourceId is undefined here by construction).
           await softDeleteSyncPages(engine, [slug], { sourceId: opts.sourceId ?? DEFAULT_SOURCE_ID });
+          noteCommittedProgress();
           pagesAffected.push(slug);
           deletedSlugs.add(slug);
           await markCompleted(run, path);

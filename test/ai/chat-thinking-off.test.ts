@@ -28,6 +28,15 @@ const realFetch = globalThis.fetch;
 beforeAll(() => {
   globalThis.fetch = (async (input: any, init?: any) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('https://api.deepseek.com/')) {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      return Response.json({
+        id: 'chatcmpl_stub', object: 'chat.completion', created: 0, model: body.model,
+        choices: [{ index: 0, message: { role: 'assistant', content: '{"ok":true}' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      });
+    }
     if (!url.startsWith('https://generativelanguage.googleapis.com/')) return realFetch(input, init);
     bodies.push(JSON.parse(String(init?.body)));
     return Response.json({
@@ -79,8 +88,10 @@ beforeEach(() => {
   resetGateway();
 });
 
-function configure(model: string, providerChatOptions?: Record<string, Record<string, unknown>>): void {
+function configure(model: string, providerChatOptions?: Record<string, Record<string, unknown>>, baseUrls: Record<string, string | undefined> = {}): void {
   const base = `http://127.0.0.1:${server.port}/v1`;
+  const urls = Object.fromEntries(Object.entries({ deepseek: base, openrouter: base, zhipu: base, groq: base, ...baseUrls })
+    .filter((e): e is [string, string] => e[1] !== undefined));
   configureGateway({
     chat_model: model,
     env: {
@@ -88,7 +99,7 @@ function configure(model: string, providerChatOptions?: Record<string, Record<st
       OPENAI_API_KEY: 'stub', OPENAI_BASE_URL: base, GOOGLE_GENERATIVE_AI_API_KEY: 'stub',
       DEEPSEEK_API_KEY: 'stub', OPENROUTER_API_KEY: 'stub', ZHIPUAI_API_KEY: 'stub', GROQ_API_KEY: 'stub',
     },
-    base_urls: { deepseek: base, openrouter: base, zhipu: base, groq: base },
+    base_urls: urls,
     ...(providerChatOptions ? { provider_chat_options: providerChatOptions } : {}),
   });
 }
@@ -127,13 +138,31 @@ describe("chat({ thinking: 'off' }) request bodies (#5331)", () => {
     expect(bodies[0].thinking).toEqual({ type: 'enabled', budget_tokens: 4000 });
   });
 
-  test('DeepSeek (thinks by default) gets its documented thinking switch', async () => {
-    configure('deepseek:deepseek-v4-flash');
+  test('native DeepSeek (thinks by default) gets its documented thinking switch', async () => {
+    configure('deepseek:deepseek-v4-flash', undefined, { deepseek: undefined });
 
     await judgeCall('deepseek:deepseek-v4-flash');
 
     expect(bodies[0].thinking).toEqual({ type: 'disabled' });
     expect(bodies[0].max_tokens).toBe(2000);
+  });
+
+  test('a provider_base_urls.deepseek path on the DeepSeek origin is still the native route', async () => {
+    configure('deepseek:deepseek-v4-flash', undefined, { deepseek: 'https://api.deepseek.com/beta' });
+
+    await judgeCall('deepseek:deepseek-v4-flash');
+
+    expect(bodies[0].thinking).toEqual({ type: 'disabled' });
+    expect(bodies[0].max_tokens).toBe(2000);
+  });
+
+  test('#7662: provider_base_urls.deepseek on another origin gets no DeepSeek switch and keeps the thinking headroom', async () => {
+    configure('deepseek:deepseek-v4-flash');
+
+    await judgeCall('deepseek:deepseek-v4-flash');
+
+    expect('thinking' in bodies[0]).toBe(false);
+    expect(bodies[0].max_tokens).toBe(THINKING_MODEL_MAX_OUTPUT_TOKENS);
   });
 
   test('OpenRouter-hosted DeepSeek gets the same switch', async () => {
@@ -176,6 +205,10 @@ describe("chat({ thinking: 'off' }) capability table: native Google and OpenAI (
     ['gemini-3-flash-preview', { thinkingLevel: 'minimal' }, H],
     ['gemini-3.5-flash-lite', { thinkingLevel: 'minimal' }, H],
     ['gemini-3.1-pro-preview', { thinkingLevel: 'low' }, H],
+    ['gemini-4-hydrogen', { thinkingLevel: 'low' }, H],
+    ['gemini-4-carbon', { thinkingLevel: 'low' }, H],
+    ['gemini-4-argon', { thinkingLevel: 'low' }, H],
+    ['gemini-4-neon', { thinkingLevel: 'low' }, H],
     ['gemini-4-flash', undefined, H],
   ];
   for (const [model, thinkingConfig, cap] of google) {
@@ -215,10 +248,15 @@ describe("chat({ thinking: 'off' }) capability table: native Google and OpenAI (
     ['gpt-5', 'minimal', H],
     ['gpt-5-mini', 'minimal', H],
     ['o3', 'low', H],
-    ['gpt-6-sol', undefined, 2000],
-    ['gpt-6-astra', undefined, 2000],
+    ['gpt-6-luna', 'none', 2000],
+    ['gpt-6-sol', 'none', 2000],
+    ['gpt-6.1-terra', 'none', 2000],
+    ['gpt-6-luna-2026-10-01', 'low', 2000],
+    ['gpt-6.1-sol', 'low', 2000],
+    ['gpt-6-astra', 'low', 2000],
+    ['gpt-6.2-astra', 'low', 2000],
     ['gpt-5.5-pro', undefined, H],
-    ['gpt-6.2-sol', undefined, 2000],
+    ['gpt-6.2-sol', 'low', 2000],
     ['gpt-5.2-chat-latest', undefined, 2000],
     ['gpt-4o-mini', undefined, 2000],
   ];
@@ -260,7 +298,7 @@ describe("chat({ thinking: 'off' }) capability table: native Google and OpenAI (
       'google:gemini-2.5-flash-preview-tts': {},
       'openai:gpt-5.2': { openai: { reasoningEffort: 'none' } },
       'openai:gpt-5': { openai: { reasoningEffort: 'minimal' } },
-      'openai:gpt-6-astra': {},
+      'openai:gpt-6-astra': { openai: { reasoningEffort: 'low' } },
       'openai:gpt-4o-mini': {},
       'openrouter:openai/gpt-5.2': {},
       'openrouter:google/gemini-2.5-flash': {},
@@ -277,17 +315,27 @@ describe('judge preflight estimates price the cap chat() sends (W9F item 5)', ()
     const tq = await import('../../src/core/takes-quality-eval/runner.ts');
     const { estimateCost } = await import('../../src/core/takes-quality-eval/pricing.ts');
     const sent: Record<string, number> = {};
+    let neonWireBody: any;
     for (const m of [...tq.DEFAULT_MODEL_PANEL, 'openai:gpt-5']) {
       bodies = [];
-      configure(m);
-      await judgeCall(m, { maxTokens: tq.JUDGE_MAX_TOKENS });
+      configure(m, undefined, { deepseek: undefined });
+      const callOpts = tq.resolveTakesJudgeCallOptions(m);
+      await chat({
+        model: m,
+        messages: [{ role: 'user', content: 'score' }],
+        maxTokens: callOpts.maxTokens,
+        ...(callOpts.thinking ? { thinking: callOpts.thinking } : {}),
+        ...(callOpts.providerOptions ? { providerOptions: callOpts.providerOptions } : {}),
+      });
+      if (m === 'google:gemini-4-neon') neonWireBody = bodies[0];
       sent[m] = sentCap(bodies[0]);
       expect(tq.judgeCallCostUsd(m)).toBe(estimateCost(m, 5000, sent[m]!));
     }
+    expect(neonWireBody?.generationConfig?.thinkingConfig).toEqual({ thinkingLevel: 'low' });
     expect(sent).toEqual({
-      'openai:gpt-5.2': 2000,
-      'anthropic:claude-opus-4-7': 2000,
-      'google:gemini-2.5-flash': 2000,
+      'google:gemini-4-neon': THINKING_MODEL_MAX_OUTPUT_TOKENS,
+      'anthropic:claude-opus-5-5': tq.JUDGE_ADAPTIVE_MAX_TOKENS,
+      'deepseek:deepseek-v4-pro': 2000,
       'openai:gpt-5': THINKING_MODEL_MAX_OUTPUT_TOKENS,
     });
   });
@@ -296,24 +344,38 @@ describe('judge preflight estimates price the cap chat() sends (W9F item 5)', ()
     const cm = await import('../../src/core/cross-modal-eval/runner.ts');
     const { canonicalLookup } = await import('../../src/core/model-pricing.ts');
     const sent: Record<string, number> = {};
+    let neonWireBody: any;
     for (const slot of [...cm.DEFAULT_SLOTS, { id: 'X', model: 'openai:gpt-5' }]) {
       bodies = [];
-      configure(slot.model);
-      await judgeCall(slot.model, { maxTokens: 4000 });
+      configure(slot.model, undefined, { deepseek: undefined });
+      const callOpts = cm.resolveCrossModalSlotCallOptions(slot.model, 4000);
+      await chat({
+        model: slot.model,
+        messages: [{ role: 'user', content: 'score' }],
+        maxTokens: callOpts.maxTokens,
+        ...(callOpts.thinking ? { thinking: callOpts.thinking } : {}),
+        ...(callOpts.providerOptions ? { providerOptions: callOpts.providerOptions } : {}),
+      });
+      if (slot.model === 'google:gemini-4-neon') neonWireBody = bodies[0];
       sent[slot.model] = sentCap(bodies[0]);
       const p = canonicalLookup(slot.model)!;
       const est = cm.estimateCost([slot], 1, 4000);
       expect(est.perCycleUSD).toBe(round2((5000 * p.input + sent[slot.model]! * p.output) / 1_000_000));
       expect(est.perCallTokens).toBe(5000 + sent[slot.model]!);
     }
+    expect(neonWireBody?.generationConfig?.thinkingConfig).toEqual({ thinkingLevel: 'low' });
     expect(sent).toEqual({
-      'openai:gpt-5.2': 4000,
-      'anthropic:claude-opus-4-7': 4000,
+      'google:gemini-4-neon': THINKING_MODEL_MAX_OUTPUT_TOKENS,
+      'anthropic:claude-opus-5-5': cm.CROSS_MODAL_ADAPTIVE_MAX_TOKENS,
       'deepseek:deepseek-v4-pro': 4000,
       'openai:gpt-5': THINKING_MODEL_MAX_OUTPUT_TOKENS,
     });
     expect(cm.estimateCost([{ id: 'X', model: 'openai:gpt-5' }], 1, 4000).notes)
       .toEqual([`(openai:gpt-5): cannot turn thinking off; its calls send and are priced at a ${THINKING_MODEL_MAX_OUTPUT_TOKENS}-token output cap`]);
-    expect(cm.estimateCost(cm.DEFAULT_SLOTS, 1, 4000).notes).toEqual([]);
+    expect(cm.estimateCost(cm.DEFAULT_SLOTS, 1, 4000).notes)
+      .toEqual([
+        `(google:gemini-4-neon): cannot turn thinking off; its calls send and are priced at a ${THINKING_MODEL_MAX_OUTPUT_TOKENS}-token output cap`,
+        `(anthropic:claude-opus-5-5): cannot turn thinking off; its calls send and are priced at a ${cm.CROSS_MODAL_ADAPTIVE_MAX_TOKENS}-token output cap`,
+      ]);
   });
 });

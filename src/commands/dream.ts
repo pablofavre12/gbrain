@@ -36,9 +36,13 @@ import { jsonGuardActive, jsonRequested, setCliExitVerdict, writeJsonDocument } 
 import { BUDGET_STOP_EXIT_CODE } from '../core/exit-codes.ts';
 import { opError, type OperationError } from '../core/ops/contract.ts';
 import { usageError, writeCliError, writeCliRefusal } from '../cli/cli-error.ts';
+import { printHelpText } from '../cli/help/render.ts';
+import { cliRenderContext, renderAction, shellQuote, type Action } from '../core/agent-output.ts';
+import { codeEntry } from '../core/error-catalogue.ts';
 import { fetchSource } from '../core/sources-load.ts';
+import { completedFullCycle, recordDreamFullCycle } from '../core/dream-last-cycle.ts';
 import { existsSync } from 'fs';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 
 interface DreamArgs {
   json: boolean;
@@ -201,8 +205,15 @@ function parseArgs(args: string[]): DreamArgs {
     dreamExit(usageError('--input cannot be combined with --date / --from / --to', 'Use --input <file> alone, or the date filters alone.'), json);
   }
 
-  // --input implies --phase synthesize.
+  if (inputIdx !== -1 && !inputFile) {
+    dreamExit(usageError('--input <file>: missing value. Usage: gbrain dream --input <transcript-file>', 'Example: gbrain dream --input ~/transcripts/2026-04-25.txt'), json);
+  }
+  // --input implies --phase synthesize; only synthesize reads it.
   if (inputFile && phases.length === 0) phases = ['synthesize'];
+  if (inputFile && !phases.includes('synthesize')) {
+    dreamExit(usageError(`--input is read only by the synthesize phase, and --phase named ${phases.join(', ')}`,
+      'Add --phase synthesize, or drop --input to run the named phase(s) over their usual inputs.'), json);
+  }
 
   // v0.41.13: --source <id> (and the --source-id alias) drives per-source
   // cycle scoping. Resolution rules:
@@ -325,7 +336,8 @@ function parseArgs(args: string[]): DreamArgs {
  *      `no_brain_dir` and runs the DB-only phases (resolve_symbol_edges, embed,
  *      orphans, ...). This is what makes `gbrain dream` work on a postgres /
  *      Supabase brain with no checkout. `runDream` owns the only hard error:
- *      no checkout AND no engine = truly nothing to run.
+ *      no checkout AND no engine = truly nothing to run. A configured
+ *      synthesize cutoff also supports a repo-less source.
  *
  * Still never walks cwd for a `.git` — only the explicit / source / config
  * signals are trusted.
@@ -348,7 +360,7 @@ async function resolveBrainDir(
   // source has a checkout on disk, use it so its filesystem phases can run.
   if (engine && resolvedSourceId) {
     const src = await fetchSource(engine, resolvedSourceId);
-    if (src?.local_path && existsSync(src.local_path)) {
+    if (src?.local_path && isAbsolute(src.local_path) && existsSync(src.local_path)) {
       return resolve(src.local_path);
     }
     // Explicit --source whose checkout isn't on disk → DB-only (skip FS phases).
@@ -362,7 +374,8 @@ async function resolveBrainDir(
 
   if (engine) {
     const configured = await engine.getConfig('sync.repo_path');
-    if (configured && existsSync(configured)) {
+    // #7630: a relative stored path names whatever directory gbrain runs from, so it is no checkout.
+    if (configured && isAbsolute(configured) && existsSync(configured)) {
       return resolve(configured);
     }
   }
@@ -372,8 +385,8 @@ async function resolveBrainDir(
   return null;
 }
 
-function printHelp() {
-  console.log(`Usage: gbrain dream [options]
+function printHelp(args: string[]): Promise<void> {
+  return printHelpText('dream', `Usage: gbrain dream [options]
        gbrain dream retriage [flags]   (see: gbrain dream retriage --help)
        gbrain dream reset-key <key> | --list   (see: gbrain dream reset-key --help)
 
@@ -394,7 +407,9 @@ re-scores the corpus and reconciles the queued synthesis backlog.
 Options:
   --dry-run           Preview all fixes without writing. Note: synthesize
                       runs the cheap scored triage pass (caches verdicts),
-                      but skips the synthesis subagents; propose_takes,
+                      but skips the synthesis subagents. With a cutoff
+                      set, a paused or cooling synthesize phase counts
+                      candidates without triage. The propose_takes,
                       grade_takes and calibration_profile are skipped.
                       "--dry-run" does NOT mean "zero LLM calls."
   --json              Emit the CycleReport as JSON (agent-readable)
@@ -407,9 +422,10 @@ Options:
                       unlike toggling the flag on/off around the run, a
                       crash mid-invocation can't leave it stuck. Applies to
                       patterns, synthesize, conversation_facts_backfill,
-                      enrich_thin, skillopt, drift; no-op on phases with no such
-                      gate. Requires an EXPLICIT --phase <name> — a phase
-                      implied by --input or --drain does not count (bare
+                      enrich_thin, skillopt, drift, lint, consolidate; no-op
+                      on phases with no such gate. Requires an EXPLICIT
+                      --phase <name> — a phase implied by --input or
+                      --drain does not count (bare
                       --once, or --once with --input/--drain and no
                       explicit --phase, is a usage error).
   --eval-run          Eval harness run: honor GBRAIN_DECIDE_SLOTS (e.g. triage=on)
@@ -440,18 +456,26 @@ Options:
                       naming used by import/extract/graph-query.
 
   --input <file>      Synthesize a specific transcript file (implies
-                      --phase synthesize). Bypasses corpus-dir scan.
+                      --phase synthesize; an explicit --phase list must
+                      include synthesize). Bypasses the corpus-dir scan,
+                      but still honors dream.synthesize.since.
   --date YYYY-MM-DD   Synthesize transcripts dated for one specific day.
   --from YYYY-MM-DD   Backfill range start (use with --to).
-  --to   YYYY-MM-DD   Backfill range end.
+  --to   YYYY-MM-DD   Backfill range end. All three date flags use the UTC
+                      file modification day for undated writeback files.
 
   --drain             Bounded backlog drain for --phase extract_atoms
                       (the default phase when --drain is set). Holds the
                       cycle lock once, processes batches until the backlog
                       empties or --window elapses, reports {extracted,
-                      remaining, stopped}, and exits 3 unless the backlog
-                      drained (printing the rerun command) so a cron/agent
-                      loop knows to run again. Use this to grind down an
+                      remaining, stopped}. Exits 0 when the backlog drained;
+                      11 when running again can continue (window, budget,
+                      batch cap, deadline, lock, an unknown count, a rate
+                      limit or transient provider failure), printing the
+                      rerun command; 1 when it cannot until something
+                      changes (provider auth, billing, unknown model or
+                      content block; no_progress), printing the fix. --json
+                      adds status, retryable and code. Use this to grind down an
                       extract_atoms backlog on a brain whose pack doesn't
                       run the phase in the routine cycle.
   --window <seconds>  Drain window, a hard deadline: no page or transcript
@@ -477,17 +501,18 @@ Examples:
 
 Configure synthesize:
   gbrain config set dream.synthesize.session_corpus_dir /path/to/transcripts
+  gbrain config set dream.synthesize.since 2026-09-02T12:00:00Z  # optional inclusive cutoff
   gbrain config set cycle.timezone Asia/Kolkata  # optional; defaults to host timezone
 
 Related:
   gbrain autopilot --install            # continuous maintenance as a daemon
   gbrain autopilot                      # same maintenance cycle, scheduled
-`);
+`, args);
 }
 
 // ─── Human-friendly report printing ────────────────────────────────
 
-function printHuman(report: CycleReport) {
+function printHuman(report: CycleReport, databaseConnected = true) {
   if (report.status === 'skipped') {
     if (report.reason === 'cycle_already_running') {
       const h = report.lock_holder;
@@ -517,9 +542,16 @@ function printHuman(report: CycleReport) {
         }
       }
     }
-    console.log(
-      `Brain is healthy. ${report.phases.length} phase(s) checked in ${(report.duration_ms / 1000).toFixed(1)}s.`,
-    );
+    if (!databaseConnected) {
+      const skipped = report.phases.filter(p => p.status === 'skipped').length;
+      console.log(
+        `Filesystem phases only: database not connected. ${report.phases.length} phase(s) checked (${skipped} skipped) in ${(report.duration_ms / 1000).toFixed(1)}s.`,
+      );
+    } else {
+      console.log(
+        `Brain is healthy. ${report.phases.length} phase(s) checked in ${(report.duration_ms / 1000).toFixed(1)}s.`,
+      );
+    }
     if (skipLines.length > 0) {
       console.log('Skipped:');
       for (const line of skipLines) console.log(line);
@@ -602,6 +634,14 @@ async function runDrain(
 
   const extractionSourceId = resolvedSourceId ?? 'default';
 
+  // #9888: a source with extract_atoms off has nothing to drain; say why instead of a bare zero.
+  const policySkip = await (await import('../core/cycle/source-atom-policy.ts')).sourceAtomPolicySkip(engine, extractionSourceId);
+  if (policySkip) {
+    if (opts.json) await writeJsonDocument(JSON.stringify({ phase: 'extract_atoms', status: 'skipped', dry_run: opts.dryRun === true, extracted: 0, skipped: 0, remaining: 0, batches: 0, summary: policySkip.summary, ...policySkip.details }, null, 2));
+    else console.log(`[drain] ${policySkip.summary}; nothing to drain`);
+    return;
+  }
+
   // Dry-run: preview the backlog without holding the lock or extracting.
   if (opts.dryRun) {
     const remaining = await countExtractAtomsBacklog(engine, extractionSourceId);
@@ -665,30 +705,50 @@ async function runDrain(
     );
   }
   const { drainBudgetNotice, usd } = await import('../core/cycle/extract-atoms-budget-notice.ts');
+  const { drainOutcome } = await import('../core/cycle/extract-atoms-drain-outcome.ts');
+  // #6817: one stop → exit/status/retryable mapping, shared with the Minion handler.
+  const outcome = drainOutcome(result);
   const budgetNotice = result.stopped === 'budget' ? drainBudgetNotice(result) : null;
+  const fix = outcome.retryable || !outcome.code ? undefined : codeEntry(outcome.code)?.fix;
   if (opts.json) {
-    const done = result.stopped === 'drained' && result.remaining === 0;
-    await writeJsonDocument(JSON.stringify(done ? result : { ...result, resume_command: drainCommand(opts),
+    await writeJsonDocument(JSON.stringify(outcome.status === 'ok' ? result : {
+      ...result, status: outcome.status, retryable: outcome.retryable, code: outcome.code,
+      ...(outcome.reason ? { reason: outcome.reason } : {}),
+      ...(outcome.retryable ? { resume_command: drainCommand(opts) } : {}),
+      ...(fix ? { fix: renderAction(fix, cliRenderContext()) } : {}),
       ...(budgetNotice ? { notices: [budgetNotice] } : {}) }, null, 2));
   } else {
     console.log(`[drain] extracted ${result.extracted} atom(s) across ${result.batches} batch(es); ${result.remaining ?? '?'} remaining (stopped: ${result.stopped})`);
   }
   // null remaining = the final count query failed; do not report success.
-  if (result.stopped === 'drained' && result.remaining === 0) return;
+  if (outcome.status === 'ok') return;
+  const stop = `[drain] stopped: ${result.stopped}${outcome.status === 'provider_failure' ? ` (${outcome.reason})` : ''}; ${result.remaining ?? '?'} page(s) remaining.`;
   process.stderr.write(budgetNotice
     ? `[drain] stopped: budget; spent ${usd(result.spent_usd)} of the ${usd(result.budget_usd)} per-run cap (cycle.extract_atoms.budget_usd); ` +
       `${result.remaining ?? '?'} page(s) remaining. Rerun: ${drainCommand(opts)}, or raise the cap: gbrain config set cycle.extract_atoms.budget_usd <usd>\n`
-    : `[drain] stopped: ${result.stopped}; ${result.remaining ?? '?'} page(s) remaining. ` +
-      `Rerun: ${drainCommand(opts)}\n`,
+    : outcome.retryable
+      ? `${stop} Rerun: ${drainCommand(opts)}\n`
+      : `${stop} Fix: ${nonRetryableFixLine(outcome.code!, fix!)}\n`,
   );
-  process.exit(EXIT_DRAIN_INCOMPLETE);
+  process.exit(outcome.exit);
+}
+
+/** The registry suggestion for a non-retryable drain stop, plus its read-only check when the prose does not already name it. */
+function nonRetryableFixLine(code: string, fix: Action): string {
+  const suggestion = codeEntry(code)!.suggestion;
+  const check = shellQuote(fix.argv ?? []);
+  return suggestion.includes(check) ? suggestion : `${suggestion} Read-only check: ${check}`;
 }
 
 function drainCommand(opts: DreamArgs): string {
   return `gbrain dream --drain --window ${opts.windowSeconds}${opts.source ? ` --source ${opts.source}` : ''}`;
 }
 
-export async function runDream(engine: BrainEngine | null, args: string[]): Promise<CycleReport | void> {
+export async function runDream(
+  engine: BrainEngine | null,
+  args: string[],
+  run: { databaseUnreachable?: boolean } = {},
+): Promise<CycleReport | void> {
   // ─── `dream retriage` subverb (#4152) — dispatched BEFORE parseArgs so its
   // flag set never collides with the cycle flags. `dream --help` never reaches
   // here (args[0] is '--help'); `dream retriage --help` prints subcommand help
@@ -731,7 +791,7 @@ export async function runDream(engine: BrainEngine | null, args: string[]): Prom
   // ALWAYS prints help and exits 0, never reaching the engine-null gate
   // below. If you reorder this, test/dream.test.ts ("--help --source whatever") fails.
   if (opts.help) {
-    printHelp();
+    await printHelp(args);
     return;
   }
 
@@ -868,6 +928,7 @@ export async function runDream(engine: BrainEngine | null, args: string[]): Prom
     dryRun: opts.dryRun,
     pull: opts.pull,
     phases,
+    directPhases: phases !== undefined,
     // Undefined for legacy unscoped runs; set for explicit source cycles,
     // path-derived cycles, and bare default-like non-default source cycles.
     sourceId: resolvedSourceId,
@@ -882,22 +943,53 @@ export async function runDream(engine: BrainEngine | null, args: string[]): Prom
     onceForPhase: opts.once ? opts.phases[0]! : undefined,
   });
 
+  // A phase the caller named (or --input implied) that skipped for want of a
+  // database did not do what was asked: refuse like --source/--drain do.
+  const noDbPhase = report.phases.find(p => p.status === 'skipped' && p.details?.reason === 'no_database'
+    && (opts.phases as string[]).includes(p.phase));
+  if (noDbPhase) {
+    dreamExit(opError('database_error',
+      `gbrain dream --phase ${noDbPhase.phase} requires a connected brain (no engine available); the phase was skipped (no_database)`,
+      'Fix the brain connection (`gbrain doctor --json` names the cause), then run the phase again.'), opts.json);
+  }
+
+  if (run.databaseUnreachable) {
+    report.status = 'failed';
+    report.reason = 'database_unreachable';
+  }
+
   // Exit non-zero when the cycle failed overall or any phase failed (agent-first
   // operator wave E4): a 'partial' cycle whose phase reports 'fail' — thrown and
   // contained, or caught inside the runner — is never success. Warn-only
   // 'partial' cycles still exit 0.
   const failedPhases = report.phases.filter(p => p.status === 'fail' || p.details?.contained === true).map(p => p.phase);
   const failed = report.status === 'failed' || failedPhases.length > 0;
-  if (!opts.json) printHuman(report);
+  // #7646: a phase that needs the user (sync_anchor_relative) fails again on every rerun; its ask_user fix leads instead.
+  const askPhase = report.phases.find(p => failedPhases.includes(p.phase) && p.fix?.next === 'ask_user');
+  if (engine && !opts.dryRun && phases === undefined && (resolvedSourceId === undefined || fullImplicitSourceCycle)
+    && !failed && completedFullCycle(report)) {
+    await recordDreamFullCycle(engine, report)
+      .catch(e => console.warn(`[dream] could not record the completed cycle for gbrain status: ${e instanceof Error ? e.message : String(e)}`));
+  }
+  if (!opts.json) printHuman(report, engine !== null);
   else if (!failed || !jsonGuardActive()) await writeJsonDocument(JSON.stringify(report, null, 2));
   else {
     // D2: under the --json guard a failed cycle is one envelope leading with the CycleReport keys.
     writeCliError(opError('cycle_failed', `The dream cycle ${report.status === 'failed' ? 'failed' : 'had failing phases'}${failedPhases.length ? ` (${failedPhases.join(', ')})` : ''}.`,
-      `Read phases[].error for the cause, fix it, then rerun the phase: gbrain dream --phase ${failedPhases[0] ?? '<phase>'}`),
-    'dream', { json: true, stderr: false, legacy: { ...report } });
+      run.databaseUnreachable
+        ? 'Fix the database connection (`gbrain doctor --json` names the cause), then rerun `gbrain dream`.'
+        : askPhase ? `The ${askPhase.phase} phase needs the user: ${askPhase.summary} Follow phases[].fix before rerunning.`
+          : `Read phases[].error for the cause, fix it, then rerun the phase: gbrain dream --phase ${failedPhases[0] ?? '<phase>'}`),
+    'dream', { json: true, stderr: false, legacy: { ...report }, ...(askPhase ? { extra: { fix: askPhase.fix } } : {}) });
   }
-  if (failed && !opts.json && failedPhases.length > 0) {
-    console.error(`Dream failed: ${failedPhases.length} phase(s) failed (${failedPhases.join(', ')}); see the phase errors above. After fixing the cause, re-run one with: gbrain dream --phase ${failedPhases[0]}`);
+  if (failed && !opts.json) {
+    if (run.databaseUnreachable) {
+      console.error('Dream failed: database unreachable; DB-dependent phases did not run. Run `gbrain doctor --json` for the cause.');
+    } else if (failedPhases.length > 0) {
+      console.error(askPhase
+        ? `Dream failed: the ${askPhase.phase} phase needs the user before it can run: ${askPhase.fix?.user_message ?? askPhase.summary}`
+        : `Dream failed: ${failedPhases.length} phase(s) failed (${failedPhases.join(', ')}); see the phase errors above. After fixing the cause, re-run one with: gbrain dream --phase ${failedPhases[0]}`);
+    }
   }
   if (failed) process.exit(1);
 

@@ -98,11 +98,11 @@ describe('check-bootstrap-tag.sh', () => {
       {
         VERSION: '1.2.3.4\n',
         'README.md':
-          'Fetch https://raw.githubusercontent.com/garrytan/gbrain/latest-stable/BOOTSTRAP_FOR_AGENTS.md\n' +
-          'Install: `bun install -g github:garrytan/gbrain#latest-stable`\n',
+          'Fetch https://raw.githubusercontent.com/garrytan/gbrain/stable/BOOTSTRAP_FOR_AGENTS.md\n' +
+          'Install: `bun install -g github:garrytan/gbrain#stable`\n',
         'BOOTSTRAP_FOR_AGENTS.md':
           '<!-- gbrain-runbook-stamp: 1.2.3.4 -->\n# Runbook\n' +
-          'Fetched from https://raw.githubusercontent.com/garrytan/gbrain/latest-stable/BOOTSTRAP_FOR_AGENTS.md\n',
+          'Fetched from https://raw.githubusercontent.com/garrytan/gbrain/stable/BOOTSTRAP_FOR_AGENTS.md\n',
       },
       (dir) => {
         const r = runGuard(TAG_GUARD, dir);
@@ -123,6 +123,23 @@ describe('check-bootstrap-tag.sh', () => {
         const r = runGuard(TAG_GUARD, dir);
         expect(r.status).toBe(1);
         expect(r.out).toContain("unsanctioned ref 'v0.42.0.0'");
+      },
+    );
+  });
+
+  test('fails on the alpha install pin (#latest-stable): new users default to the soaked stable ref', () => {
+    withFixture(
+      {
+        VERSION: '1.2.3.4\n',
+        'README.md':
+          'Fetch https://raw.githubusercontent.com/garrytan/gbrain/latest-stable/BOOTSTRAP_FOR_AGENTS.md\n' +
+          'Install: `bun install -g github:garrytan/gbrain#latest-stable`\n',
+      },
+      (dir) => {
+        const r = runGuard(TAG_GUARD, dir);
+        expect(r.status).toBe(1);
+        expect(r.out).toContain("unsanctioned ref 'latest-stable'"); // pregate-literal: SANCTIONED=latest-stable the refused alpha ref is this test's input
+        expect(r.out).toContain("'#latest-stable'");
       },
     );
   });
@@ -477,15 +494,15 @@ describe('verify + workflow wiring', () => {
   });
 
   test('the nightly-only Docker e2e expects the surface stdio registrations actually pin (#6049)', async () => {
-    const { REGISTRATION_SURFACE, stdioServeArgv } = await import('../src/core/mcp-registration.ts');
+    const { registrationProfile, stdioServeArgv } = await import('../src/core/mcp-registration.ts');
     const { registerCodexMcp } = await import('../src/core/bootstrap/hooks.ts');
     const inner = require('node:fs').readFileSync(join(ROOT, 'tests/docker/bootstrap-e2e-inner.sh'), 'utf8');
     const expected = /^EXPECTED_SURFACE=(\S+)$/m.exec(inner)?.[1];
-    expect(expected).toBe(REGISTRATION_SURFACE);
+    expect(expected).toBe(registrationProfile('codex').surface);
     expect(inner).toContain('grep -Fq "serve --surface $EXPECTED_SURFACE" "$GB_CODEX_STATE"');
     const [argv] = registerCodexMcp({ gbrainBin: '/opt/gbrain/bin/gbrain', sourceId: 'workspace' });
     expect(argv!.join(' ')).toContain(`serve --surface ${expected}`);
-    expect(argv!.slice(-4)).toEqual(stdioServeArgv('/opt/gbrain/bin/gbrain'));
+    expect(argv!.slice(-4)).toEqual(stdioServeArgv('/opt/gbrain/bin/gbrain', registrationProfile('codex').surface));
   });
 });
 

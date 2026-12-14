@@ -53,6 +53,7 @@ import { getCliOptions } from '../core/cli-options.ts';
 import { connectWithRetry } from '../core/db.ts';
 import { createEngine } from '../core/engine-factory.ts';
 import { deriveSessionPoolerUrl } from '../core/connection-manager.ts';
+import { isPublicCaCloudPgHost, isSupabasePgHost, pgConnectHosts, resolvePgTlsForHost } from '../core/pg-tls.ts';
 import { isProcessAlive } from '../core/pglite-lock.ts';
 import { redactPgUrl } from '../core/url-redact.ts';
 import {
@@ -297,14 +298,20 @@ interface JsonReport {
  * D2: a healthy/fixed report is the --json document; an unfixed one (exit 1)
  * is the error envelope leading with the report's keys (code
  * database_error, reason = the diagnosis reason, the tier's next step as
- * the fix).
+ * the fix). An auto tier this call already ran escalates to the user rather
+ * than prescribing the same --yes again (#7137).
  */
-function emit(json: boolean, report: JsonReport, humanLines: string[]): void {
+function emit(json: boolean, report: JsonReport, humanLines: string[], ranAutoTier = false): void {
   if (!json) { console.log(humanLines.join('\n')); return; }
   if (report.fixed) { void writeJsonDocument(JSON.stringify(report, null, 2)); return; }
   const d = report.remaining ?? report.diagnosis;
   const applied = report.applied.length > 0;
   const fix: Action | undefined = applied || report.tier === 'manual' || report.tier === undefined ? undefined
+    : report.tier === 'auto' && ranAutoTier
+      ? { consent: [], actor: 'user', requires_exclusive: false,
+        why: 'gbrain db-repair --yes already ran its bounded retries in this call and the database is still unreachable; running it again repeats them.',
+        user_message: `gbrain could not reach the database after its repair attempts (${d?.reason ?? report.reason}). ${d?.remediation ?? ''} Check the database server's status and its startup log; once it accepts connections, re-check with: gbrain db-repair`,
+        verify: { argv: ['gbrain', 'doctor', '--json'] } }
     : report.tier === 'auto'
       ? { argv: ['gbrain', 'db-repair', '--yes'], consent: [], actor: 'agent', requires_exclusive: false,
         why: 'Applies the auto tier the plan names (bounded retries, pending migrations, CREATE EXTENSION vector, starting gbrain\'s own docker container).' }
@@ -312,7 +319,7 @@ function emit(json: boolean, report: JsonReport, humanLines: string[]): void {
         why: 'Rewrites database_url in ~/.gbrain/config.json as the plan says (undo: gbrain db-repair --yes --undo-last-rewrite).',
         user_message: 'gbrain wants to rewrite the database connection URL in its config to reach your database. Allow it? (It can be undone.)' };
   const e = opError('database_error', d?.message ?? 'The database is still not reachable.',
-    fix ? `Apply the plan: ${fix.argv!.join(' ')}` : (d?.remediation ?? 'Follow the remediation in the report.'),
+    fix?.argv ? `Apply the plan: ${fix.argv.join(' ')}` : (fix?.user_message ?? d?.remediation ?? 'Follow the remediation in the report.'),
     { ...(report.reason ? { reason: report.reason } : {}), ...(fix ? { fix } : {}), ...(d?.remediation ? { why: d.remediation } : {}) });
   writeCliError(e, 'db-repair', { json: true, stderr: false, legacy: { ...report } });
 }
@@ -347,6 +354,12 @@ function tierOf(reason: PgAccessReason): 'auto' | 'rewrite' | 'manual' {
     case 'no_url':
     case 'env_shadowed':
     case 'storage_corrupt':
+    case 'storage_interrupted':
+    case 'tls_required_default':
+    case 'tls_cert_untrusted':
+    case 'tls13_unsupported':
+    case 'md5_auth_refused':
+    case 'channel_binding_required':
     case 'unknown':
       return 'manual';
     default: {
@@ -356,8 +369,68 @@ function tierOf(reason: PgAccessReason): 'auto' | 'rewrite' | 'manual' {
   }
 }
 
-function appendSslmode(url: string): string {
-  return url.includes('?') ? `${url}&sslmode=require` : `${url}?sslmode=require`;
+const TLS_MODE_STRENGTH: Record<string, number> = {
+  disable: 0,
+  'driver-default': 0,
+  allow: 1,
+  prefer: 2,
+  require: 3,
+  'verify-ca': 4,
+  'verify-full': 5,
+  custom: 5,
+};
+
+function appendSslmode(url: string, env: Record<string, string | undefined> = process.env): string | null {
+  const hosts = pgConnectHosts(url, {}, env);
+  const checkHosts = hosts.length > 0 ? hosts : ['localhost'];
+  let beforeList;
+  try {
+    beforeList = checkHosts.map(h => resolvePgTlsForHost(h, url, {}, env));
+  } catch { // silent-read-ok: fail closed on invalid/conflicting TLS options so db-repair never rewrites the URL
+    return null;
+  }
+  const targetMode = hosts.length > 0 && hosts.every(h => isSupabasePgHost(h) || isPublicCaCloudPgHost(h)) ? 'verify-full' : 'require';
+  const targetRank = TLS_MODE_STRENGTH[targetMode];
+  if (targetRank === undefined) return null;
+  for (const before of beforeList) {
+    const beforeRank = TLS_MODE_STRENGTH[before.mode];
+    if (beforeRank === undefined) return null;
+    if (before.source !== 'default' && beforeRank >= TLS_MODE_STRENGTH['verify-ca']!) return null;
+    if (targetRank < beforeRank) return null;
+  }
+
+  const hashIdx = url.indexOf('#');
+  const base = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const fragment = hashIdx >= 0 ? url.slice(hashIdx) : '';
+  const qIdx = base.indexOf('?');
+  const pathPart = qIdx >= 0 ? base.slice(0, qIdx) : base;
+  const queryPart = qIdx >= 0 ? base.slice(qIdx + 1) : '';
+  const params = new URLSearchParams(queryPart);
+  params.delete('ssl');
+  let candidate: string;
+  if (params.has('sslmode')) {
+    params.set('sslmode', targetMode);
+    candidate = `${pathPart}?${params.toString()}${fragment}`;
+  } else {
+    const rebuilt = params.toString();
+    candidate = `${pathPart}?${rebuilt ? rebuilt + '&' : ''}sslmode=${targetMode}${fragment}`;
+  }
+  if (candidate === url) return null;
+  let afterList;
+  try {
+    afterList = checkHosts.map(h => resolvePgTlsForHost(h, candidate, {}, env));
+  } catch { // silent-read-ok: fail closed on invalid/conflicting TLS options so db-repair never rewrites the URL
+    return null;
+  }
+  for (let i = 0; i < beforeList.length; i++) {
+    const before = beforeList[i]!;
+    const after = afterList[i]!;
+    const beforeRank = TLS_MODE_STRENGTH[before.mode]!;
+    const afterRank = TLS_MODE_STRENGTH[after.mode];
+    if (afterRank === undefined || afterRank < beforeRank) return null;
+    if (before.caSource !== 'none' && after.caSource === 'none') return null;
+  }
+  return candidate;
 }
 
 export async function runDbRepair(args: string[], deps: DbRepairDeps = defaultDeps): Promise<number> {
@@ -542,7 +615,7 @@ async function repairHost(opts: DbRepairOpts, cfg: GBrainConfig, brainId: string
   }
 
   const outcome = await applyLadder(diagnosis, tier, opts, cfg, engineConfig, url, source, brainId, deps, report);
-  emit(opts.json, report, outcome.humanLines);
+  emit(opts.json, report, outcome.humanLines, tier === 'auto');
   return outcome.code;
 }
 
@@ -567,7 +640,7 @@ function buildPlan(d: PgAccessDiagnosis, tier: 'auto' | 'rewrite' | 'manual', ur
     case 'network_unreachable':
       return ['probe the session pooler; persist it if reachable (rewrite tier, undo-able)'];
     case 'ssl_required':
-      return ['append ?sslmode=require to database_url (rewrite tier, undo-able)'];
+      return ['set sslmode=verify-full (or sslmode=require for private-CA servers) on database_url (rewrite tier, undo-able)'];
     case 'schema_missing':
       return ['run pending migrations in-process'];
     case 'pgvector_missing':
@@ -770,7 +843,9 @@ async function applyLadder(
 
     case 'ssl_required': {
       if (!url) return manualStop();
-      return (await applyRewrite(appendSslmode(url), 'append_sslmode_require')) ?? manualStop();
+      const candidate = appendSslmode(url);
+      if (!candidate) return manualStop();
+      return (await applyRewrite(candidate, 'append_sslmode_require')) ?? manualStop();
     }
 
     case 'schema_missing': {
@@ -811,6 +886,12 @@ async function applyLadder(
     case 'no_url':
     case 'env_shadowed':
     case 'storage_corrupt':
+    case 'storage_interrupted':
+    case 'tls_required_default':
+    case 'tls_cert_untrusted':
+    case 'tls13_unsupported':
+    case 'md5_auth_refused':
+    case 'channel_binding_required':
     case 'unknown':
       return manualStop();
 

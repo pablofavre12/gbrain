@@ -17,26 +17,49 @@
  *    lease, the pin revision and every cited dependency revision. Any change
  *    rejects publication, so the previous answer keeps its stale flags.
  *    A failure anywhere keeps the previous answer; the error is recorded.
+ *    #7306: a reply cut off at the output cap fails `refresh_failed:answer_too_long:<cap>` without the JSON retry;
+ *    the cycle phase does not retry that pin until the cap is raised.
  */
 import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../engine.ts';
 import type { BudgetMeter } from '../cycle/budget-meter.ts';
-import { resolveModel } from '../model-config.ts';
 import { normalizeModelId } from '../model-id.ts';
+import {
+  STANDING_QUESTIONS_FULL_MEASURED_DEFAULT,
+  isFullRefresh,
+  resolveQuestionModel,
+  resolveQuestionModelWithSource,
+  type QuestionModelSource,
+  type RefreshMode,
+  type ResolveQuestionModelOpts,
+} from './model.ts';
+export {
+  STANDING_QUESTIONS_FULL_MEASURED_DEFAULT,
+  isFullRefresh,
+  resolveQuestionModel,
+  resolveQuestionModelWithSource,
+  type QuestionModelSource,
+  type RefreshMode,
+  type ResolveQuestionModelOpts,
+};
 import { canonicalLookup } from '../model-pricing.ts';
 import { chat as gatewayChat, probeChatModel } from '../ai/gateway.ts';
 import { classifyLlmCallFailure } from '../think/index.ts';
 import { PINNED_QUESTION_MARKER, normalizeQuestion, sentenceId } from './identity.ts';
 import { entityAnchoredPages, prefixAnchoredPages } from '../search/entity-anchor.ts';
 import { quarantinedProvenanceFilterFragment, quarantineFilterFragment } from '../quarantine.ts';
-import { FACT_HASH_SQL, TAKE_HASH_SQL, TIMELINE_HASH_SQL, evaluateAnswer, type EvidenceKind } from './freshness.ts';
+import { projectionEligibleSql } from '../eligibility/sql.ts';
+import { FACT_HASH_SQL, OWNER_BODY_HASH_SQL, PAGE_SHELL_HASH_SQL, TAKE_HASH_SQL, TIMELINE_HASH_SQL, evaluateAnswer, paragraphCitation, type EvidenceKind } from './freshness.ts';
 import { ownerClaims, readQuestionPage } from './pages.ts';
+import { neutralizeForPrompt } from '../think/sanitize.ts';
+import { pageParagraphs } from '../paragraphs.ts';
 import { acquireLease, getPin, pinId, releaseLease, type AnswerSentence, type PinRow } from './store.ts';
 
-export type BlockedReason = 'no_model_key' | 'budget_exhausted' | 'no_worker' | 'refresh_failed' | 'awaiting_consent';
+export type BlockedReason = 'no_model_key' | 'budget_exhausted' | 'no_worker' | 'refresh_failed' | 'answer_too_long' | 'awaiting_consent';
 
 export interface QuestionChatRequest { model: string; system: string; user: string; maxTokens: number; signal?: AbortSignal }
-export interface QuestionChatResponse { text: string; usage: { input_tokens: number; output_tokens: number } | null; model: string }
+/** `truncated`: the reply stopped at the output cap (`maxTokens`), so its text is cut off. */
+export interface QuestionChatResponse { text: string; usage: { input_tokens: number; output_tokens: number } | null; model: string; truncated?: boolean }
 export type QuestionChatFn = (req: QuestionChatRequest) => Promise<QuestionChatResponse>;
 
 /** Test-only crash and race injection points around publication. */
@@ -58,7 +81,7 @@ export interface RefreshOpts {
 }
 
 export type RefreshOutcome =
-  | { status: 'published'; mode: 'full' | 'incremental'; cost_usd: number; sentences: number; dropped_uncited: number; gaps: string[] }
+  | { status: 'published'; mode: RefreshMode; cost_usd: number; sentences: number; dropped_uncited: number; gaps: string[] }
   | { status: 'blocked'; blocked_reason: BlockedReason; detail: string }
   | { status: 'in_progress' }
   | { status: 'conflict'; detail: string; cost_usd: number }
@@ -67,14 +90,18 @@ export type RefreshOutcome =
   | { status: 'skipped'; reason: 'archived' };
 
 export const EST_INPUT_TOKENS = 8_000;
-export const MAX_OUTPUT_TOKENS = 2_000;
+/** The output cap of one refresh call; `cycle.standing_questions.max_output_tokens` overrides it. */
+export const DEFAULT_MAX_OUTPUT_TOKENS = 8_192;
+export const MAX_OUTPUT_TOKENS_KEY = 'cycle.standing_questions.max_output_tokens';
+/** #7306: `refresh_failed:answer_too_long:<cap>` records an answer that did not fit the cap; the same cap fails the same way. */
+export const ANSWER_TOO_LONG_ERROR = 'refresh_failed:answer_too_long';
+const OUTPUT_CAP_ERROR = /exceeded the \d+ output token maximum/i;
 const MAX_PAGES = 16;
 const MAX_FACTS = 30;
 const MAX_TIMELINE = 20;
 const MAX_TAKES = 20;
 const PAGE_EXCERPT_CHARS = 1_500;
 const MAX_SENTENCES = 12;
-const NON_MONOTONIC = /\b(latest|current(ly)?|now|today|most recent|newest|recent(ly)?|cheapest|best|worst|top|highest|lowest|largest|smallest|only|still|last)\b/i;
 
 export interface EvidenceItem {
   ref: string;
@@ -89,13 +116,6 @@ export interface EvidenceItem {
   text: string;
 }
 
-export async function resolveQuestionModel(engine: BrainEngine, pin: Pick<PinRow, 'model'>): Promise<string> {
-  return resolveModel(engine, {
-    cliFlag: pin.model ?? undefined, configKey: 'models.standing_questions', deprecatedConfigKey: 'models.auto_think',
-    tier: 'deep', fallback: 'opus',
-  });
-}
-
 /** True when a chat call for this pin's model can run (a key is configured). */
 export function chatKeyAvailable(model: string): boolean {
   return probeChatModel(normalizeModelId(model)).ok;
@@ -104,8 +124,22 @@ export function chatKeyAvailable(model: string): boolean {
 const gatewayQuestionChat: QuestionChatFn = async (req) => {
   const r = await gatewayChat({ model: normalizeModelId(req.model), system: req.system, messages: [{ role: 'user', content: req.user }],
     maxTokens: req.maxTokens, allowFallback: false, ...(req.signal ? { abortSignal: req.signal } : {}) });
-  return { text: r.text, usage: { input_tokens: r.usage.input_tokens, output_tokens: r.usage.output_tokens }, model: r.model };
+  return { text: r.text, usage: { input_tokens: r.usage.input_tokens, output_tokens: r.usage.output_tokens }, model: r.model, truncated: r.stopReason === 'length' };
 };
+
+export async function resolveMaxOutputTokens(engine: BrainEngine): Promise<number> {
+  const n = Number((await engine.getConfig(MAX_OUTPUT_TOKENS_KEY).catch(() => null)) ?? NaN);
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_MAX_OUTPUT_TOKENS;
+}
+
+/** The cap an `answer_too_long` failure recorded, or null when the error is another one. */
+export function answerTooLongCap(lastError: string | null): number | null {
+  if (!lastError?.startsWith(`${ANSWER_TOO_LONG_ERROR}:`)) return null;
+  const cap = Number(lastError.slice(ANSWER_TOO_LONG_ERROR.length + 1));
+  return Number.isInteger(cap) && cap > 0 ? cap : null;
+}
+
+class AnswerTooLong extends Error {}
 
 function costUsd(model: string, usage: QuestionChatResponse['usage']): number {
   const p = canonicalLookup(normalizeModelId(model)) ?? canonicalLookup(model);
@@ -143,7 +177,7 @@ function launderingIndex(rows: PublishedAnswer[]): Array<{ text: string; at: num
   return out;
 }
 
-interface CandidatePage { id: number; slug: string; source_id: string; generation: string | number; revision: string | null; type: string; compiled_truth: string; marker: boolean; updated_at: Date | string }
+interface CandidatePage { id: number; slug: string; source_id: string; generation: string | number; revision: string | null; type: string; compiled_truth: string; marker: boolean; updated_at: Date | string; shell: string }
 
 /**
  * Pages anchored to the pin's scope, newest first (search/entity-anchor.ts):
@@ -164,14 +198,16 @@ export async function retrieveEvidence(engine: BrainEngine, pin: PinRow): Promis
   const slugs = new Set<string>(await anchoredSlugs(engine, pin));
   try {
     const { hybridSearch } = await import('../search/hybrid.ts');
-    for (const r of await hybridSearch(engine, pin.question, { sourceId: pin.source_id, limit: MAX_PAGES * 2, exclude_slug_prefixes: ['questions/'] })) slugs.add(r.slug);
+    const { withLiteralQueryOperators } = await import('../search/query-operators.ts');
+    for (const r of await hybridSearch(engine, pin.question, withLiteralQueryOperators({ sourceId: pin.source_id, limit: MAX_PAGES * 2, exclude_slug_prefixes: ['questions/'] }))) slugs.add(r.slug);
   } catch {
     for (const r of await engine.searchKeyword(pin.question, { sourceId: pin.source_id, limit: MAX_PAGES * 2 }).catch(() => [])) slugs.add(r.slug);
   }
   const candidates = slugs.size === 0 ? [] : await engine.executeRaw<CandidatePage>(
     `SELECT id, slug, source_id, generation, knowledge_revision::text AS revision, type, compiled_truth, updated_at,
-       (frontmatter ? '${PINNED_QUESTION_MARKER}') AS marker
-     FROM pages WHERE source_id = $1 AND slug = ANY($2::text[]) AND deleted_at IS NULL AND ${quarantineFilterFragment('pages')}`, [pin.source_id, [...slugs]]);
+       (frontmatter ? '${PINNED_QUESTION_MARKER}') AS marker, ${PAGE_SHELL_HASH_SQL('pages')} AS shell
+     FROM pages WHERE source_id = $1 AND slug = ANY($2::text[]) AND deleted_at IS NULL AND body_storage = 'inline'
+       AND ${quarantineFilterFragment('pages')}`, [pin.source_id, [...slugs]]);
   const laundered = launderingIndex(await engine.executeRaw<PublishedAnswer>(
     `SELECT q.answer, q.last_refresh_at AS published_at,
        COALESCE(array_agg(e.page_id) FILTER (WHERE e.page_id IS NOT NULL), ARRAY[]::integer[]) AS cited
@@ -191,8 +227,13 @@ export async function retrieveEvidence(engine: BrainEngine, pin: PinRow): Promis
   const items: EvidenceItem[] = [];
   const push = (item: Omit<EvidenceItem, 'ref'>) => items.push({ ...item, ref: `E${items.length + 1}` });
   for (const p of pages) {
-    push({ kind: 'page', source_id: p.source_id, page_id: p.id, page_slug: p.slug, page_generation: Number(p.generation),
-      page_revision: p.revision, item_id: null, content_hash: null, text: `[page ${p.slug}] ${(p.compiled_truth ?? '').slice(0, PAGE_EXCERPT_CHARS)}` });
+    let budget = PAGE_EXCERPT_CHARS;
+    for (const para of pageParagraphs(p.compiled_truth ?? '')) {
+      if (budget <= 0) break;
+      push({ kind: 'page', source_id: p.source_id, page_id: p.id, page_slug: p.slug, page_generation: Number(p.generation),
+        page_revision: p.revision, item_id: null, content_hash: paragraphCitation(para.id, p.shell), text: `[page ${p.slug} ${para.id}] ${para.text.slice(0, budget)}` });
+      budget -= para.text.length;
+    }
   }
   const pageIds = pages.map(p => p.id);
   const entitySlugs = [...new Set([...pages.map(p => p.slug), ...(pin.scope_entity ? [pin.scope_entity] : [])])];
@@ -201,18 +242,19 @@ export async function retrieveEvidence(engine: BrainEngine, pin: PinRow): Promis
       `SELECT f.id, f.fact, f.entity_slug, f.valid_from, ${FACT_HASH_SQL('f')} AS hash FROM facts f
        WHERE f.source_id = $1 AND f.entity_slug = ANY($2::text[]) AND f.expired_at IS NULL AND f.superseded_by IS NULL
          AND (f.valid_until IS NULL OR f.valid_until > now()) AND ${quarantinedProvenanceFilterFragment('f')}
+         AND ${projectionEligibleSql('facts', 'f', undefined)}
          AND NOT EXISTS (SELECT 1 FROM pages fp WHERE fp.source_id = f.source_id AND fp.slug = f.source_markdown_slug
            AND (fp.type IN ('question', 'synthesis') OR fp.frontmatter ? '${PINNED_QUESTION_MARKER}'))
-       ORDER BY f.valid_from DESC, f.id DESC LIMIT ${MAX_FACTS}`, [pin.source_id, entitySlugs]);
+       ORDER BY (CASE WHEN f.valid_from IS NULL OR f.valid_from > now() THEN f.created_at ELSE f.valid_from END) DESC, f.id DESC LIMIT ${MAX_FACTS}`, [pin.source_id, entitySlugs]);
     for (const f of facts) {
       push({ kind: 'fact', source_id: pin.source_id, page_id: null, page_slug: f.entity_slug, page_generation: null, page_revision: null,
-        item_id: Number(f.id), content_hash: f.hash, text: `[fact about ${f.entity_slug ?? 'unknown'}, from ${String(f.valid_from).slice(0, 10)}] ${f.fact}` });
+        item_id: Number(f.id), content_hash: f.hash, text: `[fact about ${f.entity_slug ?? 'unknown'}, from ${f.valid_from == null ? 'an unknown date' : String(f.valid_from).slice(0, 10)}] ${neutralizeForPrompt(f.fact).text}` });
     }
   }
   if (pageIds.length > 0) {
     const timeline = await engine.executeRaw<{ id: number; date: unknown; summary: string; detail: string; page_id: number; slug: string; generation: string | number; revision: string | null; hash: string }>(
       `SELECT t.id, t.date, t.summary, t.detail, p.id AS page_id, p.slug, p.generation, p.knowledge_revision::text AS revision, ${TIMELINE_HASH_SQL('t')} AS hash
-       FROM timeline_entries t JOIN pages p ON p.id = t.page_id WHERE p.id = ANY($1::integer[]) ORDER BY t.date DESC, t.id DESC LIMIT ${MAX_TIMELINE}`, [pageIds]);
+       FROM timeline_entries t JOIN pages p ON p.id = t.page_id WHERE p.id = ANY($1::integer[]) AND ${projectionEligibleSql('timeline_entries', 't', undefined)} ORDER BY t.date DESC, t.id DESC LIMIT ${MAX_TIMELINE}`, [pageIds]);
     for (const t of timeline) {
       push({ kind: 'timeline', source_id: pin.source_id, page_id: t.page_id, page_slug: t.slug, page_generation: Number(t.generation),
         page_revision: t.revision, item_id: t.id, content_hash: t.hash, text: `[timeline ${t.slug} ${String(t.date).slice(0, 10)}] ${t.summary}${t.detail ? ` — ${t.detail.slice(0, 300)}` : ''}` });
@@ -220,6 +262,7 @@ export async function retrieveEvidence(engine: BrainEngine, pin: PinRow): Promis
     const takes = await engine.executeRaw<{ id: string | number; claim: string; holder: string; weight: number | null; page_id: number; slug: string; generation: string | number; revision: string | null; hash: string }>(
       `SELECT k.id, k.claim, k.holder, k.weight, p.id AS page_id, p.slug, p.generation, p.knowledge_revision::text AS revision, ${TAKE_HASH_SQL('k')} AS hash
        FROM takes k JOIN pages p ON p.id = k.page_id WHERE p.id = ANY($1::integer[]) AND k.active AND k.superseded_by IS NULL
+         AND ${projectionEligibleSql('takes', 'k', undefined)}
        ORDER BY k.id DESC LIMIT ${MAX_TAKES}`, [pageIds]);
     for (const k of takes) {
       push({ kind: 'take', source_id: pin.source_id, page_id: k.page_id, page_slug: k.slug, page_generation: Number(k.generation),
@@ -321,7 +364,7 @@ async function revalidate(tx: BrainEngine, rows: EvidenceRow[]): Promise<string 
   const pageIds = [...new Set(pageRows.map(r => r.page_id!))];
   if (pageIds.length) {
     const current = new Map((await tx.executeRaw<{ id: number; generation: string | number; revision: string | null; deleted: boolean; body: string }>(
-      `SELECT id, generation, knowledge_revision::text AS revision, deleted_at IS NOT NULL AS deleted, md5(compiled_truth) AS body
+      `SELECT id, generation, knowledge_revision::text AS revision, deleted_at IS NOT NULL AS deleted, ${OWNER_BODY_HASH_SQL('pages')} AS body
        FROM pages WHERE id = ANY($1::integer[]) FOR SHARE`, [pageIds])).map(r => [r.id, r]));
     for (const r of pageRows) {
       const c = current.get(r.page_id!);
@@ -352,16 +395,23 @@ export async function refreshPin(engine: BrainEngine, sourceId: string, slug: st
   if (!pin) throw new Error(`pinned question ${sourceId}:${slug} not found`);
   if (pin.state === 'archived') return { status: 'skipped', reason: 'archived' };
   if (pin.state === 'inactive') return { status: 'blocked', blocked_reason: 'awaiting_consent', detail: `pin is inactive (${pin.inactive_reason ?? 'awaiting_consent'})` };
-  const model = await resolveQuestionModel(engine, pin);
+  const preFull = isFullRefresh(pin, false, opts.full === true)
+    || (await evaluateAnswer(engine, pin, { readableSources: null, worldFactsOnly: false })).needsFull;
+  const preMode: RefreshMode = preFull ? 'full' : 'incremental';
+  let model = await resolveQuestionModel(engine, pin, { mode: preMode });
   if (!opts.chat && !chatKeyAvailable(model)) {
     await recordBlocked(engine, pin.id, 'no_model_key');
     return { status: 'blocked', blocked_reason: 'no_model_key', detail: `no usable chat key for ${model}` };
   }
+  const maxTokens = await resolveMaxOutputTokens(engine);
   if (opts.meter) {
-    const check = opts.meter.check({ modelId: model, estimatedInputTokens: EST_INPUT_TOKENS, maxOutputTokens: MAX_OUTPUT_TOKENS, label: `standing_questions:${pinId(pin)}` });
-    if (!check.allowed) {
-      await recordBlocked(engine, pin.id, 'budget_exhausted');
-      return { status: 'blocked', blocked_reason: 'budget_exhausted', detail: check.reason ?? 'budget exhausted' };
+    const preEst = { modelId: model, estimatedInputTokens: EST_INPUT_TOKENS, maxOutputTokens: maxTokens, label: `standing_questions:${pinId(pin)}` };
+    if (!opts.meter.canAfford(preEst)) {
+      const denied = opts.meter.check(preEst);
+      if (!denied.allowed) {
+        await recordBlocked(engine, pin.id, 'budget_exhausted');
+        return { status: 'blocked', blocked_reason: 'budget_exhausted', detail: denied.reason ?? 'budget exhausted' };
+      }
     }
   }
   const token = randomUUID();
@@ -370,33 +420,53 @@ export async function refreshPin(engine: BrainEngine, sourceId: string, slug: st
   let spend = 0;
   let stage: 'retrieve' | 'model' | 'parse' | 'publish' = 'retrieve';
   try {
-    const [clock] = await engine.executeRaw<{ generation: string | number; fact_id: string | number }>(
-      `SELECT (SELECT COALESCE(MAX(generation), 0) FROM pages) AS generation,
+    const [clock] = await engine.executeRaw<{ generation: string | number; fact_id: string | number; at: Date | string }>(
+      `SELECT now() AS at, (SELECT COALESCE(MAX(generation), 0) FROM pages) AS generation,
               (SELECT COALESCE(MAX(id), 0) FROM facts WHERE source_id = $1) AS fact_id`, [pin.source_id]);
     const page = await readQuestionPage(engine, pin);
     const owner = page ? ownerClaims(page.compiled_truth) : [];
     const items = await retrieveEvidence(engine, leased);
     await opts.hooks?.afterRetrieve?.();
-    const evaluation = await evaluateAnswer(engine, leased, { readableSources: null });
+    const evaluation = await evaluateAnswer(engine, leased, { readableSources: null, worldFactsOnly: false });
     const previous = leased.answer.filter(s => s.origin === 'model');
-    const full = opts.full === true || previous.length === 0 || evaluation.needsFull || NON_MONOTONIC.test(leased.question);
+    const full = isFullRefresh(leased, evaluation.needsFull, opts.full === true);
+    const mode: RefreshMode = full ? 'full' : 'incremental';
+    if (mode !== preMode) {
+      const nextModel = await resolveQuestionModel(engine, leased, { mode });
+      if (nextModel !== model) {
+        if (!opts.chat && !chatKeyAvailable(nextModel)) {
+          await releaseLease(engine, pin.id, token, { error: 'no_model_key', spendUsd: 0 });
+          return { status: 'blocked', blocked_reason: 'no_model_key', detail: `no usable chat key for ${nextModel}` };
+        }
+        model = nextModel;
+      }
+    }
+    if (opts.meter) {
+      const check = opts.meter.check({ modelId: model, estimatedInputTokens: EST_INPUT_TOKENS, maxOutputTokens: maxTokens, label: `standing_questions:${pinId(pin)}` });
+      if (!check.allowed) {
+        await releaseLease(engine, pin.id, token, { error: 'budget_exhausted', spendUsd: 0 });
+        return { status: 'blocked', blocked_reason: 'budget_exhausted', detail: check.reason ?? 'budget exhausted' };
+      }
+    }
     opts.signal?.throwIfAborted();
     stage = 'model';
     const chat = opts.chat ?? gatewayQuestionChat;
-    const request = { model, system: SYSTEM_PROMPT, user: buildPrompt(leased, items, owner, full ? null : previous), maxTokens: MAX_OUTPUT_TOKENS, signal: opts.signal };
+    const request = { model, system: SYSTEM_PROMPT, user: buildPrompt(leased, items, owner, full ? null : previous), maxTokens, signal: opts.signal };
     let response = await chat(request);
     spend = costUsd(response.model || model, response.usage);
+    if (response.truncated) throw new AnswerTooLong(`the answer did not fit the ${maxTokens}-token output cap (${MAX_OUTPUT_TOKENS_KEY})`);
     stage = 'parse';
     let parsed: ReturnType<typeof parseModelAnswer>;
     try {
       parsed = parseModelAnswer(response.text, items);
     } catch (e) {
       if (!(e instanceof Error && e.message === 'model_output_not_json')) throw e;
-      if (opts.meter && !opts.meter.check({ modelId: model, estimatedInputTokens: EST_INPUT_TOKENS, maxOutputTokens: MAX_OUTPUT_TOKENS, label: `standing_questions:${pinId(pin)}:retry` }).allowed) throw e;
+      if (opts.meter && !opts.meter.check({ modelId: model, estimatedInputTokens: EST_INPUT_TOKENS, maxOutputTokens: maxTokens, label: `standing_questions:${pinId(pin)}:retry` }).allowed) throw e;
       opts.signal?.throwIfAborted();
       stage = 'model';
       response = await chat({ ...request, user: `${request.user}\n\n${JSON_RETRY_NOTE}` });
       spend += costUsd(response.model || model, response.usage);
+      if (response.truncated) throw new AnswerTooLong(`the answer did not fit the ${maxTokens}-token output cap (${MAX_OUTPUT_TOKENS_KEY})`);
       stage = 'parse';
       parsed = parseModelAnswer(response.text, items);
     }
@@ -425,10 +495,10 @@ export async function refreshPin(engine: BrainEngine, sourceId: string, slug: st
       if (mismatch) return mismatch;
       await tx.executeRaw(
         `UPDATE pinned_questions SET answer = $2, answer_revision = answer_revision + 1, revision = revision + 1, answer_model = $3,
-           last_refresh_at = now(), last_error = NULL, watermark_generation = $4, watermark_fact_id = $5, watermark_at = now(),
+           last_refresh_at = now(), last_error = NULL, watermark_generation = $4, watermark_fact_id = $5, watermark_at = $7::timestamptz,
            lease_token = NULL, lease_owner = NULL, lease_expires_at = NULL, spend_usd = spend_usd + $6, updated_at = now()
          WHERE id = $1`,
-        [pin.id, JSON.stringify([...ownerSentences, ...modelSentences]), response.model || model, Number(clock!.generation), Number(clock!.fact_id), spend]);
+        [pin.id, JSON.stringify([...ownerSentences, ...modelSentences]), response.model || model, Number(clock!.generation), Number(clock!.fact_id), spend, new Date(clock!.at).toISOString()]);
       await opts.hooks?.betweenPublicationStages?.();
       await tx.executeRaw('DELETE FROM question_evidence WHERE question_id = $1', [pin.id]);
       const revision = leased.answer_revision + 1;
@@ -452,7 +522,8 @@ export async function refreshPin(engine: BrainEngine, sourceId: string, slug: st
       return { status: 'timeout', cost_usd: spend };
     }
     const message = e instanceof Error ? e.message : String(e);
-    const code = message === 'model_output_not_json' ? 'refresh_failed:model_output_not_json'
+    const code = e instanceof AnswerTooLong || (stage === 'model' && OUTPUT_CAP_ERROR.test(message)) ? `${ANSWER_TOO_LONG_ERROR}:${maxTokens}`
+      : message === 'model_output_not_json' ? 'refresh_failed:model_output_not_json'
       : `refresh_failed:${stage === 'model' ? classifyLlmCallFailure(e) : stage}`;
     process.stderr.write(`[questions] refresh of ${pinId(pin)} failed: ${message}\n`);
     await releaseLease(engine, pin.id, token, { error: code, spendUsd: spend });

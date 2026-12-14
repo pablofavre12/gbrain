@@ -19,7 +19,7 @@
  *     updates and releases it once the file and database agree again;
  *   - doctor `maintenance_write_drift` and `gbrain repair file-drift`.
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
 import { OperationError, opError } from '../ops/contract.ts';
@@ -34,12 +34,17 @@ import { isValidSourceId } from '../source-id.ts';
 import { validateSlug } from '../utils.ts';
 import type { PageSnapshot } from '../page-state/types.ts';
 import { sha256 } from './digest.ts';
-import { existingLocalHostId } from './identity.ts';
+import { findLiveFileClaimants, recordedReconcilePath } from './file-claims.ts';
+import { existingHostIdFor } from './identity.ts';
 import { getWorktreeBinding } from './ownership.ts';
-import { prepareFileTarget } from './page-prepare.ts';
-import { readReconcileState } from './reconcile-state.ts';
+import { sourceMirrorReadOnly, staleMirrorPage } from './mirror-read-only.ts';
+import { isOriginTwinPage } from './origin-twins.ts';
+import { prepareFileTarget, publishesDatabaseOnly } from './page-prepare.ts';
+import { adoptableSlugOrigin, readReconcileState } from './reconcile-state.ts';
 import { reconcileCanonical } from './reconcile-merge.ts';
 import { classifyDrift } from './reconcile-additive.ts';
+import { loadSyncEligibility, syncGit } from './sync-discovery.ts';
+import { recordsNoFileOrigin, slugPathFile } from './unbound-pages.ts';
 
 /** The refusal message `prepareFileTarget` stores on a drift conflict receipt (the detail is not kept on the row). */
 export const FILE_DRIFT_MESSAGE = 'The canonical file contains an uncoordinated local edit.';
@@ -63,6 +68,8 @@ export type DriftClass = typeof DRIFT_CLASSES[number];
 export interface LiveDrift {
   still_present: boolean | null;
   reason: string;
+  /** The refusal's own message when `reason` is only its code, so a caller can say why the file could not be read. */
+  message?: string;
   file_hash?: string;
   db_revision?: string;
   /** Source-relative path of the canonical file the check compared (trusted callers only). */
@@ -76,12 +83,36 @@ export interface LiveDrift {
  * page cannot drift).
  */
 export async function liveFileDrift(engine: BrainEngine, sourceId: string, slug: string, snapshot?: PageSnapshot | null): Promise<LiveDrift> {
-  const hostId = existingLocalHostId();
+  const hostId = existingHostIdFor(engine);
   const binding = hostId ? await getWorktreeBinding(engine, sourceId, hostId) : null;
   if (!binding?.local_path || binding.owner_host_id !== hostId || binding.state !== 'active') return { still_present: null, reason: 'not_owner_host' };
   const page = snapshot === undefined ? await engine.readPageSnapshot(slug, { sourceId }) : snapshot;
   if (!page || page.page.deleted_at) return { still_present: null, reason: 'page_missing' };
   const root = join(binding.local_path, binding.relative_path);
+  // GBRA-133 (#7931): a stale mirror page publishes database-only but reconciles against the file at its slug path.
+  // #7974: it is compared as reconcile reads it; a slug path that reading cannot settle (several spellings) is unknown.
+  // GBRA-108: so is an origin twin with no recorded file that adopts its slug path (twinReading). Sync imports that file
+  // into it (and holds it file_drift when they differ), so the drift is read from it as repair file-drift adopts it.
+  // A slug-path file another live page records as its source path is that page's (sync imports it there), so the twin
+  // stays database-only; one another page names only by file URI is unknown (sync still routes it to the twin).
+  let twin: Awaited<ReturnType<typeof twinReading>>;
+  try { twin = await twinReading(engine, sourceId, root, page); }
+  catch (error) { return { still_present: null, reason: error instanceof OperationError && typeof error.detail === 'string' ? error.detail : 'error' }; }
+  if (twin === 'db_only') return { still_present: null, reason: 'db_only_slug_path', db_revision: page.revision };
+  if (twin === 'adopt' || await staleMirrorPage(engine, sourceId, page.page)) {
+    try {
+      const state = await readReconcileState(engine, sourceId, slug, undefined, { adoptSlugPath: twin === 'adopt' });
+      const agrees = classifyDrift(state.file, reconcileCanonical(state.snapshot.page, state.snapshot.tags)).verdict === 'no_drift';
+      return { still_present: !agrees, reason: agrees ? 'agrees' : 'file_database_drift', db_revision: state.snapshot.revision,
+        path: relative(state.root, state.path).split(sep).join('/'), file_hash: sha256(state.raw) };
+    } catch (error) {
+      if (!(error instanceof OperationError)) return { still_present: null, reason: 'error' };
+      if (error.detail === 'canonical_file_missing' || twin && error.detail === 'shared_origin' && await claimedBySourcePath(engine, sourceId, root, page)) {
+        return { still_present: false, reason: 'database_only', db_revision: page.revision };
+      }
+      return typeof error.detail === 'string' ? { still_present: null, reason: error.detail } : { still_present: null, reason: error.code, message: error.message };
+    }
+  }
   try {
     const file = await prepareFileTarget(engine, { source_id: sourceId, worktree_id: binding.worktree_id, slug }, page, null, hostId!);
     if (!file) return { still_present: false, reason: 'database_only', db_revision: page.revision };
@@ -92,7 +123,7 @@ export async function liveFileDrift(engine: BrainEngine, sourceId: string, slug:
     if (error.detail !== 'file_database_drift') {
       // #6696 (A12): a recorded canonical file that is gone is its own reason; a producer refuses before admission on it.
       if (error.detail === 'canonical_file_missing') return { still_present: null, reason: 'canonical_file_missing', db_revision: page.revision };
-      return { still_present: null, reason: error.code === 'source_changed' ? 'file_missing' : error.code };
+      return error.code === 'source_changed' ? { still_present: null, reason: 'file_missing' } : { still_present: null, reason: error.code, message: error.message };
     }
     const path = await canonicalFilePath(engine, sourceId, root, page, slug);
     let file_hash: string | undefined;
@@ -102,11 +133,71 @@ export async function liveFileDrift(engine: BrainEngine, sourceId: string, slug:
   }
 }
 
+/**
+ * GBRA-108: how liveFileDrift reads an origin twin with no recorded file, in a source that is not a read-only mirror (no
+ * repair writes there): `db_only` when its slug path is under a declared storage.db_only directory and holds a file (one
+ * or several), which sync imports into the twin but no repair adopts; `adopt` when it adopts its slug path as reconcile
+ * does (adoptableSlugOrigin), sync admits that path (loadSyncEligibility: scope, sync.exclude, hidden and reserved
+ * paths) and sync reads its file (syncReadsFile: committed at HEAD, or not ignored in a working tree sync reads); null (prepareFileTarget's database-only reading) otherwise, including a slug path several files import as.
+ * Any other refusal or failure throws.
+ */
+async function twinReading(engine: BrainEngine, sourceId: string, root: string, page: PageSnapshot): Promise<'adopt' | 'db_only' | null> {
+  const slug = page.page.slug;
+  if (page.page.source_path || !existsSync(root) || !await isOriginTwinPage(engine, sourceId, slug) || await sourceMirrorReadOnly(engine, sourceId)) return null;
+  const real = realpathSync(root), mode = await scannerSlugRootMode(engine, sourceId, real);
+  try {
+    if (publishesDatabaseOnly(real, slug, page)) return existsSync(slugPathFile(real, slug, mode)) ? 'db_only' : null;
+    const derived = await adoptableSlugOrigin(engine, sourceId, real, page, mode);
+    if (!derived) return null;
+    const [source] = await engine.executeRaw<{ last_commit: string | null; config: Record<string, unknown> | null }>('SELECT last_commit, config FROM sources WHERE id=$1', [sourceId]);
+    const gitRoot = realpathSync(syncGit(real, ['rev-parse', '--show-toplevel']).trim());
+    const { nativeRoot, nativeGitRoot, eligible } = await loadSyncEligibility(engine, { root: real, gitRoot, sourceId,
+      source: { last_commit: source?.last_commit ?? null, config: source?.config ?? {} } });
+    const gitPath = relative(nativeGitRoot, join(nativeRoot, relative(real, derived.path))).split(sep).join('/');
+    return eligible(gitPath) && await syncReadsFile(engine, gitRoot, gitPath) ? 'adopt' : null;
+  } catch (error) {
+    if (error instanceof OperationError && error.detail === 'slug_path_ambiguous') return publishesDatabaseOnly(real, slug, page) ? 'db_only' : null;
+    throw error;
+  }
+}
+
+/**
+ * GBRA-108: whether sync reads a Git path's file at all, as discoverManagedSync does: from the HEAD commit, or also the
+ * working tree (detached HEAD or sync.include_working_tree), where an untracked file counts unless Git ignores it.
+ */
+async function syncReadsFile(engine: BrainEngine, gitRoot: string, gitPath: string): Promise<boolean> {
+  try { syncGit(gitRoot, ['cat-file', '-e', `HEAD:${gitPath}`]); return true; } catch { /* not in the HEAD commit */ }
+  const working = syncGit(gitRoot, ['rev-parse', '--abbrev-ref', 'HEAD']).trim() === 'HEAD' || await engine.getConfig('sync.include_working_tree') === 'true';
+  if (!working) return false;
+  try { syncGit(gitRoot, ['check-ignore', '-q', '--', gitPath]); return false; }
+  catch (error) { if ((error as { status?: number }).status === 1) return true; throw error; }
+}
+
+/**
+ * GBRA-108: whether another live page records an origin twin's slug-path file as its source path, so sync imports that
+ * file there and not into the twin. A page naming it only by file URI does not count: sync routes by source path. False
+ * when this cannot be read.
+ */
+async function claimedBySourcePath(engine: BrainEngine, sourceId: string, root: string, page: PageSnapshot): Promise<boolean> {
+  try {
+    const real = realpathSync(root), mode = await scannerSlugRootMode(engine, sourceId, real), slug = page.page.slug;
+    const path = slugPathFile(real, slug, mode), canonicalPath = realpathSync(path);
+    const claimants = await findLiveFileClaimants(engine, { sourceId, slug, pageId: page.page.id, root: real, mode, path, canonicalPath, recordedUri: null });
+    if (!claimants.length) return false;
+    const rows = await engine.executeRaw<{ slug: string; source_path: string | null }>('SELECT slug, source_path FROM pages WHERE source_id=$1 AND id=ANY($2::bigint[])',
+      [sourceId, claimants.map(claimant => claimant.id)]);
+    return rows.some(row => {
+      const recorded = row.source_path ? recordedReconcilePath(real, { slug: row.slug, source_path: row.source_path, source_uri: null }, mode) : null;
+      return !!recorded && existsSync(recorded) && realpathSync(recorded) === canonicalPath;
+    });
+  } catch { return false; }
+}
+
 /** The path `prepareFileTarget` compares, resolved the same way (recorded source path, captured file URI, then the slug path). */
 async function canonicalFilePath(engine: BrainEngine, sourceId: string, root: string, snapshot: PageSnapshot, slug: string): Promise<string> {
-  const mode = snapshot.page.source_path ? await scannerSlugRootMode(engine, sourceId, root) : undefined;
+  const mode = await scannerSlugRootMode(engine, sourceId, root);
   const captured = recordedPathFromFileUri(snapshot.page.source_uri, root);
-  return resolveSourceLocalFilePath(root, snapshot.page.source_path, slug, mode) ?? (captured ? join(root, captured) : join(root, `${slug}.md`));
+  return resolveSourceLocalFilePath(root, snapshot.page.source_path, slug, mode) ?? (captured ? join(root, captured) : slugPathFile(root, slug, mode));
 }
 
 /** Whether Git tracks the canonical file and whether its bytes equal the last commit (null: Git cannot say). */
@@ -265,7 +356,7 @@ export async function auditDriftConflicts(engine: BrainEngine, sourceId: string,
       ORDER BY r.slug, r.sequence DESC`, [sourceId, slugs]) : [];
   const recorded = access.trusted && slugs.length ? await engine.executeRaw<{ slug: string; source_path: string | null; source_uri: string | null }>(
     'SELECT slug, source_path, source_uri FROM pages WHERE source_id=$1 AND slug=ANY($2::text[]) AND deleted_at IS NULL', [sourceId, slugs]) : [];
-  const hostId = access.trusted ? existingLocalHostId() : null;
+  const hostId = access.trusted ? existingHostIdFor(engine) : null;
   const binding = hostId ? await getWorktreeBinding(engine, sourceId, hostId) : null;
   const owner = !!binding?.local_path && binding.owner_host_id === hostId && binding.state === 'active';
   const root = owner ? join(binding!.local_path!, binding!.relative_path) : null;
@@ -288,7 +379,7 @@ export async function auditDriftConflicts(engine: BrainEngine, sourceId: string,
         if (live.path) { result.path = live.path; result.git = gitState(root, live.path); }
         if (live.still_present) {
           report.totals.still_present++;
-          result.class = await driftClass(engine, sourceId, row.slug, !page?.source_path && !page?.source_uri);
+          result.class = await driftClass(engine, sourceId, row.slug, !!page && recordsNoFileOrigin(page));
         }
       }
     }
@@ -384,6 +475,6 @@ export class ConceptDriftSkips {
       }
     }
     return this.skipped.length ? [`List them: ${auditConflictsCommand(this.sourceId)}`,
-      `Preview the resolution: ${fileDriftRepairCommand(this.sourceId)} (or --prefer database); apply with the --expect hash it prints.`] : [];
+      `Preview the resolution: ${fileDriftRepairCommand(this.sourceId)} (or --prefer database); its apply needs the user's consent (it asks; add --yes only after they agree).`] : [];
   }
 }

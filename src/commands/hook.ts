@@ -51,15 +51,12 @@ import { gitChildEnv } from '../core/git-env.ts';
 import { ensureGbrainHome, resolveGbrainHome } from '../core/gbrain-home.ts';
 import { loadConfig, type GBrainConfig } from '../core/config.ts';
 import {
-  IPC_UNAVAILABLE,
-  readIpcSecretForConfig,
-  requestTurnContext,
-  requestContextPack,
-  hookResolveSocketForConfig,
-  type TurnContextResponse,
-  type ContextPackResponse,
+  IPC_UNAVAILABLE, hookBudgetsForConfig, readIpcSecretForConfig,
+  requestTurnContext, requestContextPack, hookResolveSocketForConfig,
+  type TurnContextResponse, type ContextPackResponse,
 } from '../core/context/resolve-ipc.ts';
-import { requestSessionStartPack, sessionStartAwaitsServe } from '../core/context/session-start-pack.ts';
+import { contextSourceId, firstSessionPackOutcome, requestSessionStartPack, sessionStartAwaitsServe, settleFirstSession, type FirstSessionPackState } from '../core/context/session-start-pack.ts';
+import { recordFirstSessionOutcome } from '../core/context/session-start-sections.ts';
 import type { WindowTurn } from '../core/context/entity-salience.ts';
 import {
   confineTranscriptPath,
@@ -72,7 +69,7 @@ import {
   decideCorpusMode,
   gcCorpusArtifacts,
   gcCorpusTurnFiles,
-  CORPUS_PROGRESS_SUFFIX,
+  CORPUS_FAILURE_SUFFIX, CORPUS_PROGRESS_SUFFIX,
   CORPUS_PROGRESS_LOCK_SUFFIX,
   HARVEST_RECEIPT_SUFFIX,
   segmentHash,
@@ -80,8 +77,9 @@ import {
 } from '../core/context/corpus-segments.ts';
 import { openSessionCorpus } from '../core/context/corpus-source.ts';
 import { hookLaneLabel, resolveSeat, seatReasonHint, writeSeatSidecar } from '../core/context/seat.ts';
+import { hookSpeakerDecision, type AncestorProcess } from '../core/context/session-speaker.ts';
 import { gateWritebackTurn, WRITEBACK_SKIP_REASONS } from '../core/facts/writeback-gate.ts';
-import { resolveWritebackConfigFromFile } from '../core/facts/writeback-config.ts';
+import { resolveNoiseScrubberConfigFromFile, resolveWritebackConfigFromFile } from '../core/facts/writeback-config.ts';
 import { recordCaptureIfOff } from '../core/context/capture-consent.ts';
 import { memorableGateAllowed, recordAndRelayReceipt, redactedToolCallsJson } from '../core/context/hook-heartbeat.ts';
 import { captureSpecFor } from '../core/transcripts/capture-spec.ts';
@@ -93,7 +91,13 @@ import {
   type HookHeartbeatEntry,
 } from '../core/context/hook-heartbeat.ts';
 import { CLAUDE_HOOK_OUTPUT_CAP_CHARS } from '../core/bootstrap/host-specs.ts';
-import { composeSessionStartOutput } from '../core/context/session-start-output.ts';
+import { pluginHookYields } from '../core/bootstrap/plugin-lanes.ts';
+import {
+  composeSessionStart,
+  formatMemoryDigest,
+  type SessionStartBlockInput,
+  type SessionStartComposeResult,
+} from '../core/context/session-start-output.ts';
 import { claudeCodePressure } from '../core/context/pressure.ts';
 import { readManifest, readReceipt, type InstallReceipt } from '../core/bootstrap/format.ts';
 import { githubOwnerRepoString } from '../core/repo-visibility.ts';
@@ -120,6 +124,9 @@ import { isClaudeCliSelfTranscriptPath } from '../core/ai/providers/claude-cli-s
 import { withoutPhysicalRootMetadata } from '../core/persistence/root-metadata.ts';
 import { HOOK_SUBCOMMANDS as HOOK_EVENTS, ROUTERS, subcommandHelpRequested } from '../cli/subcommands.ts';
 import { isManagedFilesystemPath } from '../core/persistence/filesystem-guard.ts';
+import { brainFirstTurnRule } from '../core/setup/brain-first.ts';
+import { TURN_RULE_LANE, turnRuleHookYields } from '../core/setup/turn-hook.ts';
+import { captureHookSessionCwd, hookSessionCwd } from '../core/setup/hook-launcher.ts';
 
 // ── Tunables ────────────────────────────────────────────────────────────────
 
@@ -196,7 +203,7 @@ export interface HookIo {
   stdin?: string;
   /** Injected stdout sink; default process.stdout.write. */
   write?: (s: string) => void;
-  /** Workspace dir override; default stdin JSON `cwd` → process.cwd(). */
+  /** Workspace dir override; default stdin JSON `cwd` → the session directory (GBRAIN_HOOK_CWD from the hook launcher, else process.cwd()). */
   cwd?: string;
   /** TEST SEAM: transcript confinement root (default ~/.claude/projects). */
   transcriptRoot?: string;
@@ -226,6 +233,12 @@ export interface HookIo {
    */
   disablePushBanner?: boolean;
   /**
+   * TEST SEAM: the per-turn brain-first rule user-prompt leads every turn
+   * with. `undefined` = read it from the brain-first ledger; `null` = none
+   * (BrainBench and bootstrap verify measure the context block alone).
+   */
+  turnRule?: string | null;
+  /**
    * TEST SEAM (v0.46.15, codex ship-review): suppress hook telemetry WRITES
    * (heartbeat JSONL). Telemetry paths resolve from GBRAIN_HOME/homedir —
    * NOT from configOverride — so a hermetic bench replay would otherwise
@@ -238,6 +251,9 @@ export interface HookIo {
    * today; a codex/opencode hook registration passes the flag explicitly.
    */
   harness?: 'claude-code' | 'codex' | 'opencode';
+  /** TEST SEAMS (#8064): the launcher env and process ancestry the session speaker is resolved from. */
+  env?: Record<string, string | undefined>;
+  processAncestry?: () => readonly AncestorProcess[];
 }
 
 // ── Entry point ─────────────────────────────────────────────────────────────
@@ -260,13 +276,23 @@ Events (wired into .claude/settings.local.json by gbrain bootstrap):
   compact         (PreCompact) bank the window's standing entities into the
                   session cursor so the post-compaction session-start serves
                   a warm context pack; emits nothing
+  pre-tool        (PreToolUse, before_tool_call) the agent policy's answer for an
+                  outside action: deny, ask or no opinion (--harness
+                  <claude-code|codex|openclaw>; Codex turns ask into deny)
+  post-tool       (PostToolUse, after_tool_call) settle or record that action
+                  in the action ledger
+  policy-fetch    thin client: refresh the served policy from the brain host
 
-Env: GBRAIN_HOOKS=0 disables all events (immediate exit 0).
+Env: GBRAIN_HOOKS=0 disables every memory event (immediate exit 0); the policy
+     events still answer while enforcement is on (gbrain policy enforce).
+     GBRAIN_SESSION_AGENT=<label>|off|owner names who wrote the session's user
+     turns (an agent's are never saved as yours; off saves nothing).
 All events fail open: errors exit 0 with empty stdout and a heartbeat entry at
 <gbrain home>/integrations/hooks/heartbeat.jsonl.`;
 
 /** Dispatch a hook event. Returns the process exit code (0 for every runtime path). */
 export async function runHook(args: string[], io: HookIo = {}): Promise<number> {
+  captureHookSessionCwd();
   const event = args[0];
   if (subcommandHelpRequested(args, ROUTERS.hook)) {
     write(io, USAGE + '\n');
@@ -284,10 +310,13 @@ export async function runHook(args: string[], io: HookIo = {}): Promise<number> 
     process.stderr.write(USAGE + '\n');
     return 1;
   }
+  // The policy events come first: the memory kill switch below never turns off the owner's policy (only gbrain policy enforce does).
+  if (event === 'pre-tool' || event === 'post-tool' || event === 'policy-fetch') return (await import('./hook-policy.ts')).runPolicyHook(event, args, { ...(io.stdin !== undefined ? { stdin: io.stdin } : {}), ...(io.write ? { write: io.write } : {}), ...(io.configOverride !== undefined ? { configOverride: io.configOverride } : {}), ...(io.disableTelemetry ? { disableTelemetry: true } : {}) });
   // Kill switch — before any file/socket touch, no heartbeat (the user asked
   // for silence, and a disabled hook writing telemetry would be a lie).
   if (process.env.GBRAIN_HOOKS === '0') return 0;
 
+  if (process.env.GBRAIN_HOOK_LANE === 'skill-resolver') return (await import('../core/skills/resolver/hook-lane.ts')).runSkillResolverLane(event, harnessIdx >= 0 && args[harnessIdx + 1] === 'hermes' ? 'hermes' : io.harness === 'codex' ? 'codex' : 'claude-code', io.cwd ? { cwd: io.cwd } : {});
   // #4043 harness-lane defer guard: Claude Code MERGES user- and
   // project-scope hook settings, so a machine wired by `bootstrap harness`
   // (user scope) plus a real workspace bootstrap install (settings.local.json,
@@ -314,7 +343,7 @@ export async function runHook(args: string[], io: HookIo = {}): Promise<number> 
         'session-end': 'SessionEnd',
         compact: 'PreCompact',
       }[event];
-      const dotClaude = join(io.cwd ?? process.cwd(), '.claude');
+      const dotClaude = join(io.cwd ?? hookSessionCwd(), '.claude');
       for (const file of ['settings.local.json', 'settings.json']) {
         const p = join(dotClaude, file);
         if (!existsSync(p)) continue;
@@ -332,6 +361,10 @@ export async function runHook(args: string[], io: HookIo = {}): Promise<number> 
       /* fail-open */
     }
   }
+  // Plugin lane (the Claude Code and Codex plugin manifests): yields to any other gbrain lane wiring this event.
+  if (process.env.GBRAIN_HOOK_LANE === 'plugin' && pluginHookYields(io.harness ?? 'claude-code', event, io.cwd ?? hookSessionCwd())) return 0;
+  // Turn-rule lane (src/core/setup/turn-hook.ts): rule only, and only when no other gbrain lane wires this event.
+  if (process.env.GBRAIN_HOOK_LANE === TURN_RULE_LANE && event === 'user-prompt' && turnRuleHookYields(io.harness ?? 'claude-code', io.cwd ?? hookSessionCwd())) return 0;
 
   switch (event) {
     case 'session-start':
@@ -492,79 +525,100 @@ async function hookSessionStart(io: HookIo): Promise<number> {
   const t0 = Date.now();
   let outcome: HookHeartbeatEntry['outcome'] = 'ok';
   let reason: string | undefined;
-  const out: string[] = [];
-  const coreBox: { core: { text: string; revision: string; chars_used: number } | null; reason?: string } = { core: null };
-  // Deferred nag records: fire ONLY after the digest actually reached stdout
-  // (record-after-write — a deadline-suppressed note must re-fire next time).
-  const deferredRecords: Array<() => void> = [];
+  const blocks: SessionStartBlockInput[] = [];
+  const coreBox: { core: { text: string; revision: string; chars_used: number; pages?: Array<{ source_id: string; slug: string; chars: number }> } | null; reason?: string } = { core: null };
+  // Coaching callbacks fire ONLY when the block actually survives into delivered stdout and is not quieted.
+  const coaching = new Map<string, () => void>();
+  const pack6: FirstSessionPackState = { reached: false, sections: [] };
+  let composeMeta: SessionStartComposeResult | null = null;
+  let composedCore: typeof coreBox.core = null;
+  let startup = false;
+  let sessionId = 'unknown';
 
   try {
     const j = await readStdinJson(io, 250);
-    const ws = io.cwd ?? (typeof j?.cwd === 'string' ? (j.cwd as string) : process.cwd());
+    startup = j?.source === 'startup';
+    sessionId = sanitizeSessionId(j?.session_id);
+    let sessionCfg: GBrainConfig | null = null;
+    try { sessionCfg = io.configOverride !== undefined ? io.configOverride : loadConfig(); } catch { sessionCfg = null; } // silent-read-ok: unreadable config falls back to local session-start budget so MEMORY.md digest still emits
+    const budgets = hookBudgetsForConfig(sessionCfg, { sessionStartMs: SESSION_START_DEADLINE_MS, userPromptMs: USER_PROMPT_DEADLINE_MS });
+    // silent-read-ok: a thin client's background policy refresh never delays or fails session start; the hook decides from the copy it has
+    void import('../core/policy/hosted.ts').then(m => m.refreshHostedPolicySoon(sessionCfg)).catch(() => undefined);
+    const ws = io.cwd ?? (typeof j?.cwd === 'string' ? (j.cwd as string) : hookSessionCwd());
     const awaitServe = sessionStartAwaitsServe(j?.source, io.harness ?? 'claude-code', ws);
-    const deadlineMs = awaitServe ? SESSION_START_SERVE_WAIT_DEADLINE_MS : SESSION_START_DEADLINE_MS;
+    const deadlineMs = awaitServe ? SESSION_START_SERVE_WAIT_DEADLINE_MS : budgets.sessionStartMs;
     let serveNotReady = false;
 
     const work = (async () => {
-      // 1. MEMORY.md digest — allowlisted sections only, ≤3KB [A3].
+      // 1. MEMORY.md digest — allowlisted sections only, ≤3KB whole units [A3].
       const digest = memoryDigest(join(ws, 'MEMORY.md'));
-      if (digest) out.push(digest);
+      if (digest) blocks.push({ key: 'digest', priority: 30, text: digest, kind: 'digest' });
 
-      // 3. Push staleness [B4].
+      // 3. Push staleness / active failure [B4].
       const pushNote = await pushStatusNote();
-      if (pushNote) out.push(pushNote);
+      if (pushNote) blocks.push({ key: 'health:push', priority: 10, text: pushNote, kind: 'atomic' });
 
       // 3b. Monthly backup-coverage note (cache read; bounded by the shared
       //     nag gate — dampener + per-channel ceiling + global monthly cap).
       const backupNote = backupSessionStartNote();
       if (backupNote) {
-        out.push(backupNote.text);
-        deferredRecords.push(backupNote.record);
+        blocks.push({ key: 'coaching:backup', priority: 60, text: backupNote.text, kind: 'atomic', coaching: true });
+        coaching.set('coaching:backup', backupNote.record);
       }
 
       // 4. Visible degradation [B3] + parser-drift status file [G3].
       const failNote = await hookFailureNotice();
-      if (failNote) out.push(failNote);
+      if (failNote) blocks.push({ key: 'health:fail', priority: 10, text: failNote, kind: 'atomic' });
       const statusNote = await statusFileNotice();
-      if (statusNote) out.push(statusNote);
+      if (statusNote) blocks.push({ key: 'health:status', priority: 10, text: statusNote, kind: 'atomic' });
 
-      // 5. Dirty-tree recovery push [G4] — bootstrap workspaces ONLY (the
-      //    initialized agent.json manifest is the gate; `gbrain hook
-      //    session-start` run in an arbitrary repo must never commit it).
-      //    The push itself runs as a detached child; the hook only spawns.
+      // 5. Dirty-tree recovery push [G4] — bootstrap workspaces ONLY.
       const dirty = await dirtyTreePush(ws, io);
       if (dirty) {
-        if (dirty.note) out.push(dirty.note);
+        if (dirty.note) {
+          blocks.push({
+            key: dirty.degraded ? 'health:dirty_degraded' : 'status:dirty_routine',
+            priority: dirty.degraded ? 10 : 60,
+            text: dirty.note,
+            kind: 'atomic',
+          });
+        }
         if (dirty.reason && outcome === 'ok') {
           if (dirty.degraded) outcome = 'degraded';
           reason = reasonCode(dirty.reason);
         }
       }
 
-      // 6. v0.45.7 ambient recall — boundary context pack over IPC. SessionStart
-      //    is Claude Code's cold-start AND post-compaction re-entry point
-      //    (source=compact/resume), so this one arm covers both. The server
-      //    owns the intelligence (banked entities + since-cursor + advance);
-      //    world-only always. Every failure is a silent skip — the file-only
-      //    digest above must never be hostage to the brain being down.
+      // 6. v0.45.7 ambient recall — boundary context pack over IPC.
       try {
         const cfg = loadConfig();
         if (sanitizeSessionId(j?.session_id) !== 'unknown') await sessionCorpus(io, cfg, sanitizeSessionId(j?.session_id), ws); // #6268: freeze at start
-        // Engine-uniform (#4245): same config-keyed socket/secret resolution
-        // as the user-prompt and compact arms; the IPC timeout is clamped to
-        // the remaining deadline. Same session-id sanitizer as the compact
-        // banking path (a raw id would split the cursor key).
         serveNotReady = awaitServe; // still true if the deadline fires mid-wait
+        const sourceId = await contextSource(io, cfg, j?.session_id, ws);
+        pack6.reached = true;
+        pack6.sourceId = sourceId;
         const res = await requestSessionStartPack(cfg, {
-          sourceId: process.env.GBRAIN_SOURCE || undefined,
+          sourceId,
           sessionId: sanitizeSessionId(j?.session_id),
           trigger: typeof j?.source === 'string' ? `session-start:${j.source as string}` : 'session-start',
           deadlineAt: t0 + deadlineMs,
           awaitServe,
+          sections: ['first_session', 'at_risk', 'nightly_learning', 'standing_rules'],
+          harness: io.harness ?? 'claude-code',
+          retryOnce: startup,
+          clientTimeoutMs: budgets.contextPackClientMs,
         });
         serveNotReady = res.serveNotReady;
+        if (res.ipcUnavailable && outcome === 'ok') { outcome = 'degraded'; reason = 'ipc_unavailable'; }
         const pack = res.pack;
-        if (pack?.ok && pack.block?.text) out.push(pack.block.text);
+        Object.assign(pack6, firstSessionPackOutcome(res), res.retried ? { retried: true } : {});
+        if (pack?.ok) {
+          pack6.sections = pack.block?.sections ?? [];
+          pack6.firstSession = pack.block?.firstSession;
+        }
+        if (pack && !pack.ok && pack.error === 'source_mismatch' && outcome === 'ok') { outcome = 'degraded'; reason = 'source_mismatch'; } // #5941
+        if (pack?.ok && pack.degradedReason === 'server_budget' && outcome === 'ok') { outcome = 'degraded'; reason = 'server_budget'; }
+        if (pack?.ok && pack.block?.text) blocks.push({ key: 'pack', priority: 45, text: pack.block.text, kind: 'pack' });
         if (pack?.ok && pack.block?.core && process.env.GBRAIN_CORE !== '0') coreBox.core = pack.block.core;
         else if (pack?.ok && !pack.block?.core) coreBox.reason = 'stale_serve_no_core';
       } catch { /* fail-open: no pack, digest stands alone */ }
@@ -575,69 +629,74 @@ async function hookSessionStart(io: HookIo): Promise<number> {
       outcome = 'degraded';
       reason = serveNotReady ? 'serve_not_ready' : 'deadline';
     }
-    // Print whatever accumulated before the deadline — a partial digest
-    // beats an empty one (the deadline bounds latency, not usefulness).
-    // Always-loaded core first; digest/pack trimmed to the cap (session-start-output.ts).
-    const text = composeSessionStartOutput(coreBox.core?.text ?? '', out.filter(Boolean));
+    const sections = res === DEADLINE && !pack6.outcome && !pack6.firstSession ? [] : [...pack6.sections];
+    composedCore = coreBox.core;
+    composeMeta = composeSessionStart({
+      coreText: composedCore?.text ?? '',
+      corePages: composedCore?.pages,
+      sections,
+      blocks,
+      harness: io.harness === 'codex' ? 'codex' : 'claude-code',
+    });
+    const { text, quiet, emitted, first } = composeMeta;
     if (text) {
-      write(io, text + '\n');
-      for (const record of deferredRecords) {
-        try {
-          record();
-        } catch {
-          /* fail-open — worst case the note re-fires */
+      write(io, io.harness === 'codex' ? `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text.toWellFormed() } })}\n` : text + '\n');
+      if (!quiet) {
+        for (const [key, record] of coaching) {
+          if (!composeMeta.survivingKeys.has(key)) continue;
+          try { record(); } catch { /* fail-open — worst case the note re-fires */ }
         }
       }
+    }
+    if (startup) {
+      const settled = await settleFirstSession(loadConfig(), { ...pack6, deadline: res === DEADLINE, emitted, receipt: first?.receipt, sessionId });
+      if (!io.disableTelemetry) recordFirstSessionOutcome({ harness: io.harness ?? 'claude-code', sessionId, ...settled });
     }
   } catch (e) {
     outcome = 'error';
     reason = errorCode(e); // fail-open: empty stdout, exit 0
   }
+  const hasCoreText = Boolean(composedCore?.text);
+  const coreOmitted = Boolean(hasCoreText && composeMeta && (composeMeta.coreOmitted || !composeMeta.text));
+  const coreDelivered = Boolean(composedCore && !coreOmitted);
   await writeHeartbeat(io, {
     ts: new Date().toISOString(),
     event: 'session-start',
     outcome,
     ...(reason ? { reason } : coreBox.reason ? { reason: coreBox.reason } : {}),
     duration_ms: Date.now() - t0,
-    ...(coreBox.core ? { core_chars: coreBox.core.chars_used, core_revision: coreBox.core.revision } : {}),
+    ...(coreDelivered
+      ? {
+          core_chars: composeMeta?.coreTrimmed ? (composeMeta.deliveredCoreChars ?? composedCore!.chars_used) : composedCore!.chars_used,
+          core_revision: composedCore!.revision,
+        }
+      : {}),
+    ...(composeMeta?.trimmed
+      ? {
+          trimmed: true,
+          shed_blocks: composeMeta.shedBlocks,
+          shed_items: composeMeta.shedItems,
+          ...(composeMeta.briefShed ? { brief_shed: true } : {}),
+        }
+      : {}),
+    ...(coreOmitted ? { core_omitted: true } : {}),
   });
   return 0;
 }
 
 /**
  * Extract the digest-eligible sections from MEMORY.md [A3]. Only headings in
- * DIGEST_SECTIONS qualify — the template's security-boundary note and every
- * other section stay out of injected context. Capped at
- * DIGEST_MEMORY_CAP_BYTES.
+ * DIGEST_SECTIONS qualify — fitted in whole atomic units under
+ * DIGEST_MEMORY_CAP_BYTES (never cutting mid-rule or emitting bare headings).
  */
 export function memoryDigest(memoryPath: string): string | null {
-  let raw: string;
   try {
     const st = statSync(memoryPath);
     if (!st.isFile() || st.size > 512 * 1024) return null; // malformed/huge — skip
-    raw = readFileSync(memoryPath, 'utf8');
+    return formatMemoryDigest(readFileSync(memoryPath, 'utf8'), DIGEST_SECTIONS, DIGEST_MEMORY_CAP_BYTES);
   } catch {
     return null;
   }
-  const picked: string[] = [];
-  let inSection = false;
-  for (const line of raw.split('\n')) {
-    const h = /^(#{1,3})\s+(.+?)\s*$/.exec(line);
-    if (h) {
-      inSection = DIGEST_SECTIONS.includes(h[2].trim().toLowerCase());
-      if (inSection) picked.push(line);
-      continue;
-    }
-    if (inSection) picked.push(line);
-  }
-  const body = picked.join('\n').trim();
-  if (!body) return null;
-  let text = `From MEMORY.md:\n${body}`;
-  if (Buffer.byteLength(text, 'utf8') > DIGEST_MEMORY_CAP_BYTES) {
-    const cut = Buffer.from(text, 'utf8').subarray(0, DIGEST_MEMORY_CAP_BYTES - 2).toString('utf8');
-    text = cut.replace(/�+$/, '') + '…';
-  }
-  return text;
 }
 
 async function liveBufferDir(): Promise<string> {
@@ -714,7 +773,8 @@ function tryExecAsync(bin: string, args: string[], timeoutMs = HOOK_GIT_TIMEOUT_
     try {
       execFile(
         bin,
-        args,
+        // #8427: a checkout's .git/config core.fsmonitor names a command that `git status` runs; a hook probe never runs it.
+        bin === 'git' ? ['-c', 'core.fsmonitor=false', ...args] : args,
         { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, env: gitChildEnv() },
         (err, stdout) => resolve(err ? null : stdout.toString().trim()),
       );
@@ -726,13 +786,19 @@ function tryExecAsync(bin: string, args: string[], timeoutMs = HOOK_GIT_TIMEOUT_
 
 /**
  * Resolve the bootstrap workspace root for a hook event: the git toplevel of
- * `ws`, gated on an `initialized` agent.json manifest at that root. The gate
+ * `ws`, which must be the install receipt's workspace_dir (checked before any
+ * git runs, #8427) and hold an `initialized` agent.json manifest. The gate
  * is the security boundary — `gbrain hook <event>` run in an arbitrary repo
  * must never commit or push it. Shared by session-start and session-end.
  */
 async function resolveBootstrapWorkspaceRoot(ws: string): Promise<string | null> {
+  // #8427: only the receipt's workspace runs git; a checkout can supply its own initialized agent.json and .git/config.
+  const workspace = (() => { try { const w = readReceipt(resolveGbrainHome())?.workspace_dir; return w ? realpathOrResolve(w) : null; } catch { return null; } })();
+  if (!workspace) return null;
+  const at = realpathOrResolve(ws);
+  if (at !== workspace && !at.startsWith(workspace.endsWith('/') ? workspace : `${workspace}/`)) return null;
   const root = await tryExecAsync('git', ['-C', ws, 'rev-parse', '--show-toplevel']);
-  if (!root) return null;
+  if (!root || realpathOrResolve(root) !== workspace) return null;
   const manifest = readManifest(root);
   if (manifest.state !== 'initialized') return null; // not a bootstrap workspace
   return root;
@@ -1107,13 +1173,22 @@ async function hookUserPrompt(io: HookIo): Promise<number> {
   // budgeted by the 800ms deadline, not free-ride before the race starts.
   let banner: ReturnType<typeof pendingPushFailureBanner> = null;
   let wrotePayload = false;
+  // Per-turn brain-first rule (brain-first.ts): every turn, with or without a block.
+  let turnRule: string | null = null;
 
+  let cachedCfg: GBrainConfig | null | undefined;
+  const promptCfg = (): GBrainConfig | null => (cachedCfg !== undefined ? cachedCfg : (cachedCfg = io.configOverride !== undefined ? io.configOverride : loadConfig()));
   const work = (async (): Promise<UserPromptOutcome> => {
     // Push failure wins the single banner slot; the monthly backup notice
     // rides the same rail (systemMessage + additionalContext) when no push
     // failure is pending. Both are cache/file readers, budgeted by the race.
-    banner = io.disablePushBanner ? null : (pendingPushFailureBanner() ?? pendingBackupBanner());
+    turnRule = io.turnRule !== undefined ? io.turnRule : brainFirstTurnRule(io.harness ?? 'claude-code', io.cwd ?? hookSessionCwd());
     const j = await readStdinJson(io, 300);
+    // #8028, #9163: a task notification or agent-team message arrives as a prompt but is no human turn: no context, no rule.
+    if (typeof j?.prompt === 'string' && /^\s*<(task-notification|teammate-message)[\s>]/.test(j.prompt)) { turnRule = null; return { outcome: 'ok', reason: 'harness_prompt' }; }
+    // The turn-rule lane's connection may reach another brain, so it never reads this machine's context or banners.
+    if (process.env.GBRAIN_HOOK_LANE === TURN_RULE_LANE) return { outcome: 'ok', reason: 'rule_only' };
+    banner = io.disablePushBanner ? null : (pendingPushFailureBanner() ?? pendingBackupBanner());
     if (!j) return { outcome: 'degraded', reason: 'no_stdin' };
 
     // S3#8: transcript_path is untrusted input. A present-but-unconfined
@@ -1170,20 +1245,20 @@ async function hookUserPrompt(io: HookIo): Promise<number> {
     if (prompt.trim()) turns = [...turns, { role: 'user', text: prompt }];
     if (turns.length === 0) return { outcome: 'ok', reason: 'empty_window' };
 
-    const cfg = io.configOverride !== undefined ? io.configOverride : loadConfig();
+    const cfg = promptCfg();
     // Engine-uniform (#4245): PGLite keys the socket off the data dir,
     // Postgres off hash12(database_url) under ~/.gbrain/run. Null = no
     // keying material at all (no config, thin-client remote) — ENGINE-FREE
     // means no direct-engine fallback here; pull-mode covers it.
-    const socketPath = await hookResolveSocketForConfig(cfg, process.env.GBRAIN_SOURCE);
+    const sessionId = typeof j.session_id === 'string' ? j.session_id : undefined;
+    const sourceId = await contextSource(io, cfg, sessionId, io.cwd ?? (typeof j.cwd === 'string' ? j.cwd : hookSessionCwd()));
+    const socketPath = await hookResolveSocketForConfig(cfg, sourceId);
     if (!socketPath) {
       return { outcome: 'degraded', reason: 'no_pglite_path' };
     }
     const secret = readIpcSecretForConfig(cfg);
     if (!secret) return { outcome: 'degraded', reason: 'no_serve' };
 
-    const sessionId = typeof j.session_id === 'string' ? j.session_id : undefined;
-    const sourceId = process.env.GBRAIN_SOURCE || undefined;
     const res = await requestTurnContext(socketPath, {
       secret,
       window: turns,
@@ -1195,7 +1270,7 @@ async function hookUserPrompt(io: HookIo): Promise<number> {
       // hooks for Claude Code only today; a future codex registration passes
       // `--harness codex` on the hook command.
       channel: io.harness ?? 'claude-code',
-    });
+    }, { timeoutMs: hookBudgetsForConfig(cfg, { sessionStartMs: SESSION_START_DEADLINE_MS, userPromptMs: USER_PROMPT_DEADLINE_MS }).turnContextClientMs });
     if (res === IPC_UNAVAILABLE) {
       return { outcome: 'degraded', reason: 'ipc_unavailable', turns: turns.length };
     }
@@ -1210,14 +1285,14 @@ async function hookUserPrompt(io: HookIo): Promise<number> {
     // Context-pressure notice (pressure.ts) leads the block so the cap loop never trims it.
     const pressure = transcriptPath && io.harness !== 'codex' ? claudeCodePressure(resp.block?.pressure, transcriptPath, sessionId) : null;
     const text = [pressure?.notice, resp.block?.text].filter(Boolean).join('\n\n');
-    if (!text) return { outcome: 'ok', reason: 'empty_block', turns: turns.length };
+    if (!text) return resp.degradedReason === 'server_budget' ? { outcome: 'degraded', reason: 'server_budget', turns: turns.length } : { outcome: 'ok', reason: 'empty_block', turns: turns.length };
 
     // [ENG-1] The 10000-char harness cap applies to the WHOLE stdout payload;
     // the block is budgeted ≤8KB server-side, but JSON escaping inflates, so
     // trim defensively rather than letting the harness divert-and-drop. The
     // banner (≤300 chars, fixed) rides inside the same payload [D5] — only
     // blockText is trimmed, so the failure notice survives the cap loop.
-    const bannerPrefix = banner ? `${banner.text}\n\n` : '';
+    const bannerPrefix = [banner?.text, turnRule].filter(Boolean).map((t) => `${t}\n\n`).join('');
     const buildPayload = (block: string) =>
       JSON.stringify({
         hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: bannerPrefix + block },
@@ -1247,7 +1322,7 @@ async function hookUserPrompt(io: HookIo): Promise<number> {
 
   let result: UserPromptOutcome;
   try {
-    const raced = await withDeadline(io.userPromptDeadlineMs ?? USER_PROMPT_DEADLINE_MS, work);
+    const raced = await withDeadline(io.userPromptDeadlineMs ?? hookBudgetsForConfig(promptCfg(), { sessionStartMs: SESSION_START_DEADLINE_MS, userPromptMs: USER_PROMPT_DEADLINE_MS }).userPromptMs, work);
     if (raced === DEADLINE) {
       expired = true; // late writes are suppressed — a post-deadline block must not appear
       result = { outcome: 'degraded', reason: 'deadline' };
@@ -1262,16 +1337,19 @@ async function hookUserPrompt(io: HookIo): Promise<number> {
   // (no_serve, ipc_unavailable, no_pglite_path, empty windows, transcript
   // aborts, …) still surfaces the push failure — unless the deadline expired,
   // in which case record() was never called and the banner re-fires next turn.
-  // (Local copy: TS cannot track the closure-side assignment of `banner`.)
-  const pendingBanner = banner as { text: string; record: () => void } | null;
-  if (pendingBanner && !wrotePayload && !expired) {
-    guardedWrite(
+  // The per-turn rule rides the same fallback on every path, the deadline included.
+  // (Local copies: TS cannot track the closure-side assignments.)
+  const pendingBanner = (expired ? null : banner) as { text: string; record: () => void } | null;
+  const rule = turnRule as string | null;
+  if (!wrotePayload && (pendingBanner || rule)) {
+    write(
+      io,
       JSON.stringify({
-        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: pendingBanner.text },
-        systemMessage: pendingBanner.text,
+        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: [pendingBanner?.text, rule].filter(Boolean).join('\n\n') },
+        ...(pendingBanner ? { systemMessage: pendingBanner.text } : {}),
       }) + '\n',
     );
-    pendingBanner.record();
+    pendingBanner?.record();
   }
   await writeHeartbeat(io, {
     ts: new Date().toISOString(),
@@ -1369,8 +1447,10 @@ async function hookCompact(io: HookIo): Promise<number> {
     // any IPC. Written for EVERY engine config (the sweep backstop harvests it
     // when serve/IPC is unavailable). Per-step deadline degrades — a scan that
     // can't finish skips the segment ENTIRELY (never write unscanned content).
-    const { dir, stamp, source } = await sessionCorpus(io, cfg, sessionId, io.cwd ?? (typeof j.cwd === 'string' ? j.cwd : process.cwd()));
-    seatReasons = captureSeat(io, dir, sessionId, transcriptPath);
+    const { dir, stamp, source } = await sessionCorpus(io, cfg, sessionId, io.cwd ?? (typeof j.cwd === 'string' ? j.cwd : hookSessionCwd()));
+    const speaker = hookSpeaker(io, dir, sessionId);
+    if (speaker.bank !== true) { if (speaker.bank === 'failed') outcome = 'degraded'; reason = speaker.reason; return; }
+    seatReasons = [...speaker.reasons, ...captureSeat(io, dir, sessionId, transcriptPath)];
     const banked = await bankCompactSegment(dir, sessionId, allTurns, boundaryTurnIndexes, {
       remainingMs: remaining,
       minScanMs: SEGMENT_MIN_BUDGET_MS,
@@ -1400,11 +1480,12 @@ async function hookCompact(io: HookIo): Promise<number> {
       trigger: 'compact-bank',
       ...(flushCorpusFile ? { flushCorpusFile } : {}),
       ...(source ? { sourceId: source } : {}),
-    });
+    }, { timeoutMs: hookBudgetsForConfig(cfg, { sessionStartMs: SESSION_START_DEADLINE_MS, userPromptMs: USER_PROMPT_DEADLINE_MS }).contextPackClientMs });
     if (res === IPC_UNAVAILABLE) { outcome = 'degraded'; reason = 'ipc_unavailable'; return; }
     if ('degraded' in res && res.degraded === 'stale_serve') { outcome = 'degraded'; reason = 'stale_serve'; return; }
     const resp = res as ContextPackResponse;
     if (!resp.ok) { outcome = 'degraded'; reason = reasonCode(resp.error ?? 'server_error'); return; }
+    if (resp.degradedReason === 'server_budget') { outcome = 'degraded'; reason = 'server_budget'; return; }
     // Fold the harvest-schedule ack into the heartbeat (adversarial review):
     // a persistently full queue, bad basename, or split-corpus-dir not_found
     // was previously observable NOWHERE — the ack was dropped on the floor
@@ -1460,7 +1541,7 @@ async function hookStop(io: HookIo): Promise<number> {
   // event; IPC down = degraded (the sweep's corpus pass extracts the banked
   // file later). Zero LLM here — the gate is deterministic and "Thanks"
   // never even produces a file.
-  let wbReason: string | undefined;
+  let wbReason: string | undefined, wbShadowWouldSkip = false;
   const wbT0 = Date.now();
   try {
     const wbWork = (async (): Promise<string> => {
@@ -1482,7 +1563,7 @@ async function hookStop(io: HookIo): Promise<number> {
       // #5820: the SessionEnd guard's fingerprint (#5413) — a turn from
       // gbrain's own claude-cli subprocess is never banked, or extracting it
       // spawns another claude-cli call that banks again.
-      const ws = io.cwd ?? (typeof j?.cwd === 'string' ? j.cwd : process.cwd());
+      const ws = io.cwd ?? (typeof j?.cwd === 'string' ? j.cwd : hookSessionCwd());
       if (isClaudeCliSelfTranscriptPath(conf.path) || isClaudeCliSelfTranscriptPath(ws)) return 'self_capture';
       const findLastUser = (parsed: ReturnType<typeof parseTranscript>): WindowTurn | undefined => {
         const index = parsed.genuineUserTurnIndexes.at(-1);
@@ -1510,9 +1591,11 @@ async function hookStop(io: HookIo): Promise<number> {
         return 'parse_failed';
       }
       if (!lastUser || !lastUser.text) return 'no_user_turn';
-      const gated = gateWritebackTurn(lastUser.text);
-      if (!gated.ok) return gated.reason;
+      const gated = gateWritebackTurn(lastUser.text, { scrubberMode: resolveNoiseScrubberConfigFromFile(cfg).mode });
+      if (!gated.ok) return gated.reason; else if (gated.shadowWouldSkip) wbShadowWouldSkip = true;
       const { dir, stamp, source } = await sessionCorpus(io, cfg, sid, ws);
+      const speaker = hookSpeaker(io, dir, sid); // #8064: the speaker marker precedes the banked turn file
+      if (speaker.bank !== true) return speaker.reason;
       captureSeat(io, dir, sid, conf.path); // #4618: the seat precedes the banked turn file
       // The session's source rides IN THE NAME so the sweep fallback files the turn where the IPC lane below would.
       const banked = await bankWritebackTurn(dir, sid, gated.normalized, gated.hash24, stamp);
@@ -1533,7 +1616,7 @@ async function hookStop(io: HookIo): Promise<number> {
         trigger: 'writeback-bank',
         ...(banked.flushCorpusFile ? { flushCorpusFile: banked.flushCorpusFile } : {}),
         ...(source ? { sourceId: source } : {}),
-      });
+      }, { timeoutMs: hookBudgetsForConfig(cfg, { sessionStartMs: SESSION_START_DEADLINE_MS, userPromptMs: USER_PROMPT_DEADLINE_MS }).contextPackClientMs });
       if (res === IPC_UNAVAILABLE) return 'ipc_unavailable';
       if ('degraded' in res && res.degraded === 'stale_serve') return 'stale_serve';
       const resp = res as ContextPackResponse;
@@ -1558,7 +1641,7 @@ async function hookStop(io: HookIo): Promise<number> {
     // skipped-vs-failed counters and any alerting stay honest.
     const wbByDesign =
       wbReason === 'wb_scheduled' || wbReason === 'wb_banked' || wbReason === 'wb_dup' ||
-      wbReason === 'no_user_turn' || wbReason === 'self_capture' || wbReason.startsWith('flush_skip_') ||
+      wbReason === 'no_user_turn' || wbReason === 'self_capture' || wbReason === 'capture_opt_out' || wbReason.startsWith('flush_skip_') ||
       (WRITEBACK_SKIP_REASONS as readonly string[]).includes(wbReason);
     await writeHeartbeat(io, {
       ts: new Date().toISOString(),
@@ -1568,7 +1651,7 @@ async function hookStop(io: HookIo): Promise<number> {
       // Step-local clock: this event's duration must reflect the 2s-budgeted
       // step, not hookStop's whole run (a wb_deadline reason with a
       // duration exceeding the deadline would mislead triage).
-      duration_ms: Date.now() - wbT0,
+      duration_ms: Date.now() - wbT0, ...(wbShadowWouldSkip ? { shadow_would_skip: true } : {}),
     });
   }
 
@@ -1576,7 +1659,7 @@ async function hookStop(io: HookIo): Promise<number> {
   // buffer append above and the heartbeat below are never at risk.
   let pushReason: string | undefined;
   try {
-    const ws = io.cwd ?? (typeof j?.cwd === 'string' ? (j.cwd as string) : process.cwd());
+    const ws = io.cwd ?? (typeof j?.cwd === 'string' ? (j.cwd as string) : hookSessionCwd());
     const raced = await withDeadline(STOP_PUSH_DEADLINE_MS, stopPushIfDue(ws, io));
     pushReason = raced === DEADLINE ? 'push_unavailable' : raced;
   } catch {
@@ -1623,6 +1706,12 @@ async function corpusDir(cfg: GBrainConfig | null): Promise<string> {
 const sessionCorpus = async (io: HookIo, cfg: GBrainConfig | null, sessionId: string, cwd: string) =>
   openSessionCorpus(await corpusDir(cfg), sessionId, { cwd, harness: io.harness ?? 'claude-code' });
 
+/** #5941: the context arms' source (session-start-pack.ts `contextSourceId`): the session's frozen record when there is a session id. */
+const contextSource = (io: HookIo, cfg: GBrainConfig | null, rawSessionId: unknown, cwd: string) => {
+  const sid = sanitizeSessionId(rawSessionId);
+  return contextSourceId(sid !== 'unknown' ? () => sessionCorpus(io, cfg, sid, cwd) : null, cwd);
+};
+
 function corpusRetentionDays(cfg: GBrainConfig | null): number {
   // Key is plan-defined [G15] but not yet in the GBrainConfig type (config.ts
   // is another lane's file) — read tolerantly.
@@ -1632,6 +1721,20 @@ function corpusRetentionDays(cfg: GBrainConfig | null): number {
 }
 
 /** #4618: record the session's seat sidecar; returns heartbeat reason codes. Never throws. */
+/** #8016: drop a parser_drift status file this lane (or a pre-#8016 record naming none) wrote; best effort. */
+async function clearDriftStatus(harness: string): Promise<void> {
+  try {
+    const p = await hookStatusPath();
+    const s = JSON.parse(readFileSync(p, 'utf8')) as { error?: string; harness?: string };
+    if (s.error === 'parser_drift' && (s.harness === undefined || s.harness === harness)) rmSync(p, { force: true });
+  } catch { /* absent or unreadable: nothing to clear */ }
+}
+
+/** #8064: whether this session may be banked; an agent speaker is recorded first, and a failed record banks nothing (#8080 notes ride `reasons`). */
+function hookSpeaker(io: HookIo, dir: string, sessionId: string) {
+  return hookSpeakerDecision(dir, sessionId, { env: io.env ?? process.env, ...(io.processAncestry ? { ancestry: io.processAncestry } : {}) }, io.harness ?? 'claude-code');
+}
+
 function captureSeat(io: HookIo, dir: string, sessionId: string, transcriptPath: string | undefined): string[] {
   const harness = io.harness ?? 'claude-code';
   try {
@@ -1668,7 +1771,7 @@ async function hookSessionEnd(io: HookIo): Promise<number> {
   try {
     const j = await readStdinJson(io, 500);
     sessionId = sanitizeSessionId(j?.session_id);
-    ws = io.cwd ?? (typeof j?.cwd === 'string' ? (j.cwd as string) : process.cwd());
+    ws = io.cwd ?? (typeof j?.cwd === 'string' ? (j.cwd as string) : hookSessionCwd());
     const cfg = loadConfig();
     // ONE gate for the whole Memorable integration (memorableGateAllowed —
     // shared with the openclaw lane and doctor). Answered BEFORE the parse so
@@ -1735,7 +1838,7 @@ async function hookSessionEnd(io: HookIo): Promise<number> {
           const p = await hookStatusPath();
           writeFileSync(
             p,
-            JSON.stringify({ ts: new Date().toISOString(), error: 'parser_drift', bytes: bytesN }, null, 2) + '\n',
+            JSON.stringify({ ts: new Date().toISOString(), error: 'parser_drift', bytes: bytesN, harness: io.harness ?? 'claude-code' }, null, 2) + '\n',
             { mode: 0o600 },
           );
         } catch {
@@ -1748,18 +1851,24 @@ async function hookSessionEnd(io: HookIo): Promise<number> {
         // Whole-file reads only: a bounded tail of a long agentic run can
         // legitimately hold assistant turns alone.
         if (parsed.genuineUserTurnIndexes.length === 0 && bytesN >= conf.size) degrade('no_user_turns');
-        const { root, dir, stamp, source } = await sessionCorpus(io, cfg, sessionId, ws ?? process.cwd());
+        const { root, dir, stamp, source } = await sessionCorpus(io, cfg, sessionId, ws ?? hookSessionCwd());
+        const speaker = hookSpeaker(io, dir, sessionId);
+        if (speaker.bank !== true) {
+          segmentMode = speaker.reason;
+          if (speaker.bank === 'failed') degrade(speaker.reason);
+        }
+        deferredReasons.push(...speaker.reasons);
         // #4618: the seat is recorded BEFORE any corpus file of this session
         // is renamed into place, so a sweep never sees one without its seat.
-        deferredReasons.push(...captureSeat(io, dir, sessionId, conf.path));
+        if (speaker.bank === true) deferredReasons.push(...captureSeat(io, dir, sessionId, conf.path));
         // Cathedral 5 dedup contract: when EVERY non-empty boundary window's
         // redacted hash is banked in the segment ledger (exact-set), write
         // only the post-last-boundary REMAINDER; any mismatch ⇒ full
         // transcript exactly as before (at-least-once).
         const decided = await decideCorpusMode(dir, sessionId, parsed.turns, parsed.boundaryTurnIndexes);
         const corpusTurns = decided.turns;
-        if (decided.mode !== 'full') segmentMode = decided.mode;
-        if (segmentMode !== 'skip_covered') {
+        if (decided.mode !== 'full' && speaker.bank === true) segmentMode = decided.mode;
+        if (segmentMode !== 'skip_covered' && speaker.bank === true) {
           // (skip_covered: everything already segment-banked; nothing new to
           // write — existing corpus file + sidecars stay untouched.)
           //
@@ -1797,6 +1906,7 @@ async function hookSessionEnd(io: HookIo): Promise<number> {
           recordCaptureIfOff(cfg, corpusFile, text, source); // #6091, before the rename
           writeFileSync(tmpCorpus, text, { mode: 0o600 });
           renameSync(tmpCorpus, corpusFile);
+          await clearDriftStatus(io.harness ?? 'claude-code'); // #8016: a lane that saves turns again is not drifting
           // Additive signal for a local third-party consumer (never gbrain
           // itself): the corpus file above is done, hashed post-redaction so
           // the hash can never fingerprint pre-scrub content. Receipt + relay
@@ -1819,7 +1929,7 @@ async function hookSessionEnd(io: HookIo): Promise<number> {
               corpus_path: corpusFile,
               content_hash: segmentHash(text),
               turn_count: turnsN,
-              workspace_root: ws ?? process.cwd(),
+              workspace_root: ws ?? hookSessionCwd(),
               tool_calls_json: toolCallsJson,
               secret_scan_ok: true, // scanner ran — the unscanned case took the branch above
             }, { trimRelayFile: true }); // both capture lanes trim memorable-relay.jsonl (converging newest-keeping trims)
@@ -1842,7 +1952,7 @@ async function hookSessionEnd(io: HookIo): Promise<number> {
         const retentionMs = corpusRetentionDays(cfg) * 24 * 60 * 60 * 1000;
         for (const gcDir of [dir, root]) { // the spool and the legacy top level
           gcCorpusTurnFiles(gcDir, retentionMs); // [G15]; un-ingested turns kept longer (E-N1)
-          gcCorpusArtifacts(gcDir, retentionMs, [CORPUS_INGESTED_SUFFIX, CORPUS_CLAIM_SUFFIX, CORPUS_PROGRESS_SUFFIX, CORPUS_PROGRESS_LOCK_SUFFIX, HARVEST_RECEIPT_SUFFIX]);
+          gcCorpusArtifacts(gcDir, retentionMs, [CORPUS_INGESTED_SUFFIX, CORPUS_CLAIM_SUFFIX, CORPUS_PROGRESS_SUFFIX, CORPUS_PROGRESS_LOCK_SUFFIX, HARVEST_RECEIPT_SUFFIX, CORPUS_FAILURE_SUFFIX], [dir, root]); // #6611
         }
       }
     }

@@ -90,8 +90,9 @@ describe('add_link honors federated_write', () => {
       from: 'proyectos/x', to: 'personas/y', source: 'finanzas',
     });
     await expect(p).rejects.toBeInstanceOf(OperationError);
-    await expect(p).rejects.toThrow(/federated_write/);
-    await expect(p).rejects.toThrow(/finanzas/);
+    await expect(p).rejects.toThrow(/outside the current write grant|federated_write/);
+    // Upstream 0.60.847 no longer names the refused source in the message; the refusal code is the contract.
+    await expect(p).rejects.toMatchObject({ code: "permission_denied" });
   });
 
   test('(c) no federatedWrite grant → only ctx.sourceId admitted', async () => {
@@ -100,7 +101,7 @@ describe('add_link honors federated_write', () => {
       from: 'proyectos/x', to: 'personas/y', source: 'directorio',
     });
     await expect(p).rejects.toBeInstanceOf(OperationError);
-    await expect(p).rejects.toThrow(/federated_write/);
+    await expect(p).rejects.toThrow(/outside the current write grant|federated_write/);
   });
 });
 
@@ -124,7 +125,7 @@ describe('remove_link honors federated_write', () => {
       from: 'proyectos/x', to: 'personas/y', source: 'finanzas',
     });
     await expect(p).rejects.toBeInstanceOf(OperationError);
-    await expect(p).rejects.toThrow(/federated_write/);
+    await expect(p).rejects.toThrow(/outside the current write grant|federated_write/);
   });
 });
 
@@ -148,7 +149,7 @@ describe('add_tag honors federated_write', () => {
       slug: 'proyectos/x', tag: 'review', source: 'finanzas',
     });
     await expect(p).rejects.toBeInstanceOf(OperationError);
-    await expect(p).rejects.toThrow(/federated_write/);
+    await expect(p).rejects.toThrow(/outside the current write grant|federated_write/);
   });
 });
 
@@ -170,7 +171,7 @@ describe('remove_tag honors federated_write', () => {
       slug: 'proyectos/x', tag: 'review', source: 'finanzas',
     });
     await expect(p).rejects.toBeInstanceOf(OperationError);
-    await expect(p).rejects.toThrow(/federated_write/);
+    await expect(p).rejects.toThrow(/outside the current write grant|federated_write/);
   });
 });
 

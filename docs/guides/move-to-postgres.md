@@ -185,9 +185,12 @@ the move:
   `graduation_rollback_writes_lost` and lists what would be lost. After the
   user agrees to that loss:
   `gbrain migrate --rollback-to-source --yes --expect <hash>`.
-- With a fact withdrawal, or a token, OAuth or local-writer revocation or
-  credential change on the target, rollback refuses finally (`fix.next:
-  report`) and the target stays authoritative. Recover forward on Postgres.
+- With a fact withdrawal, a token, OAuth or local-writer revocation or
+  credential change, or a change to either the document publication or page
+  purge ledger, rollback refuses (`fix.next: report`). This includes a new
+  publication record at permission generation zero. The PGLite copy would lose
+  the newer version, permission, retirement or purge record. Postgres stays
+  authoritative and recovery continues there.
 
 Rollback never writes anything back to the PGLite brain. A refused, declined
 or interrupted rollback returns the target to service.
@@ -199,6 +202,7 @@ or interrupted rollback returns the target to service.
 | pages, facts, takes, versions, links, timeline | file storage object bytes (the storage backend's files) |
 | embeddings, transcripts and paid caches | git worktrees and their host bindings |
 | write request history and withdrawals | the MCP endpoint and OAuth issuer URL |
+| document publication and page purge ledgers | |
 | access token and OAuth rows (hashes, not secrets) | the retained `<path>.graduated-<run_id>` copy |
 
 The database side is everything another machine needs to query and write the
@@ -372,9 +376,10 @@ the source. The refusal names which one and the fix. Verify:
 <a id="platforms"></a>
 ### `graduation_unsupported_platform`
 
-Windows, brain with write history. Keep the brain on PGLite and share it with
-`gbrain mcp expose`. A Windows brain without history moves with the legacy
-copier.
+On Windows, a brain with protected state must stay on PGLite. Share it with
+`gbrain mcp expose`. The legacy copier can move a Windows brain without that
+state. Protected state includes write history, withdrawals, worktree ownership,
+page ACLs, derivation links and document publication or page purge records.
 
 <a id="rollback"></a>
 ### `graduation_rollback_writes_lost`
@@ -382,8 +387,9 @@ copier.
 A rollback after cutover would drop writes made on Postgres. The refusal lists
 them by table and count. For user data, rerun
 `gbrain migrate --rollback-to-source --yes --expect <hash>` only after the user
-agrees to that loss. For withdrawals, revocations and credential changes the
-refusal is final; recover forward on Postgres.
+agrees to that loss. Withdrawals, revocations, credential changes and any
+change to `document_publication_fences` or `page_purges` require recovery
+on Postgres. The confirmation flag does not override this refusal.
 
 <a id="split-brain"></a>
 ### `graduation_split_brain`
@@ -418,9 +424,10 @@ the agent reruns the command. Details:
 ## Other directions and the legacy copier
 
 - `gbrain config set migrate.graduation false` sends PGLite to Postgres
-  moves through the legacy copier, which refuses brains with write history.
+  moves through the legacy copier, which refuses brains with protected state.
 - Postgres to PGLite (`gbrain migrate --to pglite`) always uses the legacy
-  copier and refuses brains with history.
+  copier and refuses brains with protected state.
+- The legacy copier refuses a target that already has protected state.
 - Postgres to Postgres moves use `pg_dump` or the provider's tooling.
 
 ## Known limits

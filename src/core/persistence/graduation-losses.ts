@@ -12,6 +12,7 @@ import type { digestTable } from './graduation-digest.ts';
 
 /** Usage-tracking columns that change on every authorized call; not a security change. */
 const SECURITY_VOLATILE_COLUMNS = new Set(['last_used_at']);
+const FINAL_LEDGER_TABLES = new Set(['document_publication_fences', 'page_purges']);
 const SECURITY_TABLES = ['access_tokens', 'oauth_clients', 'oauth_tokens', 'oauth_grant_audit', 'persistence_local_writers', 'fact_withdrawals'] as const;
 
 export interface RollbackLoss {
@@ -39,11 +40,21 @@ export async function rollbackLosses(input: {
   for (const entry of input.inventory.entries) {
     if (!(entry.class === 'carry' || entry.class === 'rebind') || !entry.engines.postgres || securityNames.has(entry.relation)) continue;
     const before = receipts.get(entry.relation);
-    if (!before) continue;
+    const final = FINAL_LEDGER_TABLES.has(entry.relation);
+    if (!before) {
+      if (!final) continue;
+      // A ledger added by an upgrade after cutover has no receipt and starts empty.
+      const [table] = await input.target.executeRaw<{ present: boolean }>(
+        'SELECT to_regclass($1) IS NOT NULL AS present', [entry.relation]);
+      if (!table?.present) continue;
+    }
     // persistence_brain.enabled legitimately differs after cutover: digest it through its transform, like the receipt.
     const now = await input.digestTable(input.target, entry, { applyTransforms: entry.relation === 'persistence_brain' });
-    if (now.rootSha256 !== before.rootSha256) {
-      losses.push({ relation: entry.relation, lossKind: entry.lossKind, change: 'changed', rows: Math.abs(now.rows - before.rows) || now.rows, final: false });
+    if (before ? now.rootSha256 !== before.rootSha256 : now.rows > 0) {
+      losses.push({
+        relation: entry.relation, lossKind: entry.lossKind, change: before ? 'changed' : 'added',
+        rows: Math.abs(now.rows - (before?.rows ?? 0)) || now.rows, final,
+      });
     }
   }
   const [after] = await input.target.executeRaw<{ n: string }>('SELECT count(*)::text AS n FROM persistence_requests WHERE sequence > $1::bigint', [input.cutoverSequence]);

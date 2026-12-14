@@ -19,7 +19,7 @@
  * gbrain code.
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
@@ -98,7 +98,7 @@ export const TARGETS: Record<string, HostSpecTarget> = {
       '(CODEX_HOME || ~/.codex)/config.toml — codex resolves CODEX_HOME as ' +
       'the config dir itself. Streamable-HTTP servers are configured with ' +
       '`url` plus an inline `http_headers = { Authorization = "Bearer <t>" }` ' +
-      'table or `bearer_token_env_var` — inline `bearer_token` was accepted ' +
+      'table, `http_headers_helper` (local command printing JSON headers; opt-in via gbrain connect helper mode), or `bearer_token_env_var` — inline `bearer_token` was accepted ' +
       'by 0.147.x but is REJECTED AT CONFIG LOAD by >=0.149 (#4574, bricking ' +
       'every codex session on the machine); the http_headers shape loads on ' +
       'both. The config parser uses deny-unknown-fields, so writers must emit ' +
@@ -208,6 +208,16 @@ export const CLAUDE_HOOK_SUBCOMMAND: Record<ClaudeHookEvent, string> = {
 export const CLAUDE_HOOK_OUTPUT_CAP_CHARS = 10000;
 
 /**
+ * Local conservative cap on Codex `SessionStart` decoded `additionalContext`
+ * in UTF-8 bytes, aligned with Codex's documented ~2,500 approximate-token
+ * default (`ceil(UTF-8 bytes / 4)`, `APPROX_BYTES_PER_TOKEN = 4`;
+ * learn.chatgpt.com/docs/hooks, openai/codex#22861, openai/codex#34393).
+ * Provisional as of 2026-12-07 pending a live versioned Codex CLI probe;
+ * enforced client-side without adding unknown keys to Codex `hooks.json`.
+ */
+export const CODEX_HOOK_ADDITIONAL_CONTEXT_MAX_BYTES = 10000;
+
+/**
  * Default per-event `timeout` (SECONDS — the settings-file unit) written by
  * the hook installer. Each sits above the command's own self-deadline
  * (session-start ≤1.5s, user-prompt ≤800ms) so the harness timeout is the
@@ -282,6 +292,24 @@ function claudeConfigBase(): string {
 
 export function claudeUserSettingsPath(): string {
   return join(claudeConfigBase(), 'settings.json');
+}
+
+function claudeManagedSettingsDir(): string {
+  if (process.platform === 'darwin') return '/Library/Application Support/ClaudeCode';
+  if (process.platform === 'win32') return 'C:\\Program Files\\ClaudeCode';
+  return '/etc/claude-code';
+}
+
+/**
+ * #8057: Claude Code's managed settings, which apply to every session on the
+ * machine: managed-settings.json, then its managed-settings.d/*.json drop-ins
+ * in name order. `dir` defaults to the platform's system directory.
+ */
+export function claudeManagedSettingsPaths(dir = claudeManagedSettingsDir()): string[] {
+  const dropIns = join(dir, 'managed-settings.d');
+  let names: string[] = [];
+  try { names = readdirSync(dropIns).filter((n) => n.endsWith('.json')).sort(); } catch { /* no drop-in directory */ }
+  return [join(dir, 'managed-settings.json'), ...names.map((n) => join(dropIns, n))];
 }
 
 /**
@@ -437,17 +465,20 @@ export function codexAgentsOverridePath(): string {
   return join(codexHome(), 'AGENTS.override.md');
 }
 
-/** Codex hook events gbrain wires (v1: session-end capture only — a
- * SessionStart greeting lane is a filed follow-up). */
+/** Codex hook events the BOOTSTRAP lane wires: SessionEnd capture only. The
+ * SessionStart and UserPromptSubmit context hooks belong to `gbrain setup
+ * codex`'s hash-owned writer (codex-hooks.ts `CODEX_SETUP_EVENTS`); they bake
+ * no source, and `gbrain hook` resolves it per session from the payload cwd
+ * (#5941). */
 export const CODEX_HOOK_EVENTS = ['SessionEnd'] as const;
 
 /**
  * Whether gbrain WIRES codex hooks. True as of the Memorable wave: bootstrap
  * writes a SessionEnd entry into hooks.json plus its config.toml trust-state
  * entry (codex-hooks.ts — the 0.147.0 trust gate makes an untrusted entry
- * silently inert). SESSION-END CAPTURE ONLY: per-turn context on codex
- * remains the pull-protocol AGENTS.md gates (plan D5); a SessionStart lane
- * is a filed follow-up.
+ * silently inert). The bootstrap lane wires SESSION-END CAPTURE ONLY;
+ * per-turn context comes from `gbrain setup codex`'s SessionStart and
+ * UserPromptSubmit hooks, or else the pull-protocol AGENTS.md gates (plan D5).
  */
 export const CODEX_HAS_HOOKS = true;
 

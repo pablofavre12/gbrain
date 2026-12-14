@@ -58,4 +58,30 @@ describeE2E('page ACL + document fence — Postgres parity', () => {
     expect((await engine.getPageById(saved.id, { aclSubjectIds: ['user:alice'] }))?.compiled_truth)
       .toBe('private postgres marker');
   });
+
+  test('competing same-version ACL writes cannot restore a revoked subject', async () => {
+    const slug = 'documents/postgres-acl-race';
+    const page = {
+      type: 'note' as const,
+      title: 'Private ACL race',
+      compiled_truth: 'immutable synthetic document',
+      timeline: '',
+      frontmatter: {},
+      acl_subject_ids: ['user:alice', 'user:bob'],
+      document_id: 'postgres-acl-race',
+      document_version_sequence: 1,
+      document_version_hash: '1'.repeat(64),
+      document_acl_generation: 0,
+    };
+    const original = await engine.putPage(slug, page);
+    const revoke = engine.putPage(slug, { ...page, document_acl_generation: 1, acl_subject_ids: ['user:alice'] });
+    const delayed = engine.putPage(slug, page);
+    const [revocation] = await Promise.allSettled([revoke, delayed]);
+    expect(revocation.status).toBe('fulfilled');
+    expect(await engine.getPage(slug, { aclSubjectIds: ['user:bob'] })).toBeNull();
+    expect(await engine.getPage(slug, { aclSubjectIds: ['user:alice'] })).toMatchObject({
+      id: original.id, content_hash: original.content_hash, document_acl_generation: 1,
+    });
+  });
+
 });

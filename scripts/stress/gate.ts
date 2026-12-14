@@ -26,18 +26,25 @@ import { inert, restClient, type GitHubClient } from '../lib/gh-issue.ts';
 import { postgresArm } from '../check-postgres-lane-coverage.ts';
 import { armMode } from './plan.ts';
 import { readArmsList } from '../postgres-unit-arms.ts';
+import { defaultWeightsPath } from '../sharding.ts';
 import {
   DEFAULT_ITERATIONS, RACE_HUNT_DOCS, STRESS_DOCS, allTestFiles, changedFiles, expandHelper, iterationEstimateMs,
-  loadWeights, notStressedReason, parseFileList, planShards, profileFor, redact, reproduceLine, validRef,
+  loadWeights, stressNeedsAddon, mineStressIterations, notStressedReason, STRESS_ITERATION_WEIGHTS, parseFileList, planShards, profileFor, redact, reproduceLine, validRef,
   type HelperExpansion, type NotStressed, type ProfileName, type Shard, type Weights,
 } from './plan.ts';
 
 const ROOT = resolve(import.meta.dir, '..', '..');
-export const GATE_SHARD_BUDGET_MS = 25 * 60_000;
-export const RACE_SHARD_BUDGET_MS = 55 * 60_000;
+export const GATE_SHARD_BUDGET_MS = 12 * 60_000;
+export const GATE_UNMEASURED_QUANTILE = 0.95;
+/** GitHub refuses a job matrix over 256 entries; past it the gate re-plans at the old 25-minute budget. */
+export const GATE_MAX_SHARDS = 256;
+export const GATE_FALLBACK_SHARD_BUDGET_MS = 25 * 60_000;
+export const RACE_SHARD_BUDGET_MS = 36 * 60_000;
 export const RACE_BASE_SHARDS = 6;
 export const RACE_MAX_SHARDS = 12;
 export const RACE_MIN_ITERATIONS = 3;
+/** Only the 3-iteration floor may exceed RACE_MAX_SHARDS: 56 × 36 minutes preserves the 1,980 shard-minute floor plus one isolated addon shard. */
+export const RACE_FLOOR_MAX_SHARDS = 56;
 export const EXEMPTION_LABELS = ['master-red', 'flake', 'nightly-red'];
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const BOT = 'github-actions[bot]';
@@ -61,17 +68,18 @@ function liveKeyOnly(root: string): Set<string> {
   return new Set(existsSync(path) ? readFileSync(path, 'utf8').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#')) : []);
 }
 
-function classify(root: string, files: string[], weights: Weights): { stress: Array<PlanFile & { perIterationMs: number; setupMs: number }>; notStressed: NotStressed[] } {
+function classify(root: string, files: string[], weights: Weights, unmeasured = 0.75): { stress: Array<PlanFile & { perIterationMs: number; setupMs: number; addon: boolean; maxIterations?: number }>; notStressed: NotStressed[] } {
   const live = liveKeyOnly(root);
-  const stress: Array<PlanFile & { perIterationMs: number; setupMs: number }> = [];
+  const stress: Array<PlanFile & { perIterationMs: number; setupMs: number; addon: boolean; maxIterations?: number }> = [];
   const notStressed: NotStressed[] = [];
   for (const file of files) {
     if (!existsSync(join(root, file))) { notStressed.push({ file, reason: 'no such file at the head commit' }); continue; }
     const reason = notStressedReason(file, live);
     if (reason) { notStressed.push({ file, reason }); continue; }
     const profile = profileFor(file, { armed: armMode(root, file).armed, postgres: true });
-    const perIterationMs = iterationEstimateMs(file, profile.name, weights);
-    stress.push({ file, profile: profile.name, iterations: DEFAULT_ITERATIONS, estimateMs: 0, perIterationMs, setupMs: profile.prereq ? 180_000 : 0 });
+    const perIterationMs = iterationEstimateMs(file, profile.name, weights, unmeasured);
+    stress.push({ file, profile: profile.name, iterations: DEFAULT_ITERATIONS, estimateMs: 0, perIterationMs, setupMs: profile.prereq ? 180_000 : 0, addon: stressNeedsAddon(file),
+      maxIterations: file === 'test/shadow-seed-pieces.test.ts' ? 5 : undefined });
   }
   return { stress, notStressed };
 }
@@ -79,7 +87,7 @@ function classify(root: string, files: string[], weights: Weights): { stress: Ar
 export interface GatePlanInput { event: string; baseSha?: string; headSha?: string; stressFiles?: string; stressBase?: string; stressHead?: string }
 
 /** The PR gate: every changed test file plus helper importers, ten iterations, shards under the budget. */
-export function planGate(root: string, input: GatePlanInput, weights = loadWeights(root)): Plan | { error: string } {
+export function planGate(root: string, input: GatePlanInput, weights = loadWeights(root)): Plan | { error: string; why?: string } {
   let files: string[];
   let helpers: HelperExpansion[] = [];
   let base = input.baseSha ?? '';
@@ -113,8 +121,11 @@ export function planGate(root: string, input: GatePlanInput, weights = loadWeigh
     return emptyPlan('gate', 'not a PR event');
   }
   files = withWrappers(root, files);
-  const { stress, notStressed } = classify(root, files, weights);
-  const shards = planShards(stress, DEFAULT_ITERATIONS, GATE_SHARD_BUDGET_MS);
+  const { stress, notStressed } = classify(root, files, weights, GATE_UNMEASURED_QUANTILE);
+  let shards = planShards(stress, DEFAULT_ITERATIONS, GATE_SHARD_BUDGET_MS);
+  if (shards.length > GATE_MAX_SHARDS) shards = planShards(stress, DEFAULT_ITERATIONS, GATE_FALLBACK_SHARD_BUDGET_MS);
+  if (shards.length > GATE_MAX_SHARDS) return { error: `the plan needs ${shards.length} shards of up to ${GATE_FALLBACK_SHARD_BUDGET_MS / 60_000} minutes, past GitHub's ${GATE_MAX_SHARDS}-job matrix limit. Next: split the PR so each part plans ${GATE_MAX_SHARDS} shards or fewer; this head's stress check stays red until then`,
+    why: `GitHub refuses a matrix over ${GATE_MAX_SHARDS} jobs, and stressing only part of the changed files would let the rest land untested` };
   return {
     ...emptyPlan('gate', stress.length ? `${stress.length} file(s) × ${DEFAULT_ITERATIONS} iterations` : 'no changed test files to stress'),
     run: stress.length > 0, diagnostic, base, head, helpers, notStressed, shards,
@@ -149,11 +160,14 @@ export function raceHuntHelperImporters(root: string, since = '26 hours ago'): {
 }
 
 /**
- * The race hunt: every listed Postgres arm at 10 iterations within 6 shards
- * of 55 minutes, growing to 12 shards; past that, every file runs at least 3
- * iterations nightly and the spare capacity rotates by day so each file still
- * reaches 10 within the week. Files are never dropped: what does not fit is
- * `unrun` and the job fails "race hunt over budget".
+ * The race hunt targets 10 iterations per listed Postgres arm. It starts
+ * with 6 shards and grows to 12, budgeting 36 minutes per 65-minute job.
+ * If 10 iterations do not fit, spare capacity above the 3-iteration floor
+ * rotates by day. When even the floor does not fit 12 shards, the planner
+ * queues up to 56 shards in at most 5 waves (stress.yml max-parallel: 12).
+ * Listed files take the floor before helper importers, so a widely
+ * imported helper can never push a listed arm out. Files are never dropped:
+ * what does not fit is `unrun` and the job fails "race hunt over budget".
  */
 export function planRaceHunt(root: string, opts: { day: number; extra?: string[]; diagnostic?: boolean }, weights = loadWeights(root)): Plan {
   const list = readArmsList(root);
@@ -178,9 +192,10 @@ export function planRaceHunt(root: string, opts: { day: number; extra?: string[]
       }
     } else {
       depth = new Map();
-      let used = 0;
-      for (const f of stress) {
-        if (used + per(f) * RACE_MIN_ITERATIONS <= capacity) { depth.set(f.file, RACE_MIN_ITERATIONS); used += per(f) * RACE_MIN_ITERATIONS; } else unrun.push(f.file);
+      const floor: typeof stress = [];
+      const listed = new Set(list.files);
+      for (const f of [...stress].sort((a, b) => Number(!listed.has(a.file)) - Number(!listed.has(b.file)))) {
+        if (planShards([...floor, f], RACE_MIN_ITERATIONS, RACE_SHARD_BUDGET_MS).length <= RACE_FLOOR_MAX_SHARDS) { floor.push(f); depth.set(f.file, RACE_MIN_ITERATIONS); } else unrun.push(f.file);
       }
     }
   }
@@ -398,8 +413,8 @@ export function buildReport(r: ReportInput): { summary: string; errors: string[]
     errors.push(`${missing.length} planned work item(s) left no receipt (shards: ${r.shardsResult}). Why: an unrun iteration is not a pass. Next: read the shard logs and re-run. Docs: ${docs}`);
   }
   if (plan.unrun.length) {
-    lines.push('### Race hunt over budget', '', `These files did not fit ${RACE_MAX_SHARDS} shards × ${RACE_SHARD_BUDGET_MS / 60_000} minutes at ${RACE_MIN_ITERATIONS} iterations and did not run:`, ...plan.unrun.map(f => `- \`${f}\``), '', `Next: speed up the slowest listed files or split the race hunt into a second scheduled run. Docs: ${docs}`, '');
-    errors.push(`race hunt over budget: ${plan.unrun.length} file(s) did not run (${plan.unrun.slice(0, 5).join(', ')}${plan.unrun.length > 5 ? ', …' : ''}). Why: files are never dropped silently. Next: speed up the slowest files or add a second scheduled shard group. Docs: ${docs}`);
+    lines.push('### Race hunt over budget', '', `These files did not fit ${RACE_FLOOR_MAX_SHARDS} shards × ${RACE_SHARD_BUDGET_MS / 60_000} minutes at ${RACE_MIN_ITERATIONS} iterations and did not run:`, ...plan.unrun.map(f => `- \`${f}\``), '', `Next: speed up the slowest listed files or raise RACE_FLOOR_MAX_SHARDS. Docs: ${docs}`, '');
+    errors.push(`race hunt over budget: ${plan.unrun.length} file(s) did not run (${plan.unrun.slice(0, 5).join(', ')}${plan.unrun.length > 5 ? ', …' : ''}). Why: files are never dropped silently. Next: speed up the slowest files or raise RACE_FLOOR_MAX_SHARDS. Docs: ${docs}`);
   }
   if (plan.notStressed.length) { lines.push('### Not stressed', ''); for (const n of plan.notStressed) lines.push(`- \`${n.file}\`: ${n.reason}`); lines.push(''); }
   const runtimeSkips = r.manifests.flatMap(m => m.files.filter(f => f.status === 'not-stressed'));
@@ -416,7 +431,7 @@ function arg(argv: string[], name: string): string | undefined { const i = argv.
 
 function writeOutputs(plan: Plan) {
   const out = process.env.GITHUB_OUTPUT;
-  const matrix = { include: plan.shards.map(s => ({ shard: s.index, work: JSON.stringify(s.items.map(({ file, first, count }) => ({ file, first, count }))) })) };
+  const matrix = { include: plan.shards.map(s => ({ shard: s.index, addon: s.items.some(i => stressNeedsAddon(i.file)), work: JSON.stringify(s.items.map(({ file, first, count }) => ({ file, first, count }))) })) };
   const lines = [`run=${plan.run}`, `count=${plan.shards.length}`, `matrix=${JSON.stringify(matrix)}`, `reason=${plan.reason.replace(/\n/g, ' ')}`];
   if (out) appendFileSync(out, `${lines.join('\n')}\n`);
 }
@@ -424,14 +439,14 @@ function writeOutputs(plan: Plan) {
 async function main(argv: string[]): Promise<number> {
   const [command] = argv;
   const mode = (arg(argv, '--mode') ?? 'gate') as Mode;
-  if (!['gate', 'race-hunt'].includes(mode)) { console.error('usage: scripts/stress/gate.ts plan|report --mode gate|race-hunt'); return 2; }
+  if (command !== 'mine-iterations' && !['gate', 'race-hunt'].includes(mode)) { console.error('usage: scripts/stress/gate.ts plan|report --mode gate|race-hunt'); return 2; }
   if (command === 'plan') {
     const env = process.env;
     let plan: Plan;
     if (mode === 'gate') {
       const result = planGate(ROOT, { event: env.EVENT ?? '', baseSha: env.BASE_SHA, headSha: env.HEAD_SHA, stressFiles: env.STRESS_FILES, stressBase: env.STRESS_BASE, stressHead: env.STRESS_HEAD });
       if ('error' in result) {
-        console.error(`::error::stress gate: the changed-file list could not be computed: ${result.error}. Why: the gate stresses every test file the diff touches, so a guessed list could skip one. Docs: ${STRESS_DOCS}`);
+        console.error(`::error::stress gate: the plan could not be computed: ${result.error}. Why: ${result.why ?? 'the gate stresses every test file the diff touches, so a guessed list could skip one'}. Docs: ${STRESS_DOCS}`);
         return 1;
       }
       plan = result;
@@ -460,8 +475,13 @@ async function main(argv: string[]): Promise<number> {
     let timings: ReturnType<typeof shardTimings> | undefined;
     if (client && process.env.GITHUB_RUN_ID) {
       try {
-        const jobs = await client.request<{ jobs: JobTiming[] }>('GET', `repos/{repo}/actions/runs/${process.env.GITHUB_RUN_ID}/attempts/${process.env.GITHUB_RUN_ATTEMPT ?? 1}/jobs?per_page=100`);
-        timings = shardTimings(jobs.jobs);
+        const jobs: JobTiming[] = [];
+        for (let page = 1; ; page++) {
+          const batch = await client.request<{ total_count: number; jobs: JobTiming[] }>('GET', `repos/{repo}/actions/runs/${process.env.GITHUB_RUN_ID}/attempts/${process.env.GITHUB_RUN_ATTEMPT ?? 1}/jobs?per_page=100&page=${page}`);
+          jobs.push(...batch.jobs);
+          if (batch.jobs.length < 100 || jobs.length >= batch.total_count) break;
+        }
+        timings = shardTimings(jobs);
       } catch { /* timings are informational */ }
     }
     const artifact = process.env.GITHUB_SERVER_URL && repo && process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${repo}/actions/runs/${process.env.GITHUB_RUN_ID}` : '';
@@ -473,7 +493,18 @@ async function main(argv: string[]): Promise<number> {
     if (result) { mkdirSync(dirname(result), { recursive: true }); writeFileSync(result, JSON.stringify({ exit: report.exit, errors: report.errors, timings }, null, 2)); }
     return report.exit;
   }
-  console.error('usage: bun scripts/stress/gate.ts plan|report --mode gate|race-hunt [--plan <plan.json>] [--manifests <dir>] [--json <out>]');
+  if (command === 'mine-iterations') {
+    const logs = argv.slice(1);
+    const mined = mineStressIterations(logs.map(path => readFileSync(path, 'utf8')));
+    if (!mined.size) { console.error('mine-iterations: no stress iterations in the given logs'); return 1; }
+    const path = defaultWeightsPath('stress', ROOT);
+    mkdirSync(dirname(path), { recursive: true });
+    const merged = new Map([...(existsSync(path) ? Object.entries(JSON.parse(readFileSync(path, 'utf8')) as Record<string, number>) : []), ...mined]);
+    writeFileSync(path, `${JSON.stringify(Object.fromEntries([...merged].sort(([a], [b]) => (a < b ? -1 : 1))), null, 2)}\n`);
+    console.log(`stress iteration weights: ${mined.size} file(s) mined from ${logs.length} log(s) into ${path} (${merged.size} total)`);
+    return 0;
+  }
+  console.error('usage: bun scripts/stress/gate.ts plan|report --mode gate|race-hunt [--plan <plan.json>] [--manifests <dir>] [--json <out>] | mine-iterations <stress-shard.log>…');
   return 2;
 }
 

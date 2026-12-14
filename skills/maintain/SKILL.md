@@ -1,7 +1,6 @@
 ---
 name: maintain
 version: 1.1.0
-upstream: maintain@fc834ee
 description: |
   Brain health checks: back-link enforcement, citation audit, filing validation,
   stale info detection, orphan pages, and benchmarks. Use when asked to check
@@ -29,6 +28,7 @@ triggers:
   - "consolidate yesterday's conversations"
 tools:
   - get_health
+  - get_brain_health
   - get_page
   - put_page
   - list_pages
@@ -109,7 +109,7 @@ Use the per-dimension walk below (Phase 2 onward) when:
 
 ### Manual path
 
-1. **Run health check.** Check gbrain health to get the dashboard.
+1. **Run health check.** Check gbrain health (`get_health`) to get the dashboard. `get_health` needs admin scope; without it, call `get_brain_health` (read scope), which returns bands only (write capacity, write failures, ghost pages, unsearchable chunks), and skip the dimensions it cannot answer: stale pages, orphan pages, dead links, embed coverage, link and timeline counts and the brain score. Name the skipped dimensions in the report and ask for an admin token, or for `gbrain doctor --json` on the brain host, to cover them.
 2. **Check each dimension:**
 
 ### Stale pages
@@ -165,8 +165,10 @@ or a third of the remaining time. Pause both with
 
 The two new phases consolidate yesterday's conversations into long-term memory:
 
-**Synthesize phase (two-stage cascade):** reads transcripts from
-`dream.synthesize.session_corpus_dir`, then triages before it spends: a cheap
+**Synthesize phase (two-stage cascade):** reads the cycle source's transcripts from
+`dream.synthesize.session_corpus_dir` (another source's sessions wait for their own
+`gbrain dream --source <id> --phase synthesize`; unresolved or legacy files are held,
+already-extracted ones included, until `gbrain sweep --assign-corpus <source>`), then triages before it spends: a cheap
 utility-tier judge (`models.dream.triage`) scores every new file 0–1 for
 salience and pre-extracts candidate quotes + entities, cached in
 `dream_verdicts` with the judging model + prompt version (bounded per cycle
@@ -257,16 +259,27 @@ so re-running on the same content is a no-op. `dream.synthesize.exclude_patterns
 Each entry is auto-wrapped as a word-boundary regex (e.g. `medical` matches
 "medical advice" but NOT "comedical"). Power users may pass full regex.
 
-**Cooldown:** the cycle's spend cap. `dream.synthesize.cooldown_hours` (default
-12) means at most ~2 synthesize runs per day under autopilot. The completion
-timestamp is stored in `dream.synthesize.last_completion_ts` and is written
-ONLY on successful runs (not on skipped/failed). Explicit `--input` /
-`--date` / `--from` / `--to` invocations bypass cooldown.
+**Cooldown:** `dream.synthesize.cooldown_hours` (default 12) skips synthesize
+for that long after a fully drained pass. The completion timestamp is stored
+in `dream.synthesize.last_completion_ts` and is written only when every child
+completed and nothing was deferred (synthesis budget, triage time budget or
+publish pending), never on skipped or failed runs. So under a standing
+backlog the cooldown never applies and synthesize runs every cycle until the
+backlog drains (#6753); it is not a cap of ~2 runs a day. The same setting
+also holds a growing transcript: one whose earlier version was synthesized
+within `dream.synthesize.cooldown_hours` is skipped as `resynthesis_cooldown`
+until that window passes, so it is re-synthesized at most about twice a day.
+To cap spend, use
+`dream.synthesize.max_submissions_per_source_per_day`. Explicit `--input` /
+`--date` / `--from` / `--to` invocations bypass cooldown and the hold.
 
-**`--dry-run` semantics:** runs the scored triage pass (judges + caches
-verdicts for new files) but skips the synthesis subagents. NOT zero LLM
-calls — for a zero-call preview from cached scores use
-`gbrain dream retriage --dry-run` instead.
+**`--dry-run` semantics:** runs scored triage but skips synthesis subagents.
+With an inclusive `dream.synthesize.since` cutoff set, a paused or cooling
+phase instead reports `details.since` and candidate counts without triage.
+Set the [cutoff](https://github.com/garrytan/gbrain/blob/master/docs/guides/cron-schedule.md#resume-synthesis-without-processing-the-backlog)
+before re-enabling synthesis to keep older transcripts out of both CLI and
+autopilot runs. Without the cutoff, use `gbrain dream retriage --dry-run`
+for a zero-call preview of cached scores.
 
 **Configure synthesize on a fresh brain:**
 ```bash
@@ -295,8 +308,12 @@ a colon (`Source: Summary`) is prose, so the row keeps `source: markdown` and th
 whole text as its summary.
 Note: extracted entries improve structured queries (`gbrain timeline`), not vector search.
 
-### Autopilot check
-Verify autopilot is running:
+### Upkeep and autopilot check
+`gbrain maintain --status` shows the last free-upkeep run, which an open
+`gbrain serve` does while idle; an item serve could not finish in 30 slices is
+listed as parked, and `gbrain maintain --unattended` finishes it. For a brain
+no agent opens most days, offer `gbrain maintain --schedule` (asks consent). On a Postgres brain with a repo,
+verify autopilot:
 ```bash
 gbrain autopilot --status
 ```
@@ -416,6 +433,13 @@ For a long run (>1000 chunks), route the approved command through the
 durable ladder in `skills/minion-orchestrator/SKILL.md` instead of a bare
 background shell, which hides that exit 3 in a log file.
 
+To see what search cannot reach on one source, run
+`gbrain pages unsearchable --source <id> --json` (read-only). Read
+`semantic_unsearchable`, not only `unsearchable`: it adds `keyword_only`
+pages, which keyword search finds but vector search misses. `awaiting_sync`
+counts files sync still holds, which no embedding state includes; follow
+`gbrain sync status --source <id> --json` for those. Each row carries its `fix`.
+
 ### Security (RLS verification)
 Run `gbrain doctor --json` and check the RLS status.
 All tables should show RLS enabled. If not, run `gbrain init` again.
@@ -463,9 +487,11 @@ your operational heartbeat.
 
 ### On every heartbeat (hourly or per-session)
 
-Run `gbrain doctor --json` and check for degradation. Report any failing checks
-to the user. Key signals: connection health, schema version, RLS status, embedding
-staleness.
+Run `gbrain doctor --alert --json`. Exit 0: report nothing. Exit 17: report each
+`alert.items` entry with its fix. Exit 18: report only when
+`alert.consecutive_unknown` is 2 or more. Never alert on `health_score`.
+
+When the session-start context carries the nightly-learning line, offer the user the `learned` note; keep or undo items only on their answer (`learned_keep`, `learned_undo`).
 
 ### Weekly maintenance
 
@@ -574,7 +600,8 @@ The maintenance report follows this structure:
 
 ## Tools Used
 
-- Check gbrain health (get_health)
+- Check gbrain health (get_health; admin scope)
+- Check banded brain health without admin scope (get_brain_health)
 - List pages in gbrain with filters (list_pages)
 - Read a page from gbrain (get_page)
 - Check backlinks in gbrain (get_backlinks)

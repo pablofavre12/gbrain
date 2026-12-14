@@ -26,10 +26,13 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'fs';
-import { join } from 'path';
+import { join, resolve } from 'path';
 import { execFileSync } from '../spawn.ts';
+import { pgFirstHostPort } from '../pg-tls.ts';
 import { gbrainPath, loadConfig } from '../config.ts';
 import { getEffectiveNiceness } from './niceness.ts';
+import { VERSION } from '../../version.ts';
+import { runtimeInstallRoot } from '../runtime-build.ts';
 
 /** On-disk shape of a `worker-<pid>.json` entry. */
 export interface WorkerRegistryEntry {
@@ -43,12 +46,38 @@ export interface WorkerRegistryEntry {
   nice_requested: number | null;
   /** Niceness actually in effect when the worker registered. */
   nice_effective: number | null;
+  /** #7245: the gbrain version the worker runs (in memory); absent on an entry an older worker wrote. */
+  version?: string;
+  /** #7245: the package root the worker loaded its code from (local path, never in remote output); null in a compiled binary. */
+  install_root?: string | null;
 }
 
 /** A live worker as returned by readWorkers(): on-disk entry + fresh re-measure. */
 export interface LiveWorker extends WorkerRegistryEntry {
   /** Niceness re-measured NOW via getEffectiveNiceness(pid). */
   nice_now: number | null;
+}
+
+/**
+ * The registry directory exists but cannot be listed (EACCES on it or a
+ * parent, ENOTDIR, ...). Worker liveness is unknown: callers report it as
+ * unknown with this errno and path, never as zero workers.
+ */
+export class WorkerRegistryUnreadableError extends Error {
+  readonly path: string;
+  readonly errno: string;
+  constructor(path: string, errno: string, cause: unknown) {
+    super(`worker registry unreadable (${errno}): ${path}`, { cause });
+    this.name = 'WorkerRegistryUnreadableError';
+    this.path = path;
+    this.errno = errno;
+  }
+}
+
+/** The safe evidence of a failed registry read: errno and path, or the error class name for anything else. */
+export function workerRegistryReadFailure(err: unknown): { errno: string; path: string | null } {
+  if (err instanceof WorkerRegistryUnreadableError) return { errno: err.errno, path: err.path };
+  return { errno: err instanceof Error ? err.name : 'unknown', path: null };
 }
 
 /** Directory holding one file per live worker. Brain-isolated via GBRAIN_HOME. */
@@ -62,17 +91,65 @@ export function workerRegistryDir(): string {
  * Used to tag + filter registry entries so multiple DBs under one GBRAIN_HOME
  * don't cross-report.
  */
-export function currentBrainId(): string {
+function djb2Id(key: string): string {
+  let h = 5381;
+  for (let i = 0; i < key.length; i++) h = ((h << 5) + h + key.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
+/**
+ * Canonicalize a database URL or path so cosmetic differences (query params,
+ * postgres:// vs postgresql://, default port 5432, host casing, trailing
+ * slash, or rotated passwords) map to the same brain_id (#9229).
+ */
+export function canonicalBrainKey(cfg: { database_url?: string; database_path?: string } | null | undefined): string {
+  const url = cfg?.database_url;
+  if (url) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:') {
+        const rawUser = parsed.searchParams.get('user') ?? parsed.searchParams.get('username') ?? parsed.username;
+        const user = rawUser ? `${encodeURIComponent(rawUser)}@` : '';
+        const host = parsed.hostname.toLowerCase();
+        const queryPort = parsed.searchParams.get('port');
+        const port = parsed.port || (queryPort && /^\d+$/.test(queryPort) ? queryPort : '') || String(pgFirstHostPort(url)?.port ?? 5432);
+        const dbParam = parsed.searchParams.get('database');
+        const db = dbParam !== null ? `/${encodeURIComponent(dbParam)}` : (parsed.pathname || '/');
+        const behaviorParams = [...parsed.searchParams.entries()]
+          .filter(([k]) => k === 'options' || k === 'search_path' || k === 'currentSchema' || (!host && k === 'host'))
+          .sort(([a, av], [b, bv]) => (a === b ? av.localeCompare(bv) : a.localeCompare(b)));
+        const qs = behaviorParams.length ? `?${new URLSearchParams(behaviorParams).toString()}` : '';
+        if (!host) return `postgres://${user}${db}${qs}`;
+        return `postgres://${user}${host}:${port}${db}${qs}`;
+      }
+    } catch {
+      // Unparseable URL falls back to raw string.
+    }
+    return url;
+  }
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- normalizing configured database_path purely to compute an in-memory brain_id hash; never used for filesystem I/O
+  if (cfg?.database_path) return resolve(cfg.database_path);
+  return 'default';
+}
+
+function currentBrainIds(): [string, string] {
   try {
     const cfg = loadConfig();
-    const key = cfg?.database_url ?? cfg?.database_path ?? 'default';
-    // Tiny non-crypto hash (djb2) — we only need a stable short discriminator.
-    let h = 5381;
-    for (let i = 0; i < key.length; i++) h = ((h << 5) + h + key.charCodeAt(i)) | 0;
-    return (h >>> 0).toString(36);
+    const canonical = djb2Id(canonicalBrainKey(cfg));
+    const legacy = djb2Id(cfg?.database_url ?? cfg?.database_path ?? 'default');
+    return [canonical, legacy];
   } catch {
-    return 'default';
+    return ['default', 'default'];
   }
+}
+
+export function currentBrainId(): string {
+  return currentBrainIds()[0];
+}
+
+/** Pre-#9229 raw-URL brain_id hash, used for backward-compatible lookup of live pre-upgrade workers/supervisors. */
+export function legacyBrainId(): string {
+  return currentBrainIds()[1];
 }
 
 function entryPath(pid: number): string {
@@ -101,6 +178,8 @@ export function registerWorker(info: {
     started_at: info.started_at,
     nice_requested: info.nice_requested,
     nice_effective: info.nice_effective,
+    version: VERSION,
+    install_root: runtimeInstallRoot(),
   };
   const path = entryPath(info.pid);
   try {
@@ -181,7 +260,7 @@ export function parseEtimeToMs(etime: string): number | null {
  * the offset and dropping live workers on UTC+ hosts (#4885). `etime` is used
  * instead of Linux-only `etimes` so this also works on macOS.
  */
-function processStartMs(pid: number): number | null {
+export function processStartMs(pid: number): number | null {
   try {
     const out = execFileSync('ps', ['-o', 'etime=', '-p', String(pid)], {
       encoding: 'utf8',
@@ -206,23 +285,26 @@ const PID_REUSE_TOLERANCE_MS = 5000;
  * confirmed-dead entries (pruning their files), filters by brain id, applies the
  * PID-reuse guard, and re-measures each live worker's niceness now.
  *
+ * Only a missing registry directory (ENOENT) is an empty registry; any other
+ * listing failure throws WorkerRegistryUnreadableError (existsSync() answers
+ * false for an unsearchable parent too, so it is not used as the gate).
  * `getNice` is injectable for tests.
  */
 export function readWorkers(
   getNice: (pid: number) => number | null = (pid) => getEffectiveNiceness(pid),
 ): LiveWorker[] {
   const dir = workerRegistryDir();
-  if (!existsSync(dir)) return [];
-
-  const brainId = currentBrainId();
-  const live: LiveWorker[] = [];
-
   let files: string[];
   try {
     files = readdirSync(dir).filter((f) => f.startsWith('worker-') && f.endsWith('.json'));
-  } catch {
-    return [];
+  } catch (e) {
+    const errno = (e as NodeJS.ErrnoException)?.code;
+    if (errno === 'ENOENT') return [];
+    throw new WorkerRegistryUnreadableError(dir, errno ?? 'unknown', e);
   }
+
+  const acceptedBrainIds = new Set<string>(currentBrainIds());
+  const live: LiveWorker[] = [];
 
   for (const f of files) {
     const full = join(dir, f);
@@ -241,7 +323,7 @@ export function readWorkers(
     }
 
     // Only this brain's workers (multi-DB under one GBRAIN_HOME).
-    if (entry.brain_id && entry.brain_id !== brainId) continue;
+    if (entry.brain_id && !acceptedBrainIds.has(entry.brain_id)) continue;
 
     // PID-reuse guard: if the live pid demonstrably started well after this
     // entry was written, the pid was recycled — don't report a stranger.

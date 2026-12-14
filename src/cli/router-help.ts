@@ -18,11 +18,19 @@ export const ROUTER_MODULES: Readonly<Record<string, () => Promise<RouterModule>
   hook: () => import('../commands/hook.ts'),
   search: () => import('../commands/search.ts'),
   'edge-proposals': () => import('../commands/edge-proposals.ts'),
+  'memory-proposals': () => import('../commands/memory-proposals.ts'),
   schema: () => import('../commands/schema.ts'),
   config: () => import('../commands/config.ts'),
   quarantine: () => import('../commands/quarantine.ts'),
   core: () => import('../commands/core.ts'),
   loops: () => import('../commands/loops.ts'),
+  batch: () => import('../commands/batch.ts'),
+  household: () => import('../commands/household.ts'),
+  guests: () => import('../commands/guests.ts'),
+  people: () => import('../commands/people.ts'),
+  claims: () => import('../commands/claims.ts'),
+  correct: () => import('../commands/correct.ts'),
+  rules: () => import('../commands/rules.ts'),
 };
 
 /**

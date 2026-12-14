@@ -48,6 +48,7 @@
 
 import type { BrainEngine } from '../core/engine.ts';
 import { getFtsLanguage, FTS_REINDEX_MARKER_KEY, pageSearchVectorTriggerFnSql, chunkSearchVectorTriggerFnSql } from '../core/fts-language.ts';
+import { FUNCTION_SEARCH_PATH_HARDENING_SQL } from '../core/function-search-path.ts';
 import { checkpointKey } from '../core/backfill-base.ts';
 import { ensureFactsFtsIndex } from '../core/facts/fts-index.ts';
 import { consentGate } from '../core/consent-cli.ts';
@@ -76,11 +77,6 @@ export interface ReindexSearchVectorResult {
   durationMs: number;
 }
 
-interface CountRow {
-  pages: number;
-  chunks: number;
-}
-
 /** Checkpoint names (→ `backfill.<name>.last_id`), one per backfilled table. */
 const CHECKPOINT_NAME = { pages: 'fts_pages', content_chunks: 'fts_content_chunks' } as const;
 
@@ -97,13 +93,7 @@ export async function runReindexSearchVector(
   const startedAt = Date.now();
 
   // Inventory: how many rows will the backfill touch?
-  const counts = await engine.executeRaw<CountRow>(
-    `SELECT
-       (SELECT COUNT(*)::int FROM pages WHERE search_vector IS NOT NULL) AS pages,
-       (SELECT COUNT(*)::int FROM content_chunks WHERE search_vector IS NOT NULL) AS chunks`
-  );
-  const pagesCount = counts[0]?.pages ?? 0;
-  const chunksCount = counts[0]?.chunks ?? 0;
+  const { pages: pagesCount, chunks: chunksCount } = await engine.countSearchVectorRows();
 
   if (opts.dryRun) {
     const result: ReindexSearchVectorResult = {
@@ -181,6 +171,8 @@ export async function runReindexSearchVector(
     throw err;
   }
   await engine.executeRaw(recreateChunksFn);
+  // CREATE OR REPLACE reset both functions' search_path; pg_temp goes back last (#7632, function-search-path.ts).
+  await engine.executeRaw(FUNCTION_SEARCH_PATH_HARDENING_SQL);
 
   const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
 

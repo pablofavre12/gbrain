@@ -15,22 +15,26 @@ import type { LinkBatchInput, TraverseGraphOpts } from '../engine.ts';
 import type { Link, GraphNode, GraphPath, PageReadScope } from '../types.ts';
 import { executeRawJsonb } from '../sql-query.ts';
 import { sanitizeForJsonb, buildLinkRows } from '../batch-rows.ts';
-import { privatePagesFilterFragment, privateLinkOriginFilterFragment } from '../search/private-visibility.ts';
+import { privatePagesFilterForCaller, privateLinkOriginFilterForCaller } from '../search/private-visibility.ts';
 import { TRAVERSE_PATH_ROW_CAP, TRAVERSE_WALK_ROW_CAP } from '../engine-constants.ts';
 import { PageMissingError } from '../engine-errors.ts';
+import { rederiveHiddenSql } from '../eligibility/sql.ts';
 import { QUARANTINE_FILTER_FRAGMENT } from '../quarantine.ts';
 import type { SqlExecutor } from './executor.ts';
 import type { LegacyUnscopedRead, ScopedRead } from './brands.ts';
-import { sqlFragment, trustedSql } from './fragment.ts';
+import { sqlFragment, trustedSql, type SqlFragment } from './fragment.ts';
 import { refreshRelationships, type RelationshipKey } from '../link-relationships.ts';
 import { isTemporalLinkType, relationshipFilterSql, temporalLinkJoinSql, TEMPORAL_LINK_SELECT_SQL, annotateTemporalRow } from '../link-validity.ts';
 import type { LinkReadScope } from '../link-validity.ts';
+import { refreshRelationshipsSql } from './link-temporal.ts';
 import { temporalSqlFragment } from '../link-temporal-read-sql.ts';
 import { pageReadFilter } from '../search/read-policy-sql.ts';
 
 /** Bounded link reads annotate rows with relationship status (never filter) when a temporal read is requested. */
 function finishTemporal(rows: unknown[], opts?: LinkReadScope): Link[] {
+  if (opts?.page?.count) return rows as Link[];
   const t = opts?.temporal;
+  // Stable endpoint refs (page ids), so a same-slug page in another source never stands in for this one.
   const links = (rows as Link[]).map(r => ({ ...r,
     from: { page_id: Number(r.from_page_id), source_id: r.from_source_id, slug: r.from_slug },
     to: { page_id: Number(r.to_page_id), source_id: r.to_source_id, slug: r.to_slug },
@@ -38,7 +42,14 @@ function finishTemporal(rows: unknown[], opts?: LinkReadScope): Link[] {
   return t ? links.map(r => annotateTemporalRow(r, t.asOf)) : links;
 }
 
+/** Run one link read; a counting page (#7075) runs it as count(*) and returns one row carrying `link_total`. */
+async function runLinkRead(exec: ScopedRead, opts: LinkReadScope | undefined, statement: SqlFragment): Promise<unknown[]> {
+  if (!opts?.page?.count) return (await exec.run(statement)).rows;
+  return (await exec.run(sqlFragment`SELECT count(*)::int AS link_total FROM (${statement}) counted`)).rows;
+}
+
 /** WHERE fragment that keeps only edges matching the caller's temporal policy (walks and fanout). */
+// The relationship state is the reader's own (ACL, privacy, trust): a hidden page's evidence never decides an edge's status.
 function temporalWalkFilter(alias: string, opts?: LinkReadScope) {
   return opts?.temporal ? temporalSqlFragment(params => `AND ${relationshipFilterSql(alias, { ...opts.temporal, ...opts }, params)}`) : sqlFragment``;
 }
@@ -46,6 +57,7 @@ function temporalWalkFilter(alias: string, opts?: LinkReadScope) {
 type AclPageAlias = 'f' | 't' | 'p' | 'p2' | 'p3' | 'pf' | 'pt' | 'src' | 'tgt';
 type AclLinkAlias = 'l' | 'l2';
 
+/** The page ACL (and the reader's whole policy) on one endpoint, and on the edge's origin page when `link` is given. */
 function aclPageFilter(page: AclPageAlias, scope: LinkReadScope | undefined, link?: AclLinkAlias) {
   if (scope?.aclSubjectIds === undefined) return sqlFragment``;
   return temporalSqlFragment(params => {
@@ -55,6 +67,65 @@ function aclPageFilter(page: AclPageAlias, scope: LinkReadScope | undefined, lin
         AND ${pageReadFilter('acl_origin', scope, params, true)}))` : '';
     return `AND ${endpoint} ${origin}`;
   });
+}
+
+const liveLinkEndpoints = sqlFragment`f.deleted_at IS NULL AND t.deleted_at IS NULL
+  AND ${trustedSql(rederiveHiddenSql('pages', 'f'))} AND ${trustedSql(rederiveHiddenSql('pages', 't'))}`;
+
+const ORIGIN_COLUMNS = { l: 'l.origin_page_id', l2: 'l2.origin_page_id' } as const;
+
+/**
+ * Keeps an edge only while its origin page (the page that authored it) is live
+ * and, under a source scope, inside that scope. An edge with no origin page
+ * passes.
+ */
+function liveOriginFilter(link: keyof typeof ORIGIN_COLUMNS, scope?: { sourceId?: string; sourceIds?: string[] }) {
+  const inScope = scope?.sourceIds?.length
+    ? sqlFragment` AND lo.source_id = ANY(${scope.sourceIds}::text[])`
+    : scope?.sourceId ? sqlFragment` AND lo.source_id = ${scope.sourceId}` : sqlFragment``;
+  const col = trustedSql(ORIGIN_COLUMNS[link]);
+  return sqlFragment`AND (${col} IS NULL OR EXISTS (SELECT 1 FROM pages lo WHERE lo.id = ${col} AND lo.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'lo'))}${inScope}))`;
+}
+
+/**
+ * SQL pieces of an opt-in keyset page (LinkReadScope.page, #6876). Without a
+ * page every piece renders master's statement text, so internal callers read
+ * every row. With one, link_type, the keyset bounds and the temporal policy
+ * filter in SQL before LIMIT, and each row carries `link_id`.
+ */
+function linkPageSql(opts: LinkReadScope | undefined, near: 'from' | 'to') {
+  const page = opts?.page;
+  if (!page) return { context: sqlFragment`l.context`, id: sqlFragment``, where: sqlFragment``, limit: sqlFragment`` };
+  const chars = page.contextChars;
+  const context = chars === undefined
+    ? sqlFragment`l.context`
+    : sqlFragment`CASE WHEN char_length(l.context) > ${chars} THEN left(l.context, ${chars - 1}) || '…' ELSE l.context END AS context`;
+  const rel = page.relationship;
+  const relationship = !rel
+    ? sqlFragment``
+    : rel.keep === 'match'
+      ? sqlFragment` ${temporalWalkFilter('l', { ...opts, temporal: rel.policy })}`
+      : sqlFragment` ${temporalSqlFragment(params => `AND NOT (${relationshipFilterSql('l', { ...rel.policy, ...opts }, params)})`)}`;
+  const linkType = page.linkType !== undefined ? sqlFragment` AND l.link_type = ${page.linkType}` : sqlFragment``;
+  const ft = page.fromType;
+  const fromType = !ft
+    ? sqlFragment``
+    : sqlFragment` AND (f.type = ${ft.type}${ft.type === 'untyped' ? sqlFragment` OR f.type IS NULL OR f.type = ''` : sqlFragment``}
+        OR EXISTS (SELECT 1 FROM unnest(${ft.aliasSources}::text[], ${ft.aliases}::text[]) AS k(s, t) WHERE k.s = f.source_id AND k.t = f.type))`;
+  // A paged read pinned to one source inside a grant (an identity member's
+  // read) keeps only that source's page, so a same-slug page elsewhere in the
+  // grant never takes the member's LIMIT rows.
+  const pinned = opts?.sourceIds?.length && opts.sourceId !== undefined
+    ? (near === 'from' ? sqlFragment` AND f.source_id = ${opts.sourceId}` : sqlFragment` AND t.source_id = ${opts.sourceId}`)
+    : sqlFragment``;
+  const after = page.afterId !== undefined ? sqlFragment` AND l.id > ${page.afterId}` : sqlFragment``;
+  const through = page.throughId !== undefined ? sqlFragment` AND l.id <= ${page.throughId}` : sqlFragment``;
+  return {
+    context,
+    id: sqlFragment`, l.id AS link_id`,
+    where: sqlFragment`${linkType}${fromType}${pinned}${after}${through}${relationship}`,
+    limit: page.limit !== undefined ? sqlFragment` LIMIT ${page.limit}` : sqlFragment``,
+  };
 }
 
 export async function addLink(
@@ -109,10 +180,67 @@ export async function addLink(
     if (!result?.from_exists) throw new PageMissingError('addLink', 'from', from, fromSrc);
     if (!result.to_exists) throw new PageMissingError('addLink', 'to', to, toSrc);
     if (isTemporalLinkType(linkType)) {
-      await refreshRelationships(exec, [{ from_page_id: Number(result.from_id), to_page_id: Number(result.to_id), link_type: linkType! }]);
+      await refreshRelationshipsSql(exec, [{ from_page_id: Number(result.from_id), to_page_id: Number(result.to_id), link_type: linkType! }]);
     }
   }
 
+
+/** One code path a markdown page cites (`src/core/sync.ts:42`), with the slug of its code page. */
+export interface CodeReference { codeSlug: string; path: string; line?: number }
+
+/**
+ * The doc↔impl edges for every code path one markdown page cites, in one
+ * statement (#6712 L6; the import paths wrote two savepointed addLink calls per
+ * reference). Each reference writes what the addLink pair wrote: page→code
+ * `documents` (context `cited at <path>:<line>`, or the path) and code→page
+ * `documented_by` (context the path), both `markdown` edges whose origin is the
+ * page, field `compiled_truth`. Endpoints resolve source-qualified in the
+ * page's source under FOR KEY SHARE in the same statement snapshot; an edge
+ * whose endpoint is missing is skipped alone (a code page not imported yet);
+ * an existing edge takes the new context and origin_field; a repeated edge
+ * keeps its last occurrence, as sequential upserts would. Returns the edges
+ * written (inserted or updated).
+ */
+export async function addCodeReferenceLinks(exec: Pick<SqlExecutor, 'executeRaw'>, slug: string, sourceId: string, refs: CodeReference[]): Promise<number> {
+  const edges = new Map<string, { from_slug: string; to_slug: string; link_type: string; context: string }>();
+  for (const ref of refs) {
+    for (const [from, to, linkType, context] of [
+      [slug, ref.codeSlug, 'documents', ref.line ? `cited at ${ref.path}:${ref.line}` : ref.path],
+      [ref.codeSlug, slug, 'documented_by', ref.path],
+    ] as const) {
+      const key = JSON.stringify([from, to, linkType]);
+      edges.delete(key);
+      edges.set(key, { from_slug: from, to_slug: to, link_type: linkType, context: sanitizeForJsonb(context) });
+    }
+  }
+  if (!edges.size) return 0;
+  const rows = [...edges.values()].map((edge, ord) => ({ ...edge, ord }));
+  const written = await executeRawJsonb<RelationshipKey>(exec,
+    `WITH v AS (
+       SELECT * FROM jsonb_to_recordset(($3::jsonb)->'rows') AS v(ord int, from_slug text, to_slug text, link_type text, context text)
+     ), endpoints AS (
+       SELECT p.id, p.slug FROM pages p
+       WHERE p.source_id = $1 AND p.slug IN (SELECT from_slug FROM v UNION SELECT to_slug FROM v)
+       ORDER BY p.id
+       FOR KEY SHARE
+     )
+     INSERT INTO links (from_page_id, to_page_id, link_type, context, link_source, origin_page_id, origin_field)
+     SELECT f.id, t.id, v.link_type, v.context, 'markdown', o.id, 'compiled_truth'
+     FROM v
+     JOIN endpoints f ON f.slug = v.from_slug
+     JOIN endpoints t ON t.slug = v.to_slug
+     LEFT JOIN endpoints o ON o.slug = $2::text
+     ORDER BY v.ord
+     ON CONFLICT (from_page_id, to_page_id, link_type, link_source, origin_page_id) DO UPDATE SET
+       context = EXCLUDED.context,
+       origin_field = EXCLUDED.origin_field
+     RETURNING from_page_id, to_page_id, link_type`,
+    [sourceId, slug],
+    [{ rows }],
+  );
+  await refreshRelationshipsSql(exec, written);
+  return written.length;
+}
 
 export async function addLinksBatch(exec: SqlExecutor, links: LinkBatchInput[]): Promise<number> {
     // #1861: pass the batch as one JSONB document via jsonb_to_recordset instead
@@ -265,30 +393,31 @@ export async function removeLink(
 
 
 export async function getLinks(exec: ScopedRead, slug: string, opts?: LinkReadScope): Promise<Link[]> {
-    const privacy = sqlFragment`${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterFragment('f')} AND ${privatePagesFilterFragment('t')} AND ${privateLinkOriginFilterFragment('l')}`) : sqlFragment``} ${aclPageFilter('f', opts, 'l')} ${aclPageFilter('t', opts)}`;
+    const privacy = sqlFragment`${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterForCaller('f')} AND ${privatePagesFilterForCaller('t')} AND ${privateLinkOriginFilterForCaller('l')}`) : sqlFragment``} ${aclPageFilter('f', opts, 'l')} ${aclPageFilter('t', opts)}`;
     const tSel = opts?.temporal ? TEMPORAL_LINK_SELECT_SQL : '';
     const tJoin = opts?.temporal ? temporalSqlFragment(params => temporalLinkJoinSql('l', opts, params)) : sqlFragment``;
     const finish = (rows: unknown[]) => finishTemporal(rows, opts);
+    const page = linkPageSql(opts, 'from');
       // #2200: federated grant scopes ALL THREE page endpoints — from, to, AND
-      // the origin (the page that authored the edge, surfaced as origin_slug).
-      // ACL-scoped reads reject an unreadable origin before returning its
-      // context, even when the display join would null out its slug.
+      // the origin (the page that authored the edge, surfaced as origin_slug):
+      // an edge whose origin is outside the grant or deleted is dropped with
+      // its context and origin_field. Remote MCP clients always land here.
       if (opts?.sourceIds && opts.sourceIds.length > 0) {
         const ids = opts.sourceIds;
-        const rows = (await exec.run(sqlFragment`
+        const rows = await runLinkRead(exec, opts, sqlFragment`
           SELECT f.id as from_page_id, f.slug as from_slug, f.source_id as from_source_id,
                  t.id as to_page_id, t.slug as to_slug, t.source_id as to_source_id,
-                 l.link_type, l.context, l.link_source,
+                 l.link_type, ${page.context}, l.link_source,
                  o.slug as origin_slug, o.source_id as origin_source_id,
-                 l.origin_field ${trustedSql(tSel)}
+                 l.origin_field ${trustedSql(tSel)}${page.id}
           FROM links l
           JOIN pages f ON f.id = l.from_page_id
           JOIN pages t ON t.id = l.to_page_id
-          LEFT JOIN pages o ON o.id = l.origin_page_id AND o.source_id = ANY(${ids}::text[]) ${tJoin}
+          LEFT JOIN pages o ON o.id = l.origin_page_id ${tJoin}
           WHERE ${opts?.pageId !== undefined ? sqlFragment`f.id = ${opts.pageId}` : sqlFragment`f.slug = ${slug}`} AND f.source_id = ANY(${ids}::text[]) AND t.source_id = ANY(${ids}::text[])
-            AND f.deleted_at IS NULL AND t.deleted_at IS NULL ${privacy}
-          ORDER BY l.id
-        `)).rows;
+            AND ${liveLinkEndpoints} ${liveOriginFilter('l', { sourceIds: ids })} ${privacy}${page.where}
+          ORDER BY l.id${page.limit}
+        `);
         return finish(rows);
       }
       // v0.31.8 (D16) + #2200: the federated arm above is the first branch; the
@@ -296,102 +425,104 @@ export async function getLinks(exec: ScopedRead, slug: string, opts?: LinkReadSc
       // source filter (cross-source view for internal callers). With
       // opts.sourceId, scope the from-page lookup.
       // #3754: all three arms filter soft-deleted endpoints (f/t deleted_at IS
-      // NULL) so links to/from soft-deleted pages stop voting in the graph,
-      // matching orphans/get/list/search visibility.
+      // NULL) and soft-deleted origins so links to/from or authored by
+      // soft-deleted pages stop voting in the graph, matching
+      // orphans/get/list/search visibility.
       if (opts?.sourceId) {
-        const rows = (await exec.run(sqlFragment`
+        const rows = await runLinkRead(exec, opts, sqlFragment`
           SELECT f.id as from_page_id, f.slug as from_slug, f.source_id as from_source_id,
                  t.id as to_page_id, t.slug as to_slug, t.source_id as to_source_id,
-                 l.link_type, l.context, l.link_source,
+                 l.link_type, ${page.context}, l.link_source,
                  o.slug as origin_slug, o.source_id as origin_source_id,
-                 l.origin_field ${trustedSql(tSel)}
+                 l.origin_field ${trustedSql(tSel)}${page.id}
           FROM links l
           JOIN pages f ON f.id = l.from_page_id
           JOIN pages t ON t.id = l.to_page_id
           LEFT JOIN pages o ON o.id = l.origin_page_id ${tJoin}
           WHERE ${opts?.pageId !== undefined ? sqlFragment`f.id = ${opts.pageId}` : sqlFragment`f.slug = ${slug}`} AND f.source_id = ${opts.sourceId}
-            AND f.deleted_at IS NULL AND t.deleted_at IS NULL ${privacy}
-          ORDER BY l.id
-        `)).rows;
+            AND ${liveLinkEndpoints} ${liveOriginFilter('l')} ${privacy}${page.where}
+          ORDER BY l.id${page.limit}
+        `);
         return finish(rows);
       }
-      const rows = (await exec.run(sqlFragment`
+      const rows = await runLinkRead(exec, opts, sqlFragment`
         SELECT f.id as from_page_id, f.slug as from_slug, f.source_id as from_source_id,
                t.id as to_page_id, t.slug as to_slug, t.source_id as to_source_id,
-               l.link_type, l.context, l.link_source,
+               l.link_type, ${page.context}, l.link_source,
                o.slug as origin_slug, o.source_id as origin_source_id,
-               l.origin_field ${trustedSql(tSel)}
+               l.origin_field ${trustedSql(tSel)}${page.id}
         FROM links l
         JOIN pages f ON f.id = l.from_page_id
         JOIN pages t ON t.id = l.to_page_id
         LEFT JOIN pages o ON o.id = l.origin_page_id ${tJoin}
-        WHERE f.slug = ${slug}
-          AND f.deleted_at IS NULL AND t.deleted_at IS NULL ${privacy}
-        ORDER BY l.id
-      `)).rows;
+        WHERE ${opts?.pageId !== undefined ? sqlFragment`f.id = ${opts.pageId}` : sqlFragment`f.slug = ${slug}`}
+          AND ${liveLinkEndpoints} ${liveOriginFilter('l')} ${privacy}${page.where}
+        ORDER BY l.id${page.limit}
+      `);
       return finish(rows);
   }
 
 
 export async function getBacklinks(exec: ScopedRead, slug: string, opts?: LinkReadScope): Promise<Link[]> {
-    const privacy = sqlFragment`${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterFragment('f')} AND ${privatePagesFilterFragment('t')} AND ${privateLinkOriginFilterFragment('l')}`) : sqlFragment``} ${aclPageFilter('f', opts, 'l')} ${aclPageFilter('t', opts)}`;
+    const privacy = sqlFragment`${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterForCaller('f')} AND ${privatePagesFilterForCaller('t')} AND ${privateLinkOriginFilterForCaller('l')}`) : sqlFragment``} ${aclPageFilter('f', opts, 'l')} ${aclPageFilter('t', opts)}`;
     const tSel = opts?.temporal ? TEMPORAL_LINK_SELECT_SQL : '';
     const tJoin = opts?.temporal ? temporalSqlFragment(params => temporalLinkJoinSql('l', opts, params)) : sqlFragment``;
     const finish = (rows: unknown[]) => finishTemporal(rows, opts);
+    const page = linkPageSql(opts, 'to');
       // #2200: federated grant scopes all three endpoints (mirrors getLinks) —
       // the referrer (from), the queried page (to), AND the origin — so neither
       // a foreign referrer nor a foreign origin slug is disclosed to the caller.
       if (opts?.sourceIds && opts.sourceIds.length > 0) {
         const ids = opts.sourceIds;
-        const rows = (await exec.run(sqlFragment`
+        const rows = await runLinkRead(exec, opts, sqlFragment`
           SELECT f.id as from_page_id, f.slug as from_slug, f.source_id as from_source_id,
                  t.id as to_page_id, t.slug as to_slug, t.source_id as to_source_id,
-                 l.link_type, l.context, l.link_source,
+                 l.link_type, ${page.context}, l.link_source,
                  o.slug as origin_slug, o.source_id as origin_source_id,
-                 l.origin_field ${trustedSql(tSel)}
+                 l.origin_field ${trustedSql(tSel)}${page.id}
           FROM links l
           JOIN pages f ON f.id = l.from_page_id
           JOIN pages t ON t.id = l.to_page_id
-          LEFT JOIN pages o ON o.id = l.origin_page_id AND o.source_id = ANY(${ids}::text[]) ${tJoin}
+          LEFT JOIN pages o ON o.id = l.origin_page_id ${tJoin}
           WHERE ${opts?.pageId !== undefined ? sqlFragment`t.id = ${opts.pageId}` : sqlFragment`t.slug = ${slug}`} AND t.source_id = ANY(${ids}::text[]) AND f.source_id = ANY(${ids}::text[])
-            AND f.deleted_at IS NULL AND t.deleted_at IS NULL ${privacy}
-          ORDER BY l.id
-        `)).rows;
+            AND ${liveLinkEndpoints} ${liveOriginFilter('l', { sourceIds: ids })} ${privacy}${page.where}
+          ORDER BY l.id${page.limit}
+        `);
         return finish(rows);
       }
       // v0.31.8 (D16) + #2200: federated arm above is first; two below mirror getLinks
       // (incl. the #3754 soft-delete endpoint filter on all three arms).
       if (opts?.sourceId) {
-        const rows = (await exec.run(sqlFragment`
+        const rows = await runLinkRead(exec, opts, sqlFragment`
           SELECT f.id as from_page_id, f.slug as from_slug, f.source_id as from_source_id,
                  t.id as to_page_id, t.slug as to_slug, t.source_id as to_source_id,
-                 l.link_type, l.context, l.link_source,
+                 l.link_type, ${page.context}, l.link_source,
                  o.slug as origin_slug, o.source_id as origin_source_id,
-                 l.origin_field ${trustedSql(tSel)}
+                 l.origin_field ${trustedSql(tSel)}${page.id}
           FROM links l
           JOIN pages f ON f.id = l.from_page_id
           JOIN pages t ON t.id = l.to_page_id
           LEFT JOIN pages o ON o.id = l.origin_page_id ${tJoin}
           WHERE ${opts?.pageId !== undefined ? sqlFragment`t.id = ${opts.pageId}` : sqlFragment`t.slug = ${slug}`} AND t.source_id = ${opts.sourceId}
-            AND f.deleted_at IS NULL AND t.deleted_at IS NULL ${privacy}
-          ORDER BY l.id
-        `)).rows;
+            AND ${liveLinkEndpoints} ${liveOriginFilter('l')} ${privacy}${page.where}
+          ORDER BY l.id${page.limit}
+        `);
         return finish(rows);
       }
-      const rows = (await exec.run(sqlFragment`
+      const rows = await runLinkRead(exec, opts, sqlFragment`
         SELECT f.id as from_page_id, f.slug as from_slug, f.source_id as from_source_id,
                t.id as to_page_id, t.slug as to_slug, t.source_id as to_source_id,
-               l.link_type, l.context, l.link_source,
+               l.link_type, ${page.context}, l.link_source,
                o.slug as origin_slug, o.source_id as origin_source_id,
-               l.origin_field ${trustedSql(tSel)}
+               l.origin_field ${trustedSql(tSel)}${page.id}
         FROM links l
         JOIN pages f ON f.id = l.from_page_id
         JOIN pages t ON t.id = l.to_page_id
         LEFT JOIN pages o ON o.id = l.origin_page_id ${tJoin}
-        WHERE t.slug = ${slug}
-          AND f.deleted_at IS NULL AND t.deleted_at IS NULL ${privacy}
-        ORDER BY l.id
-      `)).rows;
+        WHERE ${opts?.pageId !== undefined ? sqlFragment`t.id = ${opts.pageId}` : sqlFragment`t.slug = ${slug}`}
+          AND ${liveLinkEndpoints} ${liveOriginFilter('l')} ${privacy}${page.where}
+        ORDER BY l.id${page.limit}
+      `);
       return finish(rows);
   }
 
@@ -400,22 +531,29 @@ export async function listLinkSources(
   exec: ScopedRead,
   opts?: PageReadScope,
 ): Promise<{ link_source: string | null; count: number }[]> {
-  // Trusted local source-only calls retain their historical FROM-page scope.
-  // Reader policies authorize every contributing endpoint and independent origin
-  // before grouping: even a provenance label or count can disclose hidden data.
+  // v114 (#1941): distinct provenances + counts for `gbrain link-sources`.
+  // A scoped read counts an edge only when its from page, its to page and
+  // its origin page (when it has one, and it is live) are all in scope.
+  // Reader policies (ACL, privacy, trust) authorize every contributing endpoint and
+  // the origin before grouping: even a provenance label or count can disclose hidden data.
+  // Federated {sourceIds} takes precedence over scalar {sourceId}; neither = unscoped.
   const filtered = opts?.aclSubjectIds !== undefined || opts?.excludePrivate || opts?.minTrust || opts?.suppressFlagged;
-  const policy = filtered ? temporalSqlFragment(params => `WHERE
-    ${pageReadFilter('f', opts, params, true)} AND ${pageReadFilter('t', opts, params, true)}
-    AND (l.origin_page_id IS NULL OR EXISTS (SELECT 1 FROM pages o
-      WHERE o.id = l.origin_page_id AND ${pageReadFilter('o', opts, params, true)}))`)
-    : opts?.sourceIds?.length ? sqlFragment`WHERE f.source_id = ANY(${opts.sourceIds}::text[])`
-      : opts?.sourceId ? sqlFragment`WHERE f.source_id = ${opts.sourceId}` : sqlFragment``;
+  const condition = filtered
+    ? temporalSqlFragment(params => `WHERE
+      ${pageReadFilter('f', opts, params, true)} AND ${pageReadFilter('t', opts, params, true)}
+      AND (l.origin_page_id IS NULL OR EXISTS (SELECT 1 FROM pages o
+        WHERE o.id = l.origin_page_id AND ${pageReadFilter('o', opts, params, true)}))`)
+    : opts?.sourceIds && opts.sourceIds.length > 0
+      ? sqlFragment`WHERE f.source_id = ANY(${opts.sourceIds}::text[]) AND t.source_id = ANY(${opts.sourceIds}::text[]) ${liveOriginFilter('l', opts)}`
+      : opts?.sourceId
+        ? sqlFragment`WHERE f.source_id = ${opts.sourceId} AND t.source_id = ${opts.sourceId} ${liveOriginFilter('l', opts)}`
+        : sqlFragment``;
   const rows = (await exec.run(sqlFragment`
     SELECT l.link_source, COUNT(*)::int AS count
     FROM links l
     JOIN pages f ON f.id = l.from_page_id
     JOIN pages t ON t.id = l.to_page_id
-    ${policy}
+    ${condition}
     GROUP BY l.link_source
     ORDER BY count DESC, l.link_source ASC NULLS LAST
   `)).rows;
@@ -425,6 +563,7 @@ export async function listLinkSources(
 
 export async function findOrphanPages(exec: LegacyUnscopedRead, opts?: PageReadScope & {
     mode?: 'inbound' | 'islanded';
+    scopeInbound?: boolean;
   }): Promise<Array<{ slug: string; title: string; domain: string | null; type?: string | null; quarantined?: boolean; source_id?: string }>> {
     // Soft-delete filter on BOTH sides:
     //   - candidate: p.deleted_at IS NULL — soft-deleted pages aren't orphan candidates
@@ -433,12 +572,13 @@ export async function findOrphanPages(exec: LegacyUnscopedRead, opts?: PageReadS
     // because a soft-deleted page links to it. v0.26.5 invariant; codex C11.
     //
     // v0.41.29.0: scope ONLY the candidate side (`p.source_id`) when opts.sourceId
-    // is set. The inbound-link NOT EXISTS deliberately counts links from ANY source:
-    // a page in source X linked FROM source Y is reachable, so NOT an orphan of X.
-    // Remote readers additionally require readable endpoints and evidence; hidden
-    // links must not change orphan membership or disclose restricted topology.
-    // Do NOT add `src.source_id = p.source_id` here — that would be the stricter
-    // intra-source-only definition we deliberately reject.
+    // is set. The inbound-link NOT EXISTS deliberately counts links from ANY source
+    // for the local operator: a page in source X linked FROM source Y is reachable,
+    // so NOT an orphan of X. Do NOT add `src.source_id = p.source_id` here — that
+    // would be the stricter intra-source-only definition we deliberately reject.
+    // `scopeInbound` (remote callers) counts only links whose other endpoint and live origin are inside the same scope.
+    // ACL readers additionally require readable endpoints and origins: hidden links
+    // must not change orphan membership or disclose restricted topology.
     const sourceFilter =
       opts?.sourceIds && opts.sourceIds.length > 0
         ? sqlFragment`AND p.source_id = ANY(${opts.sourceIds}::text[])`
@@ -449,6 +589,9 @@ export async function findOrphanPages(exec: LegacyUnscopedRead, opts?: PageReadS
     // orphan_pages (no live inbound AND no live outbound; outbound counts
     // only when its TARGET page is live, per gbrain#4153 endpoint liveness).
     // mode 'inbound' preserves the legacy no-inbound-only view.
+    const origin = opts?.scopeInbound
+      ? liveOriginFilter('l', opts)
+      : sqlFragment`AND NOT EXISTS (SELECT 1 FROM pages lo WHERE lo.id = l.origin_page_id AND NOT ${trustedSql(rederiveHiddenSql('pages', 'lo'))})`;
     const outboundFilter =
       (opts?.mode ?? 'islanded') === 'islanded'
         ? sqlFragment`AND NOT EXISTS (
@@ -456,7 +599,7 @@ export async function findOrphanPages(exec: LegacyUnscopedRead, opts?: PageReadS
             FROM links l
             JOIN pages tgt ON tgt.id = l.to_page_id
             WHERE l.from_page_id = p.id
-              AND tgt.deleted_at IS NULL ${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterFragment('tgt')} AND ${privateLinkOriginFilterFragment('l')}`) : sqlFragment``} ${aclPageFilter('tgt', opts, 'l')}
+              AND tgt.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'tgt'))} ${opts?.scopeInbound ? sourceScope('tgt', opts) : sqlFragment``} ${origin} ${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterForCaller('tgt')} AND ${privateLinkOriginFilterForCaller('l')}`) : sqlFragment``} ${aclPageFilter('tgt', opts, 'l')}
           )`
         : sqlFragment``;
     const rows = (await exec.run(sqlFragment`
@@ -468,14 +611,14 @@ export async function findOrphanPages(exec: LegacyUnscopedRead, opts?: PageReadS
         (NOT ${trustedSql(QUARANTINE_FILTER_FRAGMENT)}) AS quarantined,
         p.source_id
       FROM pages p
-      WHERE p.deleted_at IS NULL ${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterFragment('p')}`) : sqlFragment``} ${aclPageFilter('p', opts)}
+      WHERE p.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'p'))} ${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterForCaller('p')}`) : sqlFragment``} ${aclPageFilter('p', opts)}
         ${sourceFilter}
         AND NOT EXISTS (
           SELECT 1
           FROM links l
           JOIN pages src ON src.id = l.from_page_id
           WHERE l.to_page_id = p.id
-            AND src.deleted_at IS NULL ${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterFragment('src')} AND ${privateLinkOriginFilterFragment('l')}`) : sqlFragment``} ${aclPageFilter('src', opts, 'l')}
+            AND src.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'src'))} ${opts?.scopeInbound ? sourceScope('src', opts) : sqlFragment``} ${origin} ${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterForCaller('src')} AND ${privateLinkOriginFilterForCaller('l')}`) : sqlFragment``} ${aclPageFilter('src', opts, 'l')}
         )
         ${outboundFilter}
       ORDER BY p.slug
@@ -484,6 +627,73 @@ export async function findOrphanPages(exec: LegacyUnscopedRead, opts?: PageReadS
   }
 
 
+/**
+ * Breadth-first walk shared by `traverseGraph` and `traversePathsDetailed`.
+ *
+ * Each recursive row is one whole BFS layer: its depth, its frontier and every
+ * page visited so far. A layer expands the frontier through one indexed
+ * `links` join with the caller's per-step filters (soft delete, privacy,
+ * source scope, link type, temporal policy), drops already-visited pages with a
+ * hash anti-join, and keeps at most `layerCap` new pages and never more than
+ * TRAVERSE_WALK_ROW_CAP + 1 visited pages in total, in (slug, id) order. Every
+ * page therefore appears once, at its shortest distance from the seed, and the
+ * work is bounded by the pages and edges touched instead of by the number of
+ * simple paths (the old per-path CTE took 22 s on a 12-page clique at depth 5).
+ *
+ * Emits two CTEs: `bfs` and `walk(id, depth, pos)`, where `pos` is the page's
+ * position in visit order. A walk with more than TRAVERSE_WALK_ROW_CAP rows was
+ * truncated; callers keep `pos <= TRAVERSE_WALK_ROW_CAP`.
+ */
+function bfsWalkCtes(w: {
+  seed: SqlFragment;
+  maxLayer: number;
+  direction: 'in' | 'out' | 'both';
+  step: SqlFragment;
+  layerCap?: number;
+}) {
+  const out = sqlFragment`SELECT p2.id, p2.slug FROM unnest(bfs.frontier) f(id)
+          JOIN links l ON l.from_page_id = f.id
+          JOIN pages p2 ON p2.id = l.to_page_id
+          WHERE ${w.step}`;
+  const into = sqlFragment`SELECT p2.id, p2.slug FROM unnest(bfs.frontier) f(id)
+          JOIN links l ON l.to_page_id = f.id
+          JOIN pages p2 ON p2.id = l.from_page_id
+          WHERE ${w.step}`;
+  const neighbours = w.direction === 'out' ? out : w.direction === 'in' ? into : sqlFragment`${out} UNION ALL ${into}`;
+  const budget = sqlFragment`greatest(0, ${TRAVERSE_WALK_ROW_CAP + 1}::int - cardinality(bfs.visited))`;
+  const limit = w.layerCap !== undefined && w.layerCap > 0 ? sqlFragment`least(${w.layerCap}::int, ${budget})` : budget;
+  return sqlFragment`bfs(depth, frontier, visited) AS (
+        SELECT 0, array_agg(p.id ORDER BY p.slug, p.id), array_agg(p.id ORDER BY p.slug, p.id)
+        FROM pages p WHERE ${w.seed}
+        HAVING count(*) > 0
+        UNION ALL
+        SELECT bfs.depth + 1, n.next, bfs.visited || n.next
+        FROM bfs CROSS JOIN LATERAL (
+          SELECT array_agg(c.id ORDER BY c.slug, c.id) AS next
+          FROM (
+            SELECT DISTINCT nb.id, nb.slug FROM (${neighbours}) nb
+            WHERE NOT EXISTS (SELECT 1 FROM unnest(bfs.visited) v(id) WHERE v.id = nb.id)
+            ORDER BY nb.slug, nb.id
+            LIMIT ${limit}
+          ) c
+        ) n
+        WHERE bfs.depth < ${w.maxLayer}::int AND n.next IS NOT NULL
+      ),
+      walk AS (
+        SELECT u.id, b.depth, row_number() OVER (ORDER BY b.depth, u.ord) AS pos
+        FROM bfs b CROSS JOIN LATERAL unnest(b.frontier) WITH ORDINALITY u(id, ord)
+      )`;
+}
+
+const SCOPED_SOURCE_COLUMNS = { src: 'src.source_id', tgt: 'tgt.source_id', p: 'p.source_id', p2: 'p2.source_id', p3: 'p3.source_id', pf: 'pf.source_id', pt: 'pt.source_id' } as const;
+
+function sourceScope(alias: keyof typeof SCOPED_SOURCE_COLUMNS, opts?: { sourceId?: string; sourceIds?: string[] }) {
+  const column = trustedSql(SCOPED_SOURCE_COLUMNS[alias]);
+  if (opts?.sourceIds && opts.sourceIds.length > 0) return sqlFragment`AND ${column} = ANY(${opts.sourceIds}::text[])`;
+  if (opts?.sourceId) return sqlFragment`AND ${column} = ${opts.sourceId}`;
+  return sqlFragment``;
+}
+
 export async function traverseGraph(
   exec: LegacyUnscopedRead,
     slug: string,
@@ -491,92 +701,39 @@ export async function traverseGraph(
     opts?: TraverseGraphOpts,
   ): Promise<GraphNode[]> {
     const privacy = (page: AclPageAlias, link?: AclLinkAlias) => sqlFragment`${opts?.excludePrivate
-      ? trustedSql(`AND ${privatePagesFilterFragment(page)}${link ? ` AND ${privateLinkOriginFilterFragment(link)}` : ''}`) : sqlFragment``} ${aclPageFilter(page, opts, link)}`;
-    // v0.34.1 (#861 — P0 leak seal): scope visited nodes to the caller's
-    // source(s). Without this, the walk follows edges into pages from
-    // foreign sources, leaking topology + page metadata. The filter
-    // applies at BOTH the seed (root must be in scope) AND the recursive
-    // step (every visited neighbor must be in scope). The aggregation
-    // subquery also filters so the per-node `links` array only includes
-    // edges to in-scope pages.
-    const useSourceIds = opts?.sourceIds && opts.sourceIds.length > 0;
-    const seedScope = useSourceIds
-      ? sqlFragment`AND p.source_id = ANY(${opts!.sourceIds!}::text[])`
-      : opts?.sourceId
-        ? sqlFragment`AND p.source_id = ${opts.sourceId}`
-        : sqlFragment``;
-    const stepScope = useSourceIds
-      ? sqlFragment`AND p2.source_id = ANY(${opts!.sourceIds!}::text[])`
-      : opts?.sourceId
-        ? sqlFragment`AND p2.source_id = ${opts.sourceId}`
-        : sqlFragment``;
-    const aggScope = useSourceIds
-      ? sqlFragment`AND p3.source_id = ANY(${opts!.sourceIds!}::text[])`
-      : opts?.sourceId
-        ? sqlFragment`AND p3.source_id = ${opts.sourceId}`
-        : sqlFragment``;
-    // T8 (v0.36+): frontier cap. When set, the recursive term applies a
-    // parenthesized LIMIT N with ORDER BY (slug, id) for stable selection.
-    // Postgres' parenthesized-LIMIT inside a recursive term caps per
-    // ITERATION, which maps approximately to per-BFS-LAYER (the mapping is
-    // exact when fanout is bounded; for hub-fanout graphs the cap fires
-    // early). Post-query, count rows per depth — if any depth == cap, fire
-    // the truncation callback.
-    const cap = opts?.frontierCap;
-    const recursiveStep = cap !== undefined && cap > 0
-      ? sqlFragment`(SELECT p2.id, p2.slug, p2.source_id, p2.title, p2.type, g.depth + 1, g.visited || p2.id
-             FROM graph g
-             JOIN links l ON l.from_page_id = g.id
-             JOIN pages p2 ON p2.id = l.to_page_id
-             WHERE g.depth < ${depth}
-               AND NOT (p2.id = ANY(g.visited))
-               AND p2.deleted_at IS NULL ${privacy('p2', 'l')}
-               ${stepScope} ${temporalWalkFilter('l', opts)}
-             ORDER BY p2.slug ASC, p2.id ASC
-             LIMIT ${cap})`
-      : sqlFragment`SELECT p2.id, p2.slug, p2.source_id, p2.title, p2.type, g.depth + 1, g.visited || p2.id
-            FROM graph g
-            JOIN links l ON l.from_page_id = g.id
-            JOIN pages p2 ON p2.id = l.to_page_id
-            WHERE g.depth < ${depth}
-              AND NOT (p2.id = ANY(g.visited))
-              AND p2.deleted_at IS NULL ${privacy('p2', 'l')}
-              ${stepScope} ${temporalWalkFilter('l', opts)}`;
-    // Cycle prevention: visited array tracks page IDs already in the path.
+      ? trustedSql(`AND ${privatePagesFilterForCaller(page)}${link ? ` AND ${privateLinkOriginFilterForCaller(link)}` : ''}`) : sqlFragment``} ${aclPageFilter(page, opts, link)}`;
+    // v0.34.1 (#861 — P0 leak seal): visited pages are scoped to the caller's
+    // source(s) at the seed and at every step, and the per-node `links`
+    // aggregation only includes edges to in-scope pages.
+    // T8 (v0.36+): `frontierCap` bounds the new pages each BFS layer adds,
+    // chosen in (slug, id) order.
     const rows = (await exec.run(sqlFragment`
-      WITH RECURSIVE graph AS (
-        SELECT p.id, p.slug, p.source_id, p.title, p.type, 0 as depth, ARRAY[p.id] as visited
-        FROM pages p WHERE ${opts?.pageId !== undefined ? sqlFragment`p.id = ${opts.pageId}` : sqlFragment`p.slug = ${slug}`} AND p.deleted_at IS NULL ${privacy('p')} ${seedScope}
-
-        UNION ALL
-
-        ${recursiveStep}
-      )
-      SELECT DISTINCT g.id, g.slug, g.source_id, g.title, g.type, g.depth,
+      WITH RECURSIVE ${bfsWalkCtes({
+        seed: sqlFragment`${opts?.pageId !== undefined ? sqlFragment`p.id = ${opts.pageId}` : sqlFragment`p.slug = ${slug}`} AND p.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'p'))} ${privacy('p')} ${sourceScope('p', opts)}`,
+        maxLayer: depth,
+        direction: 'out',
+        step: sqlFragment`p2.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'p2'))} ${privacy('p2', 'l')} ${sourceScope('p2', opts)} ${liveOriginFilter('l', opts)} ${temporalWalkFilter('l', opts)}`,
+        layerCap: opts?.frontierCap,
+      })}
+      SELECT g.id, g.slug, g.source_id, g.title, g.type, g.depth,
         coalesce(
           -- jsonb_agg(DISTINCT ...) collapses duplicate (to_slug, link_type)
           -- edges that originate from different provenance (markdown body
           -- vs frontmatter vs auto-extracted). The underlying links table
           -- preserves every row with its origin_page_id / link_source —
           -- the dedup is presentation-only for the legacy traverseGraph
-          -- aggregation. traversePaths has its own in-memory dedup at a
-          -- different layer. See plan Bug 6/10.
+          -- aggregation. See plan Bug 6/10.
           (SELECT jsonb_agg(DISTINCT jsonb_build_object('to_slug', p3.slug, 'to_source_id', p3.source_id, 'to_page_id', p3.id, 'to', jsonb_build_object('source_id', p3.source_id, 'page_id', p3.id, 'slug', p3.slug), 'link_type', l2.link_type))
            FROM links l2
            JOIN pages p3 ON p3.id = l2.to_page_id
-           WHERE l2.from_page_id = g.id AND p3.deleted_at IS NULL ${privacy('p3', 'l2')} ${aggScope} ${temporalWalkFilter('l2', opts)}),
+           WHERE l2.from_page_id = g.id AND p3.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'p3'))} ${privacy('p3', 'l2')} ${sourceScope('p3', opts)} ${liveOriginFilter('l2', opts)} ${temporalWalkFilter('l2', opts)}),
           '[]'::jsonb
         ) as links
-      FROM (SELECT DISTINCT id, slug, source_id, title, type, depth
-            FROM (SELECT id, slug, source_id, title, type, depth FROM graph LIMIT ${TRAVERSE_WALK_ROW_CAP}) capped) g
+      FROM (SELECT p.id, p.slug, p.source_id, p.title, p.type, w.depth
+            FROM walk w JOIN pages p ON p.id = w.id
+            WHERE w.pos <= ${TRAVERSE_WALK_ROW_CAP}::int) g
       ORDER BY g.depth, g.slug, g.source_id
     `)).rows;
-
-    // T8 truncation-detection callback was designed here but the v1 algorithm
-    // had both false-positive (organic count == cap) and false-negative
-    // (LIMIT-before-DISTINCT in diamond graphs) cases caught by adversarial
-    // review. Stripped pending the dedupe-then-cap SQL rewrite + real Postgres
-    // parity coverage. See TODOS.md → "T8 truncation signal".
 
     return rows.map((r: Record<string, unknown>) => ({
       page_id: Number(r.id),
@@ -585,7 +742,7 @@ export async function traverseGraph(
       source_id: r.source_id as string,
       title: r.title as string,
       type: r.type as string,
-      depth: r.depth as number,
+      depth: Number(r.depth),
       links: (typeof r.links === 'string' ? JSON.parse(r.links) : r.links) as GraphNode['links'],
     }));
   }
@@ -597,150 +754,85 @@ export async function traversePathsDetailed(
     opts?: LinkReadScope & { depth?: number; linkType?: string; direction?: 'in' | 'out' | 'both' },
   ): Promise<{ paths: GraphPath[]; truncated: boolean }> {
     const privacy = (page: AclPageAlias, link?: AclLinkAlias) => sqlFragment`${opts?.excludePrivate
-      ? trustedSql(`AND ${privatePagesFilterFragment(page)}${link ? ` AND ${privateLinkOriginFilterFragment(link)}` : ''}`) : sqlFragment``} ${aclPageFilter(page, opts, link)}`;
+      ? trustedSql(`AND ${privatePagesFilterForCaller(page)}${link ? ` AND ${privateLinkOriginFilterForCaller(link)}` : ''}`) : sqlFragment``} ${aclPageFilter(page, opts, link)}`;
     const depth = opts?.depth ?? 5;
     const direction = opts?.direction ?? 'out';
     const linkType = opts?.linkType ?? null;
-    const linkTypeMatches = linkType !== null;
-    // v0.34.1 (#861 — P0 leak seal): source-scope filter fragments. Applied
-    // at seed (root must be in scope) AND at every recursive step (neighbor
-    // must be in scope) AND in the SELECT join (final edges respect scope).
-    // The 'both' branch needs filters on BOTH endpoint joins.
-    const useSourceIds = opts?.sourceIds && opts.sourceIds.length > 0;
-    const seedScope = useSourceIds
-      ? sqlFragment`AND p.source_id = ANY(${opts!.sourceIds!}::text[])`
-      : opts?.sourceId
-        ? sqlFragment`AND p.source_id = ${opts.sourceId}`
-        : sqlFragment``;
-    const stepScope = useSourceIds
-      ? sqlFragment`AND p2.source_id = ANY(${opts!.sourceIds!}::text[])`
-      : opts?.sourceId
-        ? sqlFragment`AND p2.source_id = ${opts.sourceId}`
-        : sqlFragment``;
-    // For the 'both' direction's final SELECT, both endpoint joins (pf, pt)
-    // get scope filters so edges crossing into a foreign source are dropped.
-    const pfScope = useSourceIds
-      ? sqlFragment`AND pf.source_id = ANY(${opts!.sourceIds!}::text[])`
-      : opts?.sourceId
-        ? sqlFragment`AND pf.source_id = ${opts.sourceId}`
-        : sqlFragment``;
-    const ptScope = useSourceIds
-      ? sqlFragment`AND pt.source_id = ANY(${opts!.sourceIds!}::text[])`
-      : opts?.sourceId
-        ? sqlFragment`AND pt.source_id = ${opts.sourceId}`
-        : sqlFragment``;
-
-    // #3754: soft-deleted pages are excluded at seed, every recursive step, and
-    // the final SELECT joins — a deleted page neither anchors, relays, nor
-    // terminates a path (mirrors pglite-engine.traversePaths).
-    let rows;
-    if (direction === 'out') {
-      rows = (await exec.run(sqlFragment`
-        WITH RECURSIVE walk AS (
-          SELECT p.id, p.slug, p.source_id, 0::int as depth, ARRAY[p.id] as visited
-          FROM pages p WHERE ${opts?.pageId !== undefined ? sqlFragment`p.id = ${opts.pageId}` : sqlFragment`p.slug = ${slug}`} AND p.deleted_at IS NULL ${privacy('p')} ${seedScope}
-          UNION ALL
-          SELECT p2.id, p2.slug, p2.source_id, w.depth + 1, w.visited || p2.id
-          FROM walk w
-          JOIN links l ON l.from_page_id = w.id
-          JOIN pages p2 ON p2.id = l.to_page_id
-          WHERE w.depth + 1 < ${depth}
-            AND NOT (p2.id = ANY(w.visited))
-            AND p2.deleted_at IS NULL ${privacy('p2', 'l')}
-            AND (${!linkTypeMatches} OR l.link_type = ${linkType ?? ''}) ${temporalWalkFilter('l', opts)}
-            ${stepScope}
-        ),
-        capped AS (SELECT id, slug, source_id, depth FROM walk LIMIT ${TRAVERSE_WALK_ROW_CAP + 1}),
-        nodes AS (SELECT DISTINCT id, slug, source_id, depth FROM capped)
-        SELECT (SELECT count(*) FROM capped) > ${TRAVERSE_WALK_ROW_CAP} AS walk_truncated,
-               w.id as from_id, w.slug as from_slug, w.source_id as from_source_id,
+    const linkTypeFilter = linkType !== null ? sqlFragment`AND l.link_type = ${linkType}` : sqlFragment``;
+    // v0.34.1 (#861 — P0 leak seal) and #3754: source scope, soft delete,
+    // privacy, link type and temporal policy apply at the seed, at every BFS
+    // step and on both endpoints of every returned edge, so an out-of-scope,
+    // private or deleted page neither anchors, relays nor terminates a path;
+    // an edge whose origin page is deleted or out of scope is not walked.
+    // The walk visits pages at depth < `depth`; each qualifying edge is
+    // returned once, at one past the depth of its shallower visited endpoint
+    // on the walked side ('both' counts either endpoint).
+    const walk = bfsWalkCtes({
+      seed: sqlFragment`${opts?.pageId !== undefined ? sqlFragment`p.id = ${opts.pageId}` : sqlFragment`p.slug = ${slug}`} AND p.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'p'))} ${privacy('p')} ${sourceScope('p', opts)}`,
+      maxLayer: depth - 1,
+      direction,
+      step: sqlFragment`p2.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'p2'))} ${privacy('p2', 'l')} ${linkTypeFilter} ${temporalWalkFilter('l', opts)} ${sourceScope('p2', opts)} ${liveOriginFilter('l', opts)}`,
+    });
+    const visited = sqlFragment`nodes AS (SELECT p.id, p.slug, p.source_id, w.depth FROM walk w JOIN pages p ON p.id = w.id WHERE w.pos <= ${TRAVERSE_WALK_ROW_CAP}::int)`;
+    const walkTruncated = sqlFragment`(SELECT count(*) FROM walk) > ${TRAVERSE_WALK_ROW_CAP}::int AS walk_truncated`;
+    const edges = direction === 'out'
+      ? sqlFragment`w.id as from_id, w.slug as from_slug, w.source_id as from_source_id,
                p2.id as to_id, p2.slug as to_slug, p2.source_id as to_source_id,
                l.link_type, l.context, w.depth + 1 as depth
         FROM nodes w
         JOIN links l ON l.from_page_id = w.id
         JOIN pages p2 ON p2.id = l.to_page_id
         WHERE w.depth < ${depth}
-          AND p2.deleted_at IS NULL ${privacy('p2', 'l')}
-          AND (${!linkTypeMatches} OR l.link_type = ${linkType ?? ''}) ${temporalWalkFilter('l', opts)}
-          ${stepScope}
-        ORDER BY depth, from_slug, to_slug, from_source_id, to_source_id
-        LIMIT ${TRAVERSE_PATH_ROW_CAP + 1}
-      `)).rows;
-    } else if (direction === 'in') {
-      rows = (await exec.run(sqlFragment`
-        WITH RECURSIVE walk AS (
-          SELECT p.id, p.slug, p.source_id, 0::int as depth, ARRAY[p.id] as visited
-          FROM pages p WHERE ${opts?.pageId !== undefined ? sqlFragment`p.id = ${opts.pageId}` : sqlFragment`p.slug = ${slug}`} AND p.deleted_at IS NULL ${privacy('p')} ${seedScope}
-          UNION ALL
-          SELECT p2.id, p2.slug, p2.source_id, w.depth + 1, w.visited || p2.id
-          FROM walk w
-          JOIN links l ON l.to_page_id = w.id
-          JOIN pages p2 ON p2.id = l.from_page_id
-          WHERE w.depth + 1 < ${depth}
-            AND NOT (p2.id = ANY(w.visited))
-            AND p2.deleted_at IS NULL ${privacy('p2', 'l')}
-            AND (${!linkTypeMatches} OR l.link_type = ${linkType ?? ''}) ${temporalWalkFilter('l', opts)}
-            ${stepScope}
-        ),
-        capped AS (SELECT id, slug, source_id, depth FROM walk LIMIT ${TRAVERSE_WALK_ROW_CAP + 1}),
-        nodes AS (SELECT DISTINCT id, slug, source_id, depth FROM capped)
-        SELECT (SELECT count(*) FROM capped) > ${TRAVERSE_WALK_ROW_CAP} AS walk_truncated,
-               p2.id as from_id, p2.slug as from_slug, p2.source_id as from_source_id,
+          AND p2.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'p2'))} ${privacy('p2', 'l')}
+          ${linkTypeFilter} ${temporalWalkFilter('l', opts)}
+          ${sourceScope('p2', opts)} ${liveOriginFilter('l', opts)}`
+      : direction === 'in'
+        ? sqlFragment`p2.id as from_id, p2.slug as from_slug, p2.source_id as from_source_id,
                w.id as to_id, w.slug as to_slug, w.source_id as to_source_id,
                l.link_type, l.context, w.depth + 1 as depth
         FROM nodes w
         JOIN links l ON l.to_page_id = w.id
         JOIN pages p2 ON p2.id = l.from_page_id
         WHERE w.depth < ${depth}
-          AND p2.deleted_at IS NULL ${privacy('p2', 'l')}
-          AND (${!linkTypeMatches} OR l.link_type = ${linkType ?? ''}) ${temporalWalkFilter('l', opts)}
-          ${stepScope}
-        ORDER BY depth, from_slug, to_slug, from_source_id, to_source_id
-        LIMIT ${TRAVERSE_PATH_ROW_CAP + 1}
-      `)).rows;
-    } else {
-      rows = (await exec.run(sqlFragment`
-        WITH RECURSIVE walk AS (
-          SELECT p.id, 0::int as depth, ARRAY[p.id] as visited
-          FROM pages p WHERE ${opts?.pageId !== undefined ? sqlFragment`p.id = ${opts.pageId}` : sqlFragment`p.slug = ${slug}`} AND p.deleted_at IS NULL ${privacy('p')} ${seedScope}
-          UNION ALL
-          SELECT p2.id, w.depth + 1, w.visited || p2.id
-          FROM walk w
-          JOIN links l ON (l.from_page_id = w.id OR l.to_page_id = w.id)
-          JOIN pages p2 ON p2.id = CASE WHEN l.from_page_id = w.id THEN l.to_page_id ELSE l.from_page_id END
-          WHERE w.depth + 1 < ${depth}
-            AND NOT (p2.id = ANY(w.visited))
-            AND p2.deleted_at IS NULL ${privacy('p2', 'l')}
-            AND (${!linkTypeMatches} OR l.link_type = ${linkType ?? ''}) ${temporalWalkFilter('l', opts)}
-            ${stepScope}
-        ),
-        capped AS (SELECT id, depth FROM walk LIMIT ${TRAVERSE_WALK_ROW_CAP + 1}),
-        nodes AS (SELECT DISTINCT id, depth FROM capped)
-        SELECT (SELECT count(*) FROM capped) > ${TRAVERSE_WALK_ROW_CAP} AS walk_truncated,
-               pf.id as from_id, pf.slug as from_slug, pf.source_id as from_source_id,
+          AND p2.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'p2'))} ${privacy('p2', 'l')}
+          ${linkTypeFilter} ${temporalWalkFilter('l', opts)}
+          ${sourceScope('p2', opts)} ${liveOriginFilter('l', opts)}`
+        : sqlFragment`pf.id as from_id, pf.slug as from_slug, pf.source_id as from_source_id,
                pt.id as to_id, pt.slug as to_slug, pt.source_id as to_source_id,
-               l.link_type, l.context, w.depth + 1 as depth
-        FROM nodes w
-        JOIN links l ON (l.from_page_id = w.id OR l.to_page_id = w.id)
+               l.link_type, l.context, e.depth + 1 as depth
+        FROM (
+          SELECT l.id AS link_id, wf.depth FROM nodes wf
+          JOIN links l ON l.from_page_id = wf.id
+          LEFT JOIN nodes wt ON wt.id = l.to_page_id
+          WHERE wt.id IS NULL OR wf.depth <= wt.depth
+          UNION ALL
+          SELECT l.id, wt.depth FROM nodes wt
+          JOIN links l ON l.to_page_id = wt.id
+          LEFT JOIN nodes wf ON wf.id = l.from_page_id
+          WHERE wf.id IS NULL OR wt.depth < wf.depth
+        ) e
+        JOIN links l ON l.id = e.link_id
         JOIN pages pf ON pf.id = l.from_page_id
         JOIN pages pt ON pt.id = l.to_page_id
-        WHERE w.depth < ${depth}
-          AND pf.deleted_at IS NULL ${privacy('pf', 'l')}
-          AND pt.deleted_at IS NULL ${privacy('pt')}
-          AND (${!linkTypeMatches} OR l.link_type = ${linkType ?? ''}) ${temporalWalkFilter('l', opts)}
-          ${pfScope}
-          ${ptScope}
-        ORDER BY depth, from_slug, to_slug, from_source_id, to_source_id
-        LIMIT ${TRAVERSE_PATH_ROW_CAP + 1}
-      `)).rows;
-    }
+        WHERE e.depth < ${depth}
+          AND pf.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'pf'))} ${privacy('pf', 'l')}
+          AND pt.deleted_at IS NULL AND ${trustedSql(rederiveHiddenSql('pages', 'pt'))} ${privacy('pt')}
+          ${linkTypeFilter} ${temporalWalkFilter('l', opts)}
+          ${sourceScope('pf', opts)}
+          ${sourceScope('pt', opts)} ${liveOriginFilter('l', opts)}`;
+    const rows = (await exec.run(sqlFragment`
+      WITH RECURSIVE ${walk}, ${visited}
+      SELECT ${walkTruncated}, ${edges}
+      ORDER BY depth, from_slug, to_slug, from_source_id, to_source_id
+      LIMIT ${TRAVERSE_PATH_ROW_CAP + 1}
+    `)).rows;
 
     // Row cap: the LIMIT above fetched CAP + 1 rows; the probe row only tells
     // us the walk overflowed and is dropped with everything past the cap.
     const truncated = rows.length > TRAVERSE_PATH_ROW_CAP || (rows as Array<{ walk_truncated?: boolean }>).some((r) => r.walk_truncated === true);
     const bounded = (truncated ? rows.slice(0, TRAVERSE_PATH_ROW_CAP) : rows) as Record<string, unknown>[];
-    // Dedup edges (same edge can appear via multiple visited paths). Keyed on
-    // page ids, so the same slug in two sources stays two distinct edges.
+    // Duplicate link rows (same edge, different provenance) collapse here.
+    // Keyed on page ids, so the same slug in two sources stays two edges.
     const seen = new Set<string>();
     const result: GraphPath[] = [];
     for (const r of bounded) {

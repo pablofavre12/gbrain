@@ -16,8 +16,8 @@ name: macOS 26 validation
 #   #5286  the published signed darwin-arm64 release binary: codesign --verify
 #          --strict and --version against the release tag.
 #   #5810  every tracked *.sh parses under /bin/bash (GNU bash 3.2), and
-#          `bun run verify` passes with `bash` resolving to /bin/bash
-#          (typecheck included, under a 240 s per-check cap on this runner).
+#          `bun run verify` passes with `bash` resolving to /bin/bash.
+#   #6056  typecheck on macOS, in its own job (test.yml's typecheck shape).
 
 on:
   schedule:
@@ -25,6 +25,14 @@ on:
   pull_request:
     types: [labeled, synchronize, reopened]
   workflow_dispatch:
+    inputs:
+      # A dispatch runs the macOS jobs only when its pull request's diff can change macOS behavior
+      # (scripts/ci-macos-scope.sh, the `changes` job below); this runs them whatever the diff.
+      macos:
+        description: Run both macOS jobs whatever the diff
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: read
@@ -34,33 +42,103 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Named exception (docs/ci-event-parity.md#macos-runners): both jobs below wait on GitHub's five shared macOS
+  # runners, which master's darwin cells also need. A dispatch runs them only when the `macos` input is set or its
+  # open pull request's diff can change macOS behavior (scripts/ci-macos-scope.sh, as test.yml's `changes` job does
+  # for the darwin cells); a dispatch with no single open pull request, a pull request onto another base, a moved
+  # head, an unreadable file list or a failed gate runs them. The nightly schedule and a pull request labelled
+  # macos-validation always run them. A skipped macOS 26 validation is printed as GSTACK_SKIP (the
+  # macos-validation.yml/macos-26 profile in .gstack/pregate.json, skippable.dispatch).
+  changes:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      macos: ${{ steps.macos.outputs.macos }}
+    steps:
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
+        continue-on-error: true
+        with:
+          sparse-checkout: |
+            scripts/ci-native-scope.sh
+            scripts/ci-macos-scope.sh
+          sparse-checkout-cone-mode: false
+      - name: Check out again after a stalled first attempt
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
+        with:
+          sparse-checkout: |
+            scripts/ci-native-scope.sh
+            scripts/ci-macos-scope.sh
+          sparse-checkout-cone-mode: false
+      - id: macos
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          REF_NAME: ${{ github.ref_name }}
+          FORCE: ${{ inputs.macos == true && 'true' || '' }}
+        run: |
+          set -euo pipefail
+          macos=run
+          fields='"\(.head.sha) \(.changed_files) \(.base.ref)"'
+          if [ -z "$FORCE" ] \
+            && number=$(gh api "repos/$REPO/pulls?head=$OWNER:$REF_NAME&state=open&per_page=2" --jq 'if length == 1 then .[0].number else "" end') \
+            && [[ "$number" =~ ^[0-9]+$ ]] \
+            && pr=$(gh api "repos/$REPO/pulls/$number" --jq "$fields"); then
+            read -r head changed base <<< "$pr"
+            if [ "$head" = "$GITHUB_SHA" ] && [ "$base" = master ] && [[ "$changed" =~ ^[0-9]{1,4}$ ]] && [ "$changed" -lt 3000 ] \
+              && files=$(gh api --paginate "repos/$REPO/pulls/$number/files?per_page=100" --jq '.[] | [.filename, .previous_filename // ""] | @tsv') \
+              && [ "$(printf '%s\n' "$files" | awk 'NF { count++ } END { print count+0 }')" -eq "$changed" ] \
+              && [ "$(gh api "repos/$REPO/pulls/$number" --jq "$fields")" = "$pr" ]; then
+              # The head is read again after the list, so a push in between runs the jobs. A renamed file is judged by its old path too.
+              macos=$(printf '%s\n' "$files" | tr '\t' '\n' | awk 'NF' | bash scripts/ci-macos-scope.sh --validation) || macos=run
+              echo "pull request #$number at $head: $changed changed files"
+            fi
+          fi
+          # gstack-pregate counts the skip line only when the workflow and the profile's scripts match master byte for byte,
+          # so a branch whose copy of one differs from master's (master moved after the branch point) runs the jobs.
+          if [ "$macos" = skip ]; then
+            if git fetch --quiet --no-tags --depth=1 origin +refs/heads/master:refs/remotes/origin/master; then
+              for f in .github/workflows/macos-validation.yml scripts/ci-macos-scope.sh scripts/ci-native-scope.sh; do
+                if [ "$(git rev-parse --verify --quiet "origin/master:$f" || true)" != "$(git rev-parse --verify --quiet "HEAD:$f" || true)" ]; then
+                  echo "macOS jobs run: $f differs from master"; macos=run; break
+                fi
+              done
+            else
+              echo "macOS jobs run: master could not be read"; macos=run
+            fi
+          fi
+          echo "macOS jobs: $macos"
+          if [ "$macos" = skip ]; then echo "GSTACK_SKIP macOS 26 validation"; fi
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+
   macos-26:
     name: macOS 26 validation
-    # Named exception (docs/TESTING.md#event-parity): label-gated on pull requests;
-    # the nightly macOS validation schedule and manual dispatch always run it.
+    # Named exception (docs/TESTING.md#event-parity): label-gated on pull requests and
+    # scope-gated on dispatch (the `changes` job above); the nightly macOS validation
+    # schedule always runs it.
+    needs: changes
     if: |
-      github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'macos-validation')
+      !cancelled() && (
+        github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-validation') ||
+        github.event_name != 'pull_request' && needs.changes.outputs.macos != 'skip')
     runs-on: macos-26
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
-          bun-version: 1.4.3
+          bun-version: 1.4.4
       - name: Install dependencies (bounded, retried once)
         timeout-minutes: 8
         run: bun scripts/ci-bun-install.ts --frozen-lockfile --ignore-scripts
-      # #6056: the verify step's typecheck ran cold on every nightly and was
-      # killed at the 240 s cap. Restore the incremental tsbuildinfo from the
-      # newest earlier run with the same bun.lock + tsconfig.json (rolling
-      # key, saved under this run's SHA); same shape as test.yml's verify job.
-      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
-        with:
-          path: node_modules/.cache/gbrain-typecheck.tsbuildinfo
-          key: tsbuildinfo-${{ runner.os }}-${{ hashFiles('bun.lock', 'tsconfig.json') }}-${{ github.sha }}
-          restore-keys: |
-            tsbuildinfo-${{ runner.os }}-${{ hashFiles('bun.lock', 'tsconfig.json') }}-
       - name: Runner identity
         run: |
           sw_vers
@@ -91,8 +169,9 @@ jobs:
           if-no-files-found: warn
       - name: "#5286 published signed release binary"
         run: |
-          tag="$(curl -fsSI https://github.com/garrytan/gbrain/releases/latest | awk 'tolower($1)=="location:" {print $2}' | tr -d '\r' | sed 's#.*/tag/##')"
-          echo "latest release: $tag"
+          # The newest release is the one latest-stable names; GitHub's "Latest" is the stable release.
+          tag="v$(curl -fsSL https://raw.githubusercontent.com/garrytan/gbrain/latest-stable/VERSION | head -n 1 | tr -d '[:space:]')"
+          echo "newest release: $tag"
           curl -fsSL -o gbrain-darwin-arm64 "https://github.com/garrytan/gbrain/releases/download/$tag/gbrain-darwin-arm64"
           shasum -a 256 gbrain-darwin-arm64
           codesign --verify --strict --verbose=2 gbrain-darwin-arm64
@@ -105,15 +184,11 @@ jobs:
         env:
           GBRAIN_BASH32: /bin/bash
           GBRAIN_TEST_BASH32_REQUIRE: '1'
-          # #6056: a cold tsc takes 110-142 s alone on this 3-core arm64
-          # runner (121-167 s inside verify), past the 120 s per-check cap that
-          # Linux keeps. Typecheck runs here too, so this runner's cap is 240 s
-          # (about 1.4x the slowest measured run); test.yml's Linux verify job
-          # keeps the default 120 s. The cap is not raised further: the
-          # tsbuildinfo cache above makes the usual run incremental, and two
-          # workers (typecheck heads the CHECKS list, so it gets a core to
-          # itself with one other check beside it instead of sharing three
-          # cores with the whole pool) keep a cold run under it.
+          # #6056: tsc runs in the typecheck job below, not in this pool.
+          GBRAIN_VERIFY_SKIP_TYPECHECK: '1'
+          # This 3-core arm64 runner keeps the 240 s per-check cap and two
+          # workers it ran with when tsc was in the pool; test.yml's Linux
+          # verify job keeps the default 120 s.
           GBRAIN_VERIFY_TIMEOUT: '240'
           GBRAIN_VERIFY_MAX_PARALLEL: '2'
         # tsc peaks near 3.5 GB of heap; the typecheck script sets its own
@@ -128,3 +203,90 @@ jobs:
           bun run check:bash32
           git fetch --no-tags --depth=1 origin +refs/heads/master:refs/remotes/origin/master
           bun run verify
+      # Run evidence for gstack's pregate (.gstack/pregate.json run_profiles
+      # "macos-validation.yml/macos-26"): the tree this job tested and the test
+      # files its device-identity step ran. Written only when every step passed.
+      - name: Record the tested tree
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW: ${{ github.workflow }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/macos-26-tree"
+          jq -n --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg sha "$(git rev-parse HEAD)" \
+            --arg workflow "$WORKFLOW" --arg event "$EVENT" --argjson run_id "$RUN_ID" --argjson run_attempt "$RUN_ATTEMPT" \
+            '{tree: $tree, sha: $sha, workflow: $workflow, event: $event, run_id: $run_id, run_attempt: $run_attempt, os: "macOS",
+              files: ["test/connector-physical-root-device.test.ts", "test/persistence-physical-root-device.test.ts"]}' \
+            > "$RUNNER_TEMP/macos-26-tree/tree.json"
+          cat "$RUNNER_TEMP/macos-26-tree/tree.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-26-tree
+          path: ${{ runner.temp }}/macos-26-tree/tree.json
+          retention-days: 30
+          overwrite: true
+
+  typecheck:
+    name: macOS 26 typecheck
+    # #6056: tsc ran inside the verify step's pool, cold on every nightly (the
+    # tsbuildinfo cache was saved only after a fully green job, so a red
+    # nightly never saved it), and was killed at the 240 s per-check cap:
+    # 110-142 s alone on the earlier 3-core arm64 runner, 121-167 s inside verify.
+    # Same shape as test.yml's typecheck job: its own job, a step timeout from
+    # measurement, and the incremental state saved on every outcome. Step
+    # timeout: 3 x the worst measured run is about 15 minutes (282 s from an
+    # older commit's state, run 39168836406; a cold run is no faster).
+    # Same gate as macos-26 (named exception, docs/TESTING.md#event-parity).
+    # GST-2333: on Intel (4 cores, 14 GB). tsc on this tree peaks near 6.7 GB
+    # resident; the 7 GB arm64 runner swapped, and a check from an older state
+    # took 7 to 15 minutes (915 s hit the step cap, run 42813311634). Intel,
+    # cold: 234 s, 6.68 GB peak, no swap (run 42821135693). An attempt that
+    # aborts (exit 134 or a signal: a run seeded from another head's state can
+    # pass the heap cap) runs once more from cold (scripts/ci-typecheck.sh).
+    # GST-3002: this runner has neither timeout nor gtimeout, so the attempt
+    # bound never applied (one seeded attempt ran 18 minutes, job 141897216077)
+    # and a wedged runner sat out the whole 40-minute job (run 46416009911, 45
+    # minutes, no log). The script now bounds each attempt itself, reports the
+    # runner's memory and swap when it ends one. Green runs take 5 to 10
+    # minutes in this step, so one 750 s attempt in a 13-minute step and a
+    # 15-minute job, and a wedged runner fails within 15 minutes.
+    needs: changes
+    if: |
+      !cancelled() && (
+        github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-validation') ||
+        github.event_name != 'pull_request' && needs.changes.outputs.macos != 'skip')
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
+        with:
+          bun-version: 1.4.4
+      - name: Install dependencies (bounded, retried once)
+        timeout-minutes: 8
+        run: bun scripts/ci-bun-install.ts --frozen-lockfile --ignore-scripts
+      # Rolling key: every run saves under its own SHA and the next run
+      # restores the newest one for the same bun.lock + tsconfig.json. After
+      # the install, which (re)creates node_modules.
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: node_modules/.cache/gbrain-typecheck.tsbuildinfo
+          key: tsbuildinfo-${{ runner.os }}-${{ hashFiles('bun.lock', 'tsconfig.json') }}-${{ github.sha }}
+          restore-keys: |
+            tsbuildinfo-${{ runner.os }}-${{ hashFiles('bun.lock', 'tsconfig.json') }}-
+      - name: Typecheck (tsc, incremental; cold once more on an abort)
+        id: tsc
+        timeout-minutes: 13
+        env:
+          GBRAIN_TYPECHECK_ATTEMPT_SECONDS: '750'
+        run: bash scripts/ci-typecheck.sh bun run typecheck
+      # Saved even when tsc finds type errors or another job fails: tsc
+      # writes its state on an error too, so the next run starts warm. Not
+      # saved when its last attempt aborted or timed out: it wrote no state.
+      - name: Save the typecheck state
+        if: always() && steps.tsc.outputs.state_written == 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: node_modules/.cache/gbrain-typecheck.tsbuildinfo
+          key: tsbuildinfo-${{ runner.os }}-${{ hashFiles('bun.lock', 'tsconfig.json') }}-${{ github.sha }}

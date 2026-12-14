@@ -7,6 +7,22 @@
 # v1.3.0 adds `account` (a customer or CRM record, alias `crm`): an entity
 # type, so documents that name an account link to it, kept out of expert
 # routing.
+# v1.4.0 adds `question`, the type the pinned-question writer stamps on
+# questions/ pages (#6742), mirroring gbrain-base: a non-extractable
+# annotation outside the canonical content taxonomy.
+# v1.5.0 adds `code` (stamped by the code importer) and `extract_receipt`
+# (stamped by the extract receipt writer under extracts/), mirroring
+# gbrain-base: non-extractable types outside the content taxonomy, so the
+# catch-all retype rule leaves them alone.
+# v1.6.0 adds `stored-object`, the type the storage verbs stamp on each
+# card on the storage shelf (and on interim records storage adopt moves
+# onto it): a non-extractable annotation outside the content taxonomy.
+# v1.7.0 adds `facts`, the type gbrain setup stamps on the me/facts and
+# company/facts starter pages (one dated line per fact): a non-extractable
+# annotation outside the content taxonomy, set via frontmatter only.
+# v1.8.0 adds `household`, the type household_add stamps on household records
+# (bills, supplies, birthdays, school deadlines, returns): a non-extractable
+# annotation outside the content taxonomy, set via frontmatter only (#11128).
 #
 # STANDALONE pack (D11/F1): NO `extends:` field. Declaring inheritance
 # would compose gbrain-base's 24 types on top of the 16 declared here,
@@ -29,7 +45,7 @@
 
 api_version: gbrain-schema-pack-v1
 name: gbrain-base-v2
-version: 1.3.0
+version: 1.8.0
 description: 15-type DRY/MECE canonical taxonomy + `note` catch-all (16 total). Successor to gbrain-base. Issue #1479.
 gbrain_min_version: 0.42.0
 extends: null
@@ -134,6 +150,9 @@ page_types:
       - name: blog
         when:
           path_pattern: "^(blog|posts)/"
+      - name: talk
+        when:
+          path_pattern: "^talks/"
     aliases:
       - article
       - video
@@ -361,6 +380,98 @@ page_types:
     extractable: false
     expert_routing: false
 
+  # Quotable facts page (GST-2731): one dated line per fact, with where it came
+  # from (me/facts, company/facts); agents quote only its dated lines, and
+  # doctor's facts_undated_lines names a line with no date. Set via frontmatter only.
+  - name: facts
+    primitive: annotation
+    path_prefixes: []
+    aliases: []
+    extractable: false
+    expert_routing: false
+
+  # Standing rule page (C2): one rule per page at rules/me/<name> or rules/team/<name>,
+  # written by the correct verb and gbrain rules; remote writers outside correct are
+  # refused. Not extractable: the rule is rendered as data, never mined. Set via
+  # frontmatter only.
+  - name: rule
+    primitive: annotation
+    path_prefixes: []
+    aliases: []
+    extractable: false
+    expert_routing: false
+
+  # Household records (agent platform H1, #11128): bills, supplies, birthdays,
+  # school deadlines, returns and credits, one page each, read through
+  # household_due. Not extractable: no model reads them, and their text never
+  # becomes facts. Set via frontmatter only (household_add writes type:
+  # household), so a page that merely sits under household/ is never made a
+  # record by its folder.
+  - name: household
+    primitive: annotation
+    path_prefixes: []
+    aliases: []
+    extractable: false
+    expert_routing: false
+
+  # Agent policy page (L1): the owner's or company's gbrain:policy fence at policy/agent and
+  # company/policy/agent. Written only by an owner-confirmed gbrain policy command; remote
+  # writers are refused. Set via frontmatter only.
+  - name: agent_policy
+    primitive: annotation
+    path_prefixes: []
+    aliases: []
+    extractable: false
+    expert_routing: false
+
+  # Action ledger entry (L2): one outside action an agent took or proposes, at
+  # actions/YYYY/MM/<id>. Written by log_action, policy_reserve or gbrain ledger add;
+  # remote page writers are refused. Set via frontmatter only.
+  - name: agent_action
+    primitive: annotation
+    path_prefixes: []
+    aliases: []
+    extractable: false
+    expert_routing: false
+
+  # A pinned question's page (src/core/questions/pages.ts); the answer
+  # lives in pinned_questions. Owner-private and never evidence. Set via
+  # frontmatter only, so an existing questions/ folder keeps its own types.
+  - name: question
+    primitive: annotation
+    path_prefixes: []
+    aliases: []
+    extractable: false
+    expert_routing: false
+
+  # A code file's page, written by the code importer (import-file.ts).
+  # Set via frontmatter only.
+  - name: code
+    primitive: media
+    path_prefixes: []
+    aliases: []
+    extractable: false
+    expert_routing: false
+
+  # The receipt the extract framework writes after every extractor run
+  # (src/core/extract/receipt-writer.ts), always under extracts/.
+  - name: extract_receipt
+    primitive: annotation
+    path_prefixes:
+      - extracts/
+    aliases: []
+    extractable: false
+    expert_routing: false
+
+  # A storage shelf card (src/core/storage-manifest/schema.ts): where an
+  # archived item is stored and how to restore it. Set via frontmatter only.
+  - name: stored-object
+    primitive: annotation
+    path_prefixes: []
+    aliases: []
+    extractable: false
+    expert_routing: false
+
 link_types:
   - name: partner_of
     inverse: partner_of
@@ -403,6 +514,10 @@ link_types:
     inverse: attended_by
   - name: authored
     inverse: authored_by
+  - name: hosted
+    inverse: hosted_by
+  - name: appeared_in
+    inverse: features
   - name: attributed_to
 
 mapping_rules:

@@ -14,7 +14,7 @@ import type { BrainEngine } from '../engine.ts';
 import type { PageReadScope } from '../types.ts';
 import { pageReadFilter } from '../search/read-policy-sql.ts';
 import { runDetect } from './detect.ts';
-import { loadActivePack, loadActivePackForEngine } from './load-active.ts';
+import { loadActivePack } from './load-active.ts';
 import { loadActivePackForLocalEngine } from './best-effort.ts';
 import { storedTypeMissesPack, type TypeUsagePack } from './type-usage.ts';
 import { loadConfig, gbrainPath, configPath } from '../config.ts';
@@ -50,12 +50,7 @@ export async function runReviewCandidates(
   let activeTypeNames = new Set<string>();
   let activePackName = 'gbrain-base';
   try {
-    const { pack } = await loadActivePackForEngine({
-      engine,
-      cfg,
-      remote: false,
-      sourceId,
-    });
+    const pack = await loadActivePack({ cfg, remote: false, sourceId });
     activePackName = pack.manifest.name;
     activeTypeNames = new Set(pack.manifest.page_types.map((t) => t.name));
   } catch {
@@ -141,6 +136,9 @@ export async function findTypeOrphans(
   scope: PageReadScope,
   limit: number,
 ): Promise<TypeOrphansResult> {
+  if (scope.sourceIds?.length === 0) {
+    return { orphan_count: 0, orphans: [], undeclared_types: [], pack: manifest?.name ?? null, truncated: false };
+  }
   const params: unknown[] = [];
   const where = pageReadFilter('p', scope, params, true);
   const typeRows = await engine.executeRaw<{ type: string | null; n: string }>(

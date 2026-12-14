@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Engine-sql RLS brand guard (refactor wave 1, EO4 / AR2;
- * docs/TESTING.md#engine-sql-brands).
+ * docs/ci-guards.md#engine-sql-brands).
  *
  * src/core/engine-sql/brands.ts types each engine-sql read as `ScopedRead`
  * (ran inside withScopedReadTransaction on master) or `LegacyUnscopedRead`
@@ -31,7 +31,7 @@ import { dirname, join, normalize, relative } from 'node:path';
 import ts from 'typescript';
 
 const ROOT = process.env.GBRAIN_GUARD_ROOT ?? join(import.meta.dir, '..');
-const ANCHOR = 'docs/TESTING.md#engine-sql-brands';
+const ANCHOR = 'docs/ci-guards.md#engine-sql-brands';
 const BRANDS = 'src/core/engine-sql/brands.ts';
 const BRAND_KEY = /__obtainVia\w*/;
 const BRAND_TYPES = /\b(?:SqlExecutor|ScopedRead|LegacyUnscopedRead)\b/;
@@ -51,13 +51,23 @@ interface Entry {
 }
 
 const under = (dir: string) => (p: string) => p.startsWith(`${dir}/`);
-const FACADES: Entry = { name: 'engine façades', match: (p) => p === 'src/core/pglite-engine.ts' || p === 'src/core/postgres-engine.ts' };
+const FACADES: Entry = {
+  name: 'engine façades',
+  // Part5 moves implementation bodies out of the two engine classes while
+  // installing the same members on their prototypes. These companion modules
+  // remain the engine boundary: they receive the engine's executor and may
+  // apply the same reviewed scope brand as the class body did on master.
+  match: (p) => p === 'src/core/pglite-engine.ts' || p === 'src/core/postgres-engine.ts' ||
+    p === 'src/core/pglite-engine/facade-members.ts' || p === 'src/core/postgres-engine/facade-members.ts',
+};
+const SLIM_OPENCLAW_FACADE: Entry = { name: 'slim openclaw postgres façade', match: (p) => p === 'scripts/lib/openclaw-slim-postgres.ts' };
 const ENGINE_SQL: Entry = { name: 'engine-sql', match: under('src/core/engine-sql') };
 const TESTS: Entry = { name: 'tests', match: under('test') };
 
 const UNSCOPED_ALLOWLIST: Entry[] = [
   ENGINE_SQL,
   FACADES,
+  SLIM_OPENCLAW_FACADE,
   { name: 'doctor', match: (p) => p === 'src/commands/doctor.ts' || under('src/commands/doctor')(p) || p.startsWith('src/core/doctor') },
   { name: 'maintenance (src/core/maintenance/**, no module yet)', match: under('src/core/maintenance') },
   { name: 'admin (src/commands/admin*.ts, src/core/admin/**, no module yet)', match: (p) => /^src\/commands\/admin[^/]*\.ts$/.test(p) || under('src/core/admin')(p) },

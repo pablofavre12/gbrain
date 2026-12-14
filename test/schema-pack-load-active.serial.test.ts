@@ -1,4 +1,4 @@
-import { loadActivePackForEngine } from '../src/core/schema-pack/load-active.ts';
+import { loadActivePackForEngine } from '../src/core/schema-pack/engine-resolution.ts';
 // v0.38 active-pack loader smoke tests (T-AP boundary helper).
 //
 // Covers: 7-tier resolution chain with config-driven inputs, tier-1
@@ -109,33 +109,15 @@ link_types: []
     };
 
     try {
-      const wachines = await loadActivePackForEngine({
-        engine,
-        cfg: null,
-        remote: false,
-        sourceId: 'wachines',
-      });
-      expect(wachines.pack.manifest.name).toBe('source-pack');
-      expect(wachines.resolution.source).toBe('per-source-db');
+      const wachines = await loadActivePackForEngine(engine, { remote: false, sourceId: 'wachines' });
+      expect(wachines.manifest.name).toBe('source-pack');
 
-      const perennia = await loadActivePackForEngine({
-        engine,
-        cfg: null,
-        remote: false,
-        sourceId: 'perennia',
-      });
-      expect(perennia.pack.manifest.name).toBe('global-pack');
-      expect(perennia.resolution.source).toBe('db-config');
+      const perennia = await loadActivePackForEngine(engine, { remote: false, sourceId: 'perennia' });
+      expect(perennia.manifest.name).toBe('global-pack');
 
       config.delete('schema_pack.source.wachines');
-      const rolledBack = await loadActivePackForEngine({
-        engine,
-        cfg: null,
-        remote: false,
-        sourceId: 'wachines',
-      });
-      expect(rolledBack.pack.manifest.name).toBe('global-pack');
-      expect(rolledBack.resolution.source).toBe('db-config');
+      const rolledBack = await loadActivePackForEngine(engine, { remote: false, sourceId: 'wachines' });
+      expect(rolledBack.manifest.name).toBe('global-pack');
     } finally {
       _resetPackLocatorForTests();
       _resetPackCacheForTests();
@@ -151,12 +133,7 @@ link_types: []
       ),
     };
     try {
-      await expect(loadActivePackForEngine({
-        engine,
-        cfg: null,
-        remote: false,
-        sourceId: 'wachines',
-      })).rejects.toThrow(/unknown schema pack: missing-source-pack/);
+      await expect(loadActivePackForEngine(engine, { remote: false, sourceId: 'wachines' })).rejects.toThrow(/unknown schema pack: missing-source-pack/);
     } finally {
       _resetPackLocatorForTests();
       _resetPackCacheForTests();

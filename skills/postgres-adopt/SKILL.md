@@ -120,8 +120,12 @@ Full reference: [Move a PGLite brain to Postgres](https://github.com/garrytan/gb
   stop when one does not.
 - The old data dir is kept as `<path>.graduated-<run_id>` (doctor's
   `pglite_leftovers` reports it). Deleting it is the user's call.
-- `gbrain doctor`'s `pglite_scale` check warns at 1000+ pages and points at
-  the plan command — that warning is this skill's cue.
+- `gbrain doctor`'s `pglite_scale` check warns at 1000+ pages, and at any page
+  count once the chunk vector index nears what PGLite can build (counted in
+  embedded chunks, about 200k at 1,024 dimensions; past it the index cannot be
+  built and vector search falls back to slower exact scans; see the
+  [ceiling](https://github.com/garrytan/gbrain/blob/master/docs/ENGINES.md#pglite-vector-index-ceiling)).
+  Either warning points at the plan command and is this skill's cue.
 
 ## Step 4 — A move already underway
 
@@ -133,8 +137,9 @@ It is read-only and names the next command for the state. Exit 75 or a
 run in progress → wait and poll. Interrupted → `gbrain migrate --resume`
 (or `gbrain migrate --rollback-to-source` if the user wants to stay on
 PGLite). Every refusal names its fix; the recovery table is in the guide.
-A rollback that lists data loss runs only with the user's
-`--rollback-to-source --yes --expect <hash>`.
+For a confirmable rollback, use `--rollback-to-source --yes --expect <hash>`
+after the user agrees to the listed data loss. If the refusal says to recover
+on Postgres, keep Postgres authoritative.
 
 ## The tradeoff (say it when recommending)
 
@@ -142,7 +147,8 @@ Postgres wins on concurrency, multi-machine access, and scale. PGLite keeps
 the per-turn bootstrap hook lane (hook injection is PGLite-only today —
 `docs/guides/bootstrap.md`); on Postgres, ambient context rides
 MCP-every-session and the pull protocol instead. Recommend Postgres when the
-operator has concurrent agents, multiple machines, or a 1000+ page brain;
+operator has concurrent agents, multiple machines, a 1000+ page brain, or a
+chunk vector index near PGLite's ceiling;
 otherwise PGLite is genuinely fine.
 
 ## When it fails

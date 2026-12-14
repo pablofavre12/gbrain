@@ -3,10 +3,11 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { operations, type OperationContext } from '../src/core/operations.ts';
-import { withVerifiedLocalRegistration, type LocalGrant, type LocalRegistration } from '../src/core/persistence/identity.ts';
+import { localHostId, withVerifiedLocalRegistration, type LocalGrant, type LocalRegistration } from '../src/core/persistence/identity.ts';
 import { submissionAuthority } from '../src/core/persistence/authority.ts';
 import { admitWrite, getWriteRequest } from '../src/core/persistence/journal.ts';
 import { sha256 } from '../src/core/persistence/digest.ts';
+import { readSourceMembership as readSourceMembershipStatement } from '../src/core/engine-sql/persistence-claims.ts';
 
 const RECEIPTS = ['get_write_request', 'list_write_requests', 'cancel_write_request'];
 let engine: PGLiteEngine;
@@ -97,7 +98,7 @@ describe('own-principal write receipt operations', () => {
     const first = await accept(foreign, 'PRIVATE_OTHER_SOURCE_HEAD', otherSource);
     const own = await accept();
     const worktree = randomUUID();
-    await engine.executeRaw('INSERT INTO persistence_worktrees(id,owner_host_id) VALUES($1,$2)', [worktree, randomUUID()]);
+    await engine.executeRaw('INSERT INTO persistence_worktrees(id,owner_host_id) VALUES($1,$2)', [worktree, localHostId()]);
     await engine.executeRaw('UPDATE persistence_requests SET worktree_id=$2 WHERE id=ANY($1::uuid[])', [[first.id, own.id], worktree]);
     const result = await call('list_write_requests', {});
     expect(result.requests).toHaveLength(1);
@@ -125,12 +126,15 @@ describe('own-principal write receipt operations', () => {
   test('authorization query failures fail closed rather than using optional diagnostic fallback', async () => {
     const row = await accept();
     let queries = 0;
-    const proxy = new Proxy(engine, { get(target, key) {
+    const proxy = new Proxy(engine, { get(target, key, receiver) {
       if (key === 'executeRaw') return async (...args: Parameters<typeof engine.executeRaw>) => {
         if (args[0].includes('WITH roots AS')) queries++;
         if (args[0].startsWith('SELECT incarnation,archived FROM sources')) throw new Error('AUTHORIZATION_DATABASE_UNAVAILABLE');
         return target.executeRaw(...args);
       };
+      // The authorization's source read is the typed readSourceMembership member: it issues its statement through this
+      // proxy's executeRaw, so the injected failure above reaches it as it reached master's raw read.
+      if (key === 'readSourceMembership') return (sourceId: string, opts?: { lock?: boolean | 'update' }) => readSourceMembershipStatement(receiver, sourceId, opts);
       const value = Reflect.get(target, key);
       return typeof value === 'function' ? value.bind(target) : value;
     } });

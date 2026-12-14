@@ -30,6 +30,7 @@
 import { describe, it, expect, beforeAll } from 'bun:test';
 import { execFileSync } from 'child_process';
 import { resolve } from 'path';
+import { UNIT_SHARDS } from '../../scripts/sharding.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '..', '..');
 const SHARD_SH = resolve(REPO_ROOT, 'scripts/test-shard.sh');
@@ -88,6 +89,19 @@ describe('test-shard.sh — exclusion contract', () => {
     expect(workflow.jobs['test-status'].needs).toContain('slow-entity-resolve-perf');
   });
 
+  it('runs the 100k-page owner-contact enrich gate in the perf job, outside the unit matrix', () => {
+    const allFiles = [1, 2, 3, 4].flatMap(s => dryRunList(s, 4));
+    expect(allFiles).not.toContain('test/enrich-owner-contact-perf.slow.test.ts');
+    const fs = require('fs');
+    const yaml = require('js-yaml');
+    const workflow = yaml.load(fs.readFileSync(resolve(REPO_ROOT, '.github/workflows/test.yml'), 'utf8'));
+    expect(workflow.jobs['slow-entity-resolve-perf'].steps.some((step: { run?: string }) =>
+      step.run?.includes('bun test test/enrich-owner-contact-perf.slow.test.ts'))).toBe(true);
+    const e2e = yaml.load(fs.readFileSync(resolve(REPO_ROOT, '.github/workflows/e2e.yml'), 'utf8'));
+    expect(e2e.jobs['coverage-full-slow'].steps.some((step: { run?: string }) =>
+      step.run?.includes('bun test test/enrich-owner-contact-perf.slow.test.ts'))).toBe(true);
+  });
+
   it('runs export-scale and reconcile-crash exactly once per event outside the unit matrix', () => {
     const allFiles = [1, 2, 3, 4].flatMap(s => dryRunList(s, 4));
     expect(allFiles).not.toContain('test/export-scale.slow.test.ts');
@@ -131,21 +145,17 @@ describe('test-shard.sh — exclusion contract', () => {
 });
 
 describe('test-shard.sh — LPT balance contract', () => {
-  // LPT balances WALLCLOCK (sum of weights), not file count. When real
-  // weights are loaded from scripts/test-weights.json, shards with
-  // heavier files have FEWER files — that's the optimization working.
-  // We assert wallclock balance via the imbalance ratio (≤1.5).
-
-  // Read weights from the committed JSON. If it doesn't exist yet (early
-  // in the wave) or is empty, we degrade to cold-start round-robin and
-  // assert file-count balance instead.
+  // LPT balances WALLCLOCK (sum of weights), not file count. Shard weights live
+  // in CI cache / .context/shard-weights (never committed to git). On a cold
+  // cache we degrade deterministically to uniform weights; with cached weights
+  // (via GBRAIN_SHARD_WEIGHTS_DIR) wallclock imbalance stays ≤ 1.5.
   let weightsMap = new Map<string, number>();
   let weightsLoaded = false;
   beforeAll(() => {
     try {
       const fs = require('fs');
       const path = require('path');
-      const p = path.resolve(REPO_ROOT, 'scripts/test-weights.json');
+      const p = path.resolve(REPO_ROOT, '.context/shard-weights/test-weights.json');
       if (fs.existsSync(p)) {
         const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
         for (const [k, v] of Object.entries(raw)) {
@@ -158,34 +168,30 @@ describe('test-shard.sh — LPT balance contract', () => {
     }
   });
 
-  function totalsFor(shards: string[][]): number[] {
-    // p75 fallback mirroring sharding.ts's computeQuantile choice (the
-    // weight distribution is right-skewed and missing files skew heavy).
-    const sorted = Array.from(weightsMap.values()).sort((a, b) => a - b);
-    const fallback = weightsLoaded
+  function totalsFor(shards: string[][], w: Map<string, number> = weightsMap, loaded = weightsLoaded): number[] {
+    const sorted = Array.from(w.values()).sort((a, b) => a - b);
+    const fallback = loaded
       ? sorted[Math.min(sorted.length - 1, Math.ceil(0.75 * sorted.length) - 1)] ?? 30
       : 1;
     return shards.map((s) =>
-      s.reduce((acc, f) => acc + (weightsMap.get(f) ?? fallback), 0),
+      s.reduce((acc, f) => acc + (w.get(f) ?? fallback), 0),
     );
   }
 
-  // CI runs THIS many shards (test.yml matrix). The old version of this
-  // test asserted 4- and 6-shard splits — configurations nothing runs.
-  const CI_SHARDS = 8;
+  const CI_SHARDS = UNIT_SHARDS;
 
   it('CI_SHARDS matches the test.yml matrix (parsed, not regexed)', () => {
     const fs = require('fs');
     const yaml = require('js-yaml');
     const wf = yaml.load(
       fs.readFileSync(resolve(REPO_ROOT, '.github/workflows/test.yml'), 'utf8'),
-    ) as { jobs: { test: { strategy: { matrix: { shard: unknown[] } } } } };
-    const matrix = wf.jobs.test.strategy.matrix.shard;
-    expect(Array.isArray(matrix)).toBe(true);
-    expect(matrix.length).toBe(CI_SHARDS);
+    ) as { jobs: { test: { strategy: { matrix: { shards: number[][] } } } } };
+    const packs = wf.jobs.test.strategy.matrix.shards;
+    expect(Array.isArray(packs)).toBe(true);
+    expect(packs.flat()).toEqual(Array.from({ length: CI_SHARDS }, (_, i) => i + 1));
   });
 
-  it(`${CI_SHARDS}-shard wallclock imbalance ratio ≤ 1.5 (the configuration CI actually runs)`, () => {
+  it(`${CI_SHARDS}-shard imbalance ratio ≤ 1.5 on cold fallback`, () => {
     const shards = Array.from({ length: CI_SHARDS }, (_, i) => dryRunList(i + 1, CI_SHARDS));
     for (const s of shards) expect(s.length).toBeGreaterThan(0);
     const totals = totalsFor(shards);
@@ -193,26 +199,44 @@ describe('test-shard.sh — LPT balance contract', () => {
     expect(ratio).toBeLessThanOrEqual(1.5);
   }, 60_000);
 
-  // The two guards below are what make the ratio assertion above MEAN
-  // something: recomputing totals with the same weights the partitioner
-  // used is near-tautological — unless the weights actually cover the
-  // corpus and refer to real files. Weight rot (files added without a
-  // re-mine, or renamed away from their entries) used to be invisible:
-  // 45% of the corpus once rode a 30ms median fallback while really
-  // averaging ~4s, and the "balanced" partition was balanced on fiction.
-  it('weights cover ≥70% of matrix-eligible files (anti-rot gate)', () => {
+  it('weighted LPT via GBRAIN_SHARD_WEIGHTS_DIR balances skewed runtimes within 1.5x', () => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
     const all = Array.from(
-      new Set(Array.from({ length: CI_SHARDS }, (_, i) => dryRunList(i + 1, CI_SHARDS)).flat()),
+      new Set(Array.from({ length: 4 }, (_, i) => dryRunList(i + 1, 4)).flat()),
     );
-    expect(all.length).toBeGreaterThan(0);
-    const covered = all.filter((f) => weightsMap.has(f)).length;
-    const coverage = covered / all.length;
-    // Regenerate from the latest green Test run:
-    //   bun run scripts/mine-shard-weights.ts --run <run id>
-    expect(coverage).toBeGreaterThanOrEqual(0.7);
+    expect(all.length).toBeGreaterThan(20);
+    const w = new Map<string, number>();
+    const raw: Record<string, number> = {};
+    all.forEach((f, idx) => {
+      const ms = ((idx * 37) % 100 + 1) * 100;
+      w.set(f, ms);
+      raw[f] = ms;
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gbrain-test-shard-weights-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'test-weights.json'), JSON.stringify(raw));
+      const shards = Array.from({ length: 4 }, (_, i) =>
+        execFileSync('bash', [SHARD_SH, '--dry-run-list', String(i + 1), '4'], {
+          cwd: REPO_ROOT,
+          encoding: 'utf-8',
+          env: { ...process.env, GBRAIN_SHARD_WEIGHTS_DIR: dir },
+        })
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
+      expect(shards.flat().sort()).toEqual([...all].sort());
+      const totals = totalsFor(shards, w, true);
+      expect(Math.max(...totals) / Math.min(...totals)).toBeLessThanOrEqual(1.5);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }, 60_000);
 
-  it('no stale weight keys — every entry names a tracked file', () => {
+  it('if local cached weights exist, every entry names a tracked file', () => {
+    if (!weightsLoaded) return;
     const tracked = new Set(
       execFileSync('git', ['ls-files', 'test', 'evals'], { cwd: REPO_ROOT, encoding: 'utf-8' })
         .split('\n')
@@ -238,20 +262,29 @@ describe('test-shard.sh — execution order contract', () => {
   // reached the shard process and cross-file pollution depended on the
   // runner's filesystem. Drive the real script with a fake partitioner
   // that reverses the sorted list, and the real Bun on tiny fixture files.
-  it('runs the shard files in the planned order', () => {
-    const { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('fs');
+  it.each([
+    { receipts: true, coverage: false },
+    { receipts: true, coverage: true },
+    { receipts: false, coverage: true },
+    { receipts: false, coverage: false },
+  ])('runs the shard files in the planned order (receipts=$receipts, coverage=$coverage)', ({ receipts, coverage }) => {
+    const { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('fs');
     const { tmpdir } = require('os');
     const { join } = require('path');
     const root = mkdtempSync(join(tmpdir(), 'gbrain-test-shard-order-'));
     try {
-      for (const dir of ['scripts/lib', 'test', 'evals', 'bin']) mkdirSync(join(root, dir), { recursive: true });
+      for (const dir of ['scripts/lib', 'src', 'test', 'evals', 'bin']) mkdirSync(join(root, dir), { recursive: true });
+      execFileSync('git', ['init', '-q', root]);
+      execFileSync('git', ['-C', root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'fixture']);
       copyFileSync(SHARD_SH, join(root, 'scripts/test-shard.sh'));
       copyFileSync(resolve(REPO_ROOT, 'scripts/lib/test-env.sh'), join(root, 'scripts/lib/test-env.sh'));
+      writeFileSync(join(root, 'src/record.ts'),
+        `import { appendFileSync } from 'fs';\nexport function record(name: string) { appendFileSync(process.env.ORDER_LOG!, name + '\\n'); }\n`);
       const names = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot'];
       for (const name of names) {
         writeFileSync(join(root, `test/${name}.test.ts`),
-          `import { test } from 'bun:test';\nimport { appendFileSync } from 'fs';\n` +
-          `test('${name}', () => { appendFileSync(process.env.ORDER_LOG!, '${name}\\n'); });\n`);
+          `import { test } from 'bun:test';\nimport { record } from '../src/record.ts';\n` +
+          `test('${name}', () => { record('${name}'); });\n`);
       }
       writeFileSync(join(root, 'bin/bun'), `#!/usr/bin/env bash
 set -eu
@@ -271,8 +304,8 @@ exec "$REAL_BUN" "$@"
         ORDER_LOG: join(root, 'order.log'),
         ARGV_LOG: join(root, 'argv.log'),
         GBRAIN_NO_SNAPSHOT: '1',
-        GBRAIN_TEST_RECEIPT_DIR: join(root, 'receipts'),
-        COVERAGE_DIR: '',
+        GBRAIN_TEST_RECEIPT_DIR: receipts ? join(root, 'receipts') : '',
+        COVERAGE_DIR: coverage ? join(root, 'coverage') : '',
       };
       const planned = execFileSync('bash', [join(root, 'scripts/test-shard.sh'), '--dry-run-list', '1', '1'], { cwd: root, encoding: 'utf-8', env })
         .split('\n').filter(Boolean);
@@ -281,19 +314,72 @@ exec "$REAL_BUN" "$@"
       const argv = readFileSync(join(root, 'argv.log'), 'utf-8').split('\n').filter((a: string) => a.endsWith('.test.ts'));
       expect(argv).toEqual(planned.map(f => `./${f}`));
       expect(readFileSync(join(root, 'order.log'), 'utf-8').split('\n').filter(Boolean)).toEqual([...names].reverse());
-      // Receipt mode forces the single-invocation xargs tripwire, and the
-      // receipt `.files` plus Bun's JUnit report keep the canonical bare
-      // names in planned order, so the ledger matches assigned to executed.
       const rawArgv = readFileSync(join(root, 'argv.log'), 'utf-8').split('\n');
-      expect(rawArgv.some((a: string) => a.startsWith('--reporter-outfile='))).toBe(true);
-      const receiptDir = join(root, 'receipts');
-      const id = 'unit--s1of1--primary';
-      expect(readFileSync(join(receiptDir, `${id}.files`), 'utf-8').split('\n').filter(Boolean)).toEqual(planned);
-      expect(readFileSync(join(receiptDir, `${id}.receipt`), 'utf-8')).toContain('exit=0');
-      const junit = readFileSync(join(receiptDir, `${id}.junit.xml`), 'utf-8');
-      const suites = [...junit.matchAll(/<testsuite name="([^"]+)"[^>]*file="([^"]+)"/g)].map(m => m[2]);
-      expect(suites).toEqual(planned);
-      expect([...junit.matchAll(/<testcase /g)]).toHaveLength(names.length);
+      expect(rawArgv.some((a: string) => a.startsWith('--reporter-outfile='))).toBe(receipts);
+      expect(rawArgv.includes('--coverage')).toBe(coverage);
+      if (receipts) {
+        // Both the assignment and the single report contain every file in order.
+        const receiptDir = join(root, 'receipts');
+        const id = 'unit--s1of1--primary';
+        expect(readFileSync(join(receiptDir, `${id}.files`), 'utf-8').split('\n').filter(Boolean)).toEqual(planned);
+        expect(readFileSync(join(receiptDir, `${id}.receipt`), 'utf-8')).toContain('exit=0');
+        const junit = readFileSync(join(receiptDir, `${id}.junit.xml`), 'utf-8');
+        const suites = [...junit.matchAll(/<testsuite name="([^"]+)"[^>]*file="([^"]+)"/g)].map(m => m[2]);
+        expect(suites).toEqual(planned);
+        expect([...junit.matchAll(/<testcase /g)]).toHaveLength(names.length);
+      }
+      if (coverage) {
+        expect(existsSync(join(root, 'coverage/shard/lcov.info'))).toBe(true);
+        expect(JSON.parse(readFileSync(join(root, 'coverage/lane-manifest.json'), 'utf-8'))).toMatchObject({ lcovCount: 1, complete: true });
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('isolates per-shard GBRAIN_HOME without overriding HOME and cleans it up on exit', () => {
+    const { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('fs');
+    const { tmpdir } = require('os');
+    const { join } = require('path');
+    const root = mkdtempSync(join(tmpdir(), 'gbrain-test-shard-home-'));
+    try {
+      for (const dir of ['scripts/lib', 'test', 'evals', 'bin', 'ambient-home', 'user-home']) mkdirSync(join(root, dir), { recursive: true });
+      copyFileSync(SHARD_SH, join(root, 'scripts/test-shard.sh'));
+      copyFileSync(resolve(REPO_ROOT, 'scripts/lib/test-env.sh'), join(root, 'scripts/lib/test-env.sh'));
+      writeFileSync(join(root, 'test/check-home.test.ts'),
+        "import { test } from 'bun:test';\nimport { writeFileSync } from 'fs';\n" +
+        "test('records env', () => { writeFileSync(process.env.ENV_LOG!, JSON.stringify({ home: process.env.HOME, gbrainHome: process.env.GBRAIN_HOME })); });\n");
+      writeFileSync(join(root, 'bin/bun'), [
+        '#!/usr/bin/env bash',
+        'set -eu',
+        'if [ "$1" = run ] && [ "$2" = scripts/sharding.ts ]; then',
+        '  cat',
+        '  exit 0',
+        'fi',
+        '[ "$1" = test ] || exit 1',
+        'exec "$REAL_BUN" "$@"',
+        '',
+      ].join('\n'));
+      chmodSync(join(root, 'bin/bun'), 0o755);
+      const ambientHome = join(root, 'ambient-home');
+      const userHome = join(root, 'user-home');
+      const envLog = join(root, 'env.json');
+      const env = {
+        ...process.env,
+        PATH: `${join(root, 'bin')}:${process.env.PATH}`,
+        REAL_BUN: process.execPath,
+        HOME: userHome,
+        GBRAIN_HOME: ambientHome,
+        ENV_LOG: envLog,
+        GBRAIN_NO_SNAPSHOT: '1',
+        COVERAGE_DIR: '',
+      };
+      execFileSync('bash', [join(root, 'scripts/test-shard.sh'), '1', '1'], { cwd: root, encoding: 'utf-8', env, stdio: 'pipe' });
+      const seen = JSON.parse(readFileSync(envLog, 'utf-8')) as { home: string; gbrainHome: string };
+      expect(seen.home).toBe(userHome);
+      expect(seen.gbrainHome).not.toBe(ambientHome);
+      expect(seen.gbrainHome).toContain('gbrain-shard-1.');
+      expect(existsSync(seen.gbrainHome)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

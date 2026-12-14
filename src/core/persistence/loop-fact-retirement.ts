@@ -31,6 +31,7 @@ import { formatFenceDate, type ParsedFact } from '../facts-fence.ts';
 import { strikeFenceRow } from '../facts/forget.ts';
 import type { PreparedMutation } from './coordinator.ts';
 import type { WriteRequest } from './model.ts';
+import { requireLegacyPart5Sql } from '../legacy-part5-surface.ts';
 
 /** The coordinator operation: the MCP op the caller was granted, so remote grants authorize it unchanged. */
 export const LOOP_FACT_RETIREMENT_OPERATION = 'loops_close';
@@ -155,11 +156,11 @@ export async function retireLoopFact(ctx: OperationContext, loopId: number): Pro
       "SELECT incarnation, archived, local_path, config->>'kind' AS kind FROM sources WHERE id=$1", [sourceId]);
     if (!source || source.archived) return { fact_expired: false, retryable: false, reason: 'source_changed' };
     const slug = fact.source_markdown_slug ?? 'memory/unattributed';
-    const target = await resolveFactWriteTarget(engine, sourceId, source);
+    const snapshot = await engine.readPageSnapshot(slug, { sourceId });
+    const target = await resolveFactWriteTarget(engine, sourceId, source, { fileBacked: Boolean(snapshot?.page.source_path), remote: ctx.remote !== false });
     if (target.kind === 'unbound') return { fact_expired: false, retryable: true, reason: 'owner_unavailable' };
     const authority = await submissionAuthority(scoped, LOOP_FACT_RETIREMENT_OPERATION, sourceId, source.incarnation, slug);
     if (target.databaseOnlyReason) authority.databaseOnlyReason = target.databaseOnlyReason;
-    const snapshot = await engine.readPageSnapshot(slug, { sourceId });
     const intent = { kind: LOOP_FACT_RETIREMENT_KIND, loop_id: loopId };
     const row = await admitWrite(engine, {
       principal, operation: LOOP_FACT_RETIREMENT_OPERATION, sourceId, sourceIncarnation: source.incarnation, slug, pageId: snapshot?.page.id ?? null,
@@ -195,6 +196,7 @@ export async function loopFactDrift(db: BrainEngine, sourceIds: string[], loopId
 
 /** A loop already closed whose commitment fact is still active (the retry path of `loops_close`); `sourceId` null is unscoped. */
 export async function closedLoopWithActiveFact(db: BrainEngine, sourceId: string | null, loopId: number): Promise<{ id: number; status: string; fact_id: number } | null> {
+  requireLegacyPart5Sql(db, 'closedLoopWithActiveFact');
   const [row] = await db.executeRaw<{ id: number; status: string; fact_id: number }>(
     `SELECT l.id, l.status, l.fact_id FROM open_loops l JOIN facts f ON f.id=l.fact_id
       WHERE l.id=$1 AND ($2::text IS NULL OR l.source_id=$2) AND l.status IN ('done','dropped') AND f.expired_at IS NULL`, [loopId, sourceId]);

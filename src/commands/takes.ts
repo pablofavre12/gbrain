@@ -17,20 +17,28 @@
  * retains read/maintenance command parsing and presentation.
  */
 
+import { normalizeSlug } from '../core/utils.ts';
+import { isWriteTargetContained, isHostAbsolutePath, msysToNativePath } from '../core/path-confine.ts';
+import { resolveSourceLocalFilePath } from '../core/markdown.ts';
+import { scannerSlugRootMode } from '../core/write-through.ts';
+import { readOnlyCheckout } from '../core/persistence/mirror-read-only.ts';
+import { withNormalizedSlugParams } from '../core/ops/slug-params.ts';
+import { storedWriteSlug } from '../core/persistence/legacy-slug-put.ts';
 import { resolve as resolvePath } from 'node:path';
 import { existsSync } from 'node:fs';
 import type { BrainEngine } from '../core/engine.ts';
-import type { OperationError } from '../core/ops/contract.ts';
+import type { Page } from '../core/types.ts';
+import type { Operation, OperationContext, OperationError } from '../core/ops/contract.ts';
 import { usageError } from '../cli/cli-error.ts';
 import {
   TakesWriteError,
 } from '../core/takes-write.ts';
 import { resolveSourceId } from '../core/source-resolver.ts';
-import { resolveOwnerHolder } from '../core/owner-holder.ts';
+import { DEFAULT_OWNER_HOLDER, resolveOwnerHolder, resolveOwnerHolders } from '../core/owner-holder.ts';
 import { embedStaleTakes } from '../core/embed-takes.ts';
 import { assertBrainEmbeddingEnabled } from '../core/embedding-dim-check.ts';
 import { loadConfig } from '../core/config.ts';
-import { embedQuery } from '../core/embedding.ts';
+import { embedQueryWithPrefix } from '../core/search/query-prefix.ts';
 import {
   listPendingProposals,
   acceptProposal,
@@ -48,22 +56,6 @@ function flagValue(args: string[], name: string): string | undefined {
 
 function flagPresent(args: string[], name: string): boolean {
   return args.includes(name);
-}
-
-async function resolveBrainDir(engine: BrainEngine | null, explicitDir: string | null): Promise<string> {
-  if (explicitDir) {
-    if (!existsSync(explicitDir)) {
-      console.error(`--dir path does not exist: ${explicitDir}`);
-      process.exit(1);
-    }
-    return explicitDir;
-  }
-  if (engine) {
-    const configured = await engine.getConfig('sync.repo_path');
-    if (configured && existsSync(configured)) return configured;
-  }
-  console.error('No brain directory configured. Pass --dir <path> or run `gbrain init` first.');
-  process.exit(1);
 }
 
 /**
@@ -98,13 +90,45 @@ async function resolveTakesSourceId(engine: BrainEngine): Promise<string> {
   return resolveSourceId(engine, null);
 }
 
+/**
+ * The stored slug of the page a typed name reads, chosen as `takes_list` (and `get_page`) choose it: the name as typed, then
+ * its lowercase, then its normal form, a live page before a deleted one, and where none of those holds a page the one other
+ * stored spelling that normalizes to the same slug. It reads every source, as `takes list` does. A name already in normal form
+ * is returned as it is. Two pages stored under spellings of one slug, with neither typed, are refused and named on stderr.
+ */
+async function readSlug(engine: BrainEngine, typed: string): Promise<string> {
+  let chosen = normalizeSlug(typed);
+  const pick = withNormalizedSlugParams(
+    { name: 'takes_list', mutating: false } as Operation,
+    async (_ctx, params) => { chosen = String(params.page_slug); return null; },
+  );
+  const ctx = {
+    engine, config: loadConfig() ?? { engine: engine.kind },
+    logger: { info: console.error, warn: console.error, error: console.error }, dryRun: false, remote: false,
+  } as OperationContext;
+  try {
+    await pick(ctx, { page_slug: typed });
+  } catch (err) {
+    const e = err as { message?: string; suggestion?: string; detail?: string };
+    if (e.detail !== 'ambiguous_slug') throw err;
+    console.error(`${e.message}${e.suggestion ? ` ${e.suggestion}` : ''}`);
+    process.exit(1);
+  }
+  return chosen;
+}
+
 // --- Subcommands ---
 
 async function cmdList(engine: BrainEngine, args: string[]): Promise<void> {
   // #2079: slug is optional. `gbrain takes list` (no slug) lists ALL active
   // takes — CLI parity with the takes_list operation. A leading flag is not
   // a slug.
-  const slug = args[0] && !args[0].startsWith('-') ? args[0] : undefined;
+  const typed = args[0] && !args[0].startsWith('-') ? args[0] : undefined;
+  // #7271: there is no status filter here; an ignored --status read as a filtered list.
+  if (args.includes('--status')) {
+    console.error('takes list has no --status filter: it lists active takes, and --expired lists superseded ones. Proposed takes wait in the proposal queue: gbrain takes propose --json');
+    process.exit(1);
+  }
   const json = flagPresent(args, '--json');
   const holder = flagValue(args, '--who');
   const kind = flagValue(args, '--kind') as string | undefined;
@@ -139,6 +163,8 @@ async function cmdList(engine: BrainEngine, args: string[]): Promise<void> {
     process.exit(1);
   }
 
+  // The page stored under the name as typed (capitals, decomposed accents) is the page asked for; see readSlug.
+  const slug = typed === undefined ? undefined : await readSlug(engine, typed);
   const takes = await engine.listTakes({
     page_slug: slug,
     holder,
@@ -147,6 +173,7 @@ async function cmdList(engine: BrainEngine, args: string[]): Promise<void> {
     sortBy: sort,
     limit,
     offset,
+    eligibility: {},
   });
 
   if (json) {
@@ -154,7 +181,7 @@ async function cmdList(engine: BrainEngine, args: string[]): Promise<void> {
     return;
   }
 
-  const scope = slug ?? 'this brain';
+  const scope = typed ?? 'this brain';
   if (takes.length === 0) {
     console.log(`No takes on ${scope}.`);
     return;
@@ -184,23 +211,17 @@ async function cmdSearch(engine: BrainEngine, args: string[]): Promise<void> {
     await assertBrainEmbeddingEnabled(engine, loadConfig());
     const { validateEmbeddingCreds } = await import('../core/embed-preflight.ts');
     validateEmbeddingCreds();
-    const queryEmbedding = await embedQuery(query);
-    hits = await engine.searchTakesVector(queryEmbedding, { limit });
+    const queryEmbedding = await embedQueryWithPrefix(engine, query);
+    hits = await engine.searchTakesVector(queryEmbedding, { limit, eligibility: {} });
   } else {
-    hits = await engine.searchTakes(query, { limit });
+    hits = await engine.searchTakes(query, { limit, eligibility: {} });
   }
   if (json) {
     console.log(JSON.stringify(hits, null, 2));
     return;
   }
-  if (hits.length === 0) {
-    console.log(`No ${semantic ? 'semantic ' : ''}takes match "${query}".`);
-    return;
-  }
-  for (const h of hits) {
-    const score = Number(h.score).toFixed(2);
-    console.log(`${h.page_slug}#${h.row_num} [${h.kind} • ${h.holder} • w=${Number(h.weight).toFixed(2)} • s=${score}]\n  ${h.claim}\n`);
-  }
+  const { formatTakesSearchHits } = await import('./takes-format.ts');
+  console.log(formatTakesSearchHits(hits, query, { semantic }));
 }
 
 async function cmdEmbed(engine: BrainEngine, args: string[]): Promise<void> {
@@ -247,16 +268,65 @@ async function cmdEmbed(engine: BrainEngine, args: string[]): Promise<void> {
  */
 async function cmdScorecard(engine: BrainEngine, args: string[]): Promise<void> {
   const json = flagPresent(args, '--json');
-  const holder = args[0] && !args[0].startsWith('--') ? args[0] : flagValue(args, '--holder');
+  const rawHolder = args[0] && !args[0].startsWith('--')
+    ? args[0]
+    : (flagValue(args, '--holder') ?? flagValue(args, '--who'));
   const domainPrefix = flagValue(args, '--domain');
+  const sourceId = flagValue(args, '--source-id');
   const since = flagValue(args, '--since');
   const until = flagValue(args, '--until');
+  const groupBy = flagValue(args, '--group-by');
+  const minNRaw = flagValue(args, '--min-n');
+  const fail = (message: string): never => { process.stderr.write(`${message}\n`); process.exit(1); };
+  if (groupBy !== undefined && groupBy !== 'holder' && groupBy !== 'source') fail('--group-by holder|source groups the scorecard by holder or by source.');
+  const minN = minNRaw === undefined ? undefined : Number(minNRaw);
+  if (minN !== undefined && !(Number.isSafeInteger(minN) && minN >= 1)) fail('--min-n requires a positive integer, e.g. --min-n 10.');
   const { PARTIAL_RATE_WARNING_THRESHOLD } = await import('../core/takes-resolution.ts');
 
+  let holder = rawHolder;
+  let holderAllowList: string[] | undefined;
+  if (rawHolder === DEFAULT_OWNER_HOLDER) {
+    const resolvedOwner = await resolveOwnerHolders(engine, { override: rawHolder, remote: false });
+    holder = resolvedOwner.canonical;
+    if (resolvedOwner.holders.length > 1) holderAllowList = resolvedOwner.holders;
+  }
+
   const card = await engine.getScorecard(
-    { holder, domainPrefix, since, until },
-    /* allowList */ undefined, // CLI is local + trusted; MCP path threads allowList from the caller
+    { holder: holderAllowList ? undefined : holder, domainPrefix, since, until, sourceId },
+    holderAllowList, // CLI is local + trusted; allowList aggregates owner aliases when rawHolder === 'self'
   );
+
+  // W7: per-holder or per-source rows from the private forecast journal.
+  let printGroups = () => {};
+  if (groupBy) {
+    const { readScorecardGroups, SCORECARD_DEFAULT_MIN_N } = await import('../core/forecast-journal.ts');
+    const query = {
+      ...(sourceId ? { sourceId } : {}),
+      ...(holderAllowList ? { holders: holderAllowList } : holder ? { holder } : {}),
+      ...(domainPrefix ? { about: domainPrefix } : {}),
+      ...(since ? { since } : {}),
+      ...(until ? { until } : {}),
+    };
+    const { groups, totals: journal } = await readScorecardGroups(engine, {
+      ...query,
+      groupBy: groupBy as 'holder' | 'source',
+      ...(minN !== undefined ? { minN } : {}),
+    });
+    if (json) {
+      console.log(JSON.stringify({ ...card, groups, journal }, null, 2));
+      return;
+    }
+    const f = (n: number | null, digits = 3) => n === null ? '—' : n.toFixed(digits);
+    printGroups = () => {
+      console.log('');
+      console.log(`## By ${groupBy} (min_n=${minN ?? SCORECARD_DEFAULT_MIN_N}; ${journal.predictions} predictions, ${journal.unresolved} unresolved)`);
+      for (const g of groups) {
+        const interval = g.accuracy_wilson95 ? `[${f(g.accuracy_wilson95[0])}, ${f(g.accuracy_wilson95[1])}]` : '—';
+        console.log(`  ${g.key}  n=${g.n}  accuracy=${f(g.accuracy)}  shrunk=${f(g.accuracy_shrunk)}  wilson95=${interval}  recent=${f(g.accuracy_recent)}  ` +
+          `Brier=${f(g.brier, 4)}  skill=${f(g.brier_skill)}  citations=${g.citations}  unresolved=${g.unresolved} (${g.overdue} overdue)${g.low_n ? '  low_n' : ''}`);
+      }
+    };
+  }
 
   if (json) {
     console.log(JSON.stringify(card, null, 2));
@@ -269,7 +339,12 @@ async function cmdScorecard(engine: BrainEngine, args: string[]): Promise<void> 
   // depends on this output rendering when resolved=0 but unresolvable_count>0.
   const unresolvableCount = card.unresolvable_count ?? 0;
   if (card.resolved === 0 && unresolvableCount === 0) {
-    console.log(`No resolved bets yet${holder ? ` for ${holder}` : ''}.`);
+    if (card.total_bets > 0) {
+      console.log(`No resolved bets yet${holder ? ` for ${holder}` : ''} (${card.total_bets} unresolved bet(s) remain).`);
+    } else {
+      console.log(`No resolved bets yet${holder ? ` for ${holder}` : ''}.`);
+    }
+    printGroups();
     return;
   }
   const fmt = (n: number | null | undefined, digits = 3) =>
@@ -306,6 +381,87 @@ async function cmdScorecard(engine: BrainEngine, args: string[]): Promise<void> 
     console.log('');
     console.log(`  Note: n=${card.resolved} is small. Brier is noisy below ~100 resolved bets.`);
   }
+  printGroups();
+}
+
+/**
+ * W6: the review surface for grade_takes. The cycle caches a verdict per take
+ * (`take_grade_cache`) and, with auto-resolve off, applies none; this lists
+ * the newest verdict per take so the owner can review them, marking verdicts
+ * whose judge model and prompt the W6 eval did not measure
+ * (`GRADE_TAKES_MEASURED_MODELS`, `GRADE_TAKES_MEASURED_PROMPT_VERSION`).
+ * Trusted local only: there is no MCP op, so a thin client refuses it.
+ */
+async function cmdGrades(engine: BrainEngine, args: string[]): Promise<void> {
+  const json = flagPresent(args, '--json');
+  const verdict = flagValue(args, '--verdict');
+  const minRaw = flagValue(args, '--min-confidence');
+  const limitRaw = flagValue(args, '--limit');
+  const applied = flagPresent(args, '--applied');
+  const unapplied = flagPresent(args, '--unapplied');
+  if (verdict !== undefined && !['correct', 'incorrect', 'partial', 'unresolvable'].includes(verdict)) {
+    console.error(`Invalid --verdict "${verdict}". Expected correct, incorrect, partial or unresolvable.`);
+    process.exit(1);
+  }
+  const minConfidence = minRaw === undefined ? undefined : Number(minRaw);
+  if (minConfidence !== undefined && (!Number.isFinite(minConfidence) || minConfidence < 0 || minConfidence > 1)) {
+    console.error(`Invalid --min-confidence "${minRaw}". Expected a number from 0 to 1.`);
+    process.exit(1);
+  }
+  const limit = limitRaw === undefined ? 50 : Number(limitRaw);
+  if (!Number.isInteger(limit) || limit < 1) {
+    console.error(`Invalid --limit "${limitRaw}". Expected a positive integer.`);
+    process.exit(1);
+  }
+  if (applied && unapplied) {
+    console.error('Error: --applied and --unapplied are mutually exclusive (choose one).');
+    process.exit(1);
+  }
+
+  const { gradeJudgeMeasured } = await import('../core/cycle/grade-takes-measured.ts');
+  const rows = await engine.executeRaw<{
+    take_id: number; source_id: string; page_slug: string; row_num: number; claim: string; holder: string; since_date: string | null;
+    verdict: string; confidence: number; applied: boolean; judge_model_id: string; prompt_version: string; graded_at: string | Date;
+  }>(
+    `SELECT * FROM (
+       SELECT DISTINCT ON (g.take_id)
+              g.take_id, p.source_id, p.slug AS page_slug, t.row_num, t.claim, t.holder, t.since_date,
+              g.verdict, g.confidence, g.applied, g.judge_model_id, g.prompt_version, g.graded_at
+         FROM take_grade_cache g
+         JOIN takes t ON t.id = g.take_id
+         JOIN pages p ON p.id = t.page_id
+        WHERE p.deleted_at IS NULL
+        ORDER BY g.take_id, g.graded_at DESC
+     ) latest
+     WHERE ($1::text IS NULL OR verdict = $1)
+       AND ($2::real IS NULL OR confidence >= $2)
+       AND ($3::boolean IS NULL OR applied = $3)
+     ORDER BY graded_at DESC, take_id DESC
+     LIMIT $4`,
+    [verdict ?? null, minConfidence ?? null, applied ? true : unapplied ? false : null, limit],
+  );
+  const grades = rows.map(r => ({
+    ...r,
+    take_id: Number(r.take_id),
+    row_num: Number(r.row_num),
+    confidence: Number(r.confidence),
+    graded_at: r.graded_at instanceof Date ? r.graded_at.toISOString() : String(r.graded_at),
+    judge_measured: gradeJudgeMeasured(r.judge_model_id, r.prompt_version),
+  }));
+
+  if (json) {
+    console.log(JSON.stringify(grades, null, 2));
+    return;
+  }
+  if (grades.length === 0) {
+    console.log('No grade_takes verdicts match.');
+    return;
+  }
+  console.log(`# grade_takes verdicts (newest per take, ${grades.length} shown)`);
+  for (const g of grades) {
+    console.log(`  ${g.page_slug}#${g.row_num} [${g.holder}] ${g.verdict} @ ${g.confidence.toFixed(2)}${g.applied ? ' applied' : ''}  judge ${g.judge_model_id}${g.judge_measured ? '' : ' (not measured by W6)'}  ${g.graded_at.slice(0, 10)}`);
+    console.log(`      ${g.claim}${g.since_date ? `  (made ${g.since_date})` : ''}`);
+  }
 }
 
 /**
@@ -315,7 +471,9 @@ async function cmdScorecard(engine: BrainEngine, args: string[]): Promise<void> 
  */
 async function cmdCalibration(engine: BrainEngine, args: string[]): Promise<void> {
   const json = flagPresent(args, '--json');
-  const holder = args[0] && !args[0].startsWith('--') ? args[0] : flagValue(args, '--holder');
+  const rawHolder = args[0] && !args[0].startsWith('--')
+    ? args[0]
+    : (flagValue(args, '--holder') ?? flagValue(args, '--who'));
   const bucketSizeStr = flagValue(args, '--bucket-size');
   const bucketSize = bucketSizeStr === undefined ? 0.1 : parseFloat(bucketSizeStr);
   if (!Number.isFinite(bucketSize) || bucketSize <= 0 || bucketSize > 1) {
@@ -323,9 +481,17 @@ async function cmdCalibration(engine: BrainEngine, args: string[]): Promise<void
     process.exit(1);
   }
 
+  let holder = rawHolder;
+  let holderAllowList: string[] | undefined;
+  if (rawHolder === DEFAULT_OWNER_HOLDER) {
+    const resolvedOwner = await resolveOwnerHolders(engine, { override: rawHolder, remote: false });
+    holder = resolvedOwner.canonical;
+    if (resolvedOwner.holders.length > 1) holderAllowList = resolvedOwner.holders;
+  }
+
   const buckets = await engine.getCalibrationCurve(
-    { holder, bucketSize },
-    /* allowList */ undefined,
+    { holder: holderAllowList ? undefined : holder, bucketSize },
+    holderAllowList,
   );
 
   if (json) {
@@ -365,6 +531,26 @@ async function cmdCalibration(engine: BrainEngine, args: string[]): Promise<void
  */
 async function cmdPropose(engine: BrainEngine, args: string[], sourceId: string): Promise<void> {
   const json = flagPresent(args, '--json');
+  // GBRA-130 A-25: pages propose_takes held with a failure tombstone after
+  // repeated deterministic extractor failures: list them, or release one page
+  // (or every page) so the next run re-extracts it.
+  if (flagPresent(args, '--failed') || flagPresent(args, '--retry-failed')) {
+    const explicit = flagValue(args, '--source');
+    const target = explicit ? await resolveSourceId(engine, explicit) : sourceId;
+    const { listFailedProposals, retryFailedProposals } = await import('../core/cycle/propose-takes-failures.ts');
+    if (flagPresent(args, '--retry-failed')) {
+      const { released } = await retryFailedProposals(engine, target, flagValue(args, '--slug'));
+      if (json) console.log(JSON.stringify({ source_id: target, released }, null, 2));
+      else console.log(released.length ? `Released ${released.length} page(s) in ${target}; the next propose_takes run re-extracts them: ${released.join(', ')}` : `No held pages in ${target}.`);
+      return;
+    }
+    const failed = await listFailedProposals(engine, target);
+    if (json) { console.log(JSON.stringify(failed, null, 2)); return; }
+    if (failed.length === 0) { console.log(`No pages held by propose_takes in ${target}.`); return; }
+    for (const f of failed) console.log(`${f.slug} (${f.code}, prompt ${f.prompt_version}, held ${f.proposed_at})`);
+    console.log(`Retry one with \`gbrain takes propose --retry-failed --slug <slug> --source ${target}\`, or every page by omitting --slug.`);
+    return;
+  }
   const acceptRaw = flagValue(args, '--accept');
   const rejectRaw = flagValue(args, '--reject');
   if (acceptRaw !== undefined && rejectRaw !== undefined) {
@@ -404,11 +590,15 @@ async function cmdPropose(engine: BrainEngine, args: string[], sourceId: string)
       console.error(`Invalid --kind "${kind}". Expected fact, take, bet or hunch.`);
       process.exit(1);
     }
-    const brainDir = await resolveBrainDir(engine, dirArg ?? null);
+    if (dirArg !== undefined && !existsSync(dirArg)) {
+      console.error(`--dir path does not exist: ${dirArg}`);
+      process.exit(1);
+    }
+    const claim = flagValue(args, '--claim');
     try {
-      const { proposal, rowNum } = await acceptProposal({ engine, brainDir, sourceId, actedBy, config: loadConfig() ?? { engine: 'pglite' },
-        ...(dirArg ? { localDir: resolvePath(dirArg) } : {}) }, id, { claim: flagValue(args, '--claim'), weight, holder: flagValue(args, '--who'), kind });
-      console.log(`Accepted proposal #${id} → take #${rowNum} on ${proposal.page_slug}.`);
+      const { proposal, rowNum } = await acceptProposal({ engine, sourceId, actedBy, config: loadConfig() ?? { engine: 'pglite' },
+        ...(dirArg ? { localDir: resolvePath(dirArg) } : {}) }, id, { claim, weight, holder: flagValue(args, '--who'), kind });
+      console.log(`Accepted proposal #${id} → take #${rowNum} on ${proposal.page_slug}: ${claim ?? proposal.claim_text}`);
     } catch (err) {
       if (err instanceof TakeProposalError) {
         console.error(err.message);
@@ -493,10 +683,26 @@ Subcommands:
                                           Promote a proposal into the page's takes fence (source take_proposals#<id>;
                                           edits mark it "(edited)" and the queue keeps the original text)
   takes propose --reject <id>             Dismiss a proposal
-  takes scorecard [<holder>] [--domain <prefix>] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]
+  takes propose --failed [--source <id>] [--json]
+                                          Pages propose_takes held after repeated extractor failures
+  takes propose --retry-failed [--slug <slug>] [--source <id>] [--json]
+                                          Release held pages so the next propose_takes run re-extracts them
+  takes scorecard [<holder>] [--who h] [--domain <prefix>] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]
                                           Aggregate calibration scorecard (v0.30.0)
-  takes calibration [<holder>] [--bucket-size 0.1] [--json]
+                  [--group-by holder|source] [--min-n N] [--source-id <id>]
+                                          Per-holder or per-source rows from the forecast journal (W7, private)
+  takes journal [--holder h | --who h] [--about <slug-prefix>] [--state resolved|overdue|open|undated]
+                [--since YYYY-MM] [--until YYYY-MM] [--limit N] [--source-id <id>] [--json]
+                                          Every prediction with its time, horizon, state and resolution (W7, private)
+  takes calibration [<holder>] [--who h] [--bucket-size 0.1] [--json]
                                           Calibration curve binned by stated weight (v0.30.0)
+  takes horizon scan [--apply] [--source-id <id>] [--json]
+                                          Preview (or write) each take's stated deadline (W7, private)
+  takes horizon set <slug> --row N --date YYYY-MM-DD | clear <slug> --row N
+                                          Set or clear a take's horizon as the owner
+  takes grades [--verdict v] [--min-confidence 0.95] [--applied|--unapplied] [--limit 50] [--json]
+                                          Review grade_takes verdicts: the newest cached verdict per take,
+                                          newest first; marks verdicts whose judge the W6 eval did not measure
 
 Common flags:
   --dir <path>    Verify the configured canonical directory for mutations
@@ -526,8 +732,11 @@ Common flags:
     // #2411: `takes propose` used to fall through to the slug path and print
     // "No takes on propose." — the LLM proposal queue had no drain surface.
     case 'propose':     return cmdPropose(engine, rest, await resolveTakesSourceId(engine));
+    case 'horizon':     return cmdHorizon(engine, rest);
+    case 'journal':     return cmdJournal(engine, rest);
     case 'scorecard':   return cmdScorecard(engine, rest);
     case 'calibration': return cmdCalibration(engine, rest);
+    case 'grades':      return cmdGrades(engine, rest);
     case 'revisit':     return cmdRevisit(engine, rest);
     case 'extract':     return cmdExtract(engine, rest);
     default:
@@ -542,14 +751,17 @@ Common flags:
  * lifts gradeable claims into the takes fence.
  *
  * Two-gate consent: requires `takes.bootstrap_enabled=true` in config
- * AND explicit --yes flag for any non-dryRun run. Refuses LLM-bearing
- * extraction without both.
+ * AND explicit --yes flag for any model call. Refuses LLM-bearing
+ * extraction without both. `--dry-run` writes nothing: without --yes it
+ * lists the candidate pages and sends nothing to the model; with --yes it
+ * also classifies them.
  */
 async function cmdExtract(engine: BrainEngine, rest: string[]): Promise<void> {
   const sub = rest[0];
   if (sub !== '--from-pages') {
     process.stderr.write(
       'Usage: gbrain takes extract --from-pages [--yes] [--dry-run] [--json] [--source-id <id>] [--max-pages N (clamped to 1000)] [--before <updated_at>,<id>] [--include-covered] [--holder <name>]\n' +
+      '--dry-run writes nothing. Without --yes it lists the candidate pages and sends nothing to the model; --dry-run --yes also classifies them.\n' +
       'Runs progress: pages that already hold takes are skipped, so repeat runs sweep a large corpus in slices. Pass a run\'s next_before to --before to continue past pages that yielded no claims. --include-covered rescans everything (refresh).\n',
     );
     process.exit(1);
@@ -594,7 +806,7 @@ async function cmdExtract(engine: BrainEngine, rest: string[]): Promise<void> {
     }
     process.stderr.write(
       `[takes extract] sends concept/atom/lore/briefing/writing/originals page content to ${modelLabel}.\n` +
-      `Pass --yes to proceed (or --dry-run to preview).\n`,
+      `Pass --yes to proceed, or --dry-run to list the candidate pages without sending anything to the model (--dry-run --yes classifies them and writes nothing).\n`,
     );
     process.exit(1);
   }
@@ -603,6 +815,7 @@ async function cmdExtract(engine: BrainEngine, rest: string[]): Promise<void> {
   const result = await extractTakesFromPages(engine, {
     bootstrapEnabled: true,
     dryRun,
+    yes: skipConfirm,
     sourceIdFilter,
     maxPages,
     before,
@@ -623,6 +836,16 @@ async function cmdExtract(engine: BrainEngine, rest: string[]): Promise<void> {
   }
   if (json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+  // Quoted: the cursor's timestamp contains a space.
+  const next = result.next_before ? `next: --before '${result.next_before}'\n` : '';
+  if (result.dry_run) {
+    process.stdout.write(
+      `takes extract --from-pages (dry-run): ${result.pages_scanned} candidate page(s); nothing was sent to the model and no claims were classified. Add --yes to classify them without writing.\n` +
+      (result.candidates ?? []).map((c) => `  ${c.slug} (${c.source_id})\n`).join('') +
+      next,
+    );
     return;
   }
   // #4473: takes are markdown-canonical — pages the fence writer refused are
@@ -652,10 +875,8 @@ async function cmdExtract(engine: BrainEngine, rest: string[]): Promise<void> {
   }
   process.stdout.write(
     `takes extract --from-pages: ${result.claims_extracted} claim(s) from ${result.pages_scanned} page(s)` +
-    (dryRun ? ' (dry-run)' : '') + '\n',
+    (dryRun ? ' (dry-run)' : '') + '\n' + next,
   );
-  // Quoted: the cursor's timestamp contains a space.
-  if (result.next_before) process.stdout.write(`next: --before '${result.next_before}'\n`);
 }
 
 const BEFORE_CURSOR_RE = /^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}(?::?\d{2})?)?),([1-9]\d{0,15})$/;
@@ -684,6 +905,41 @@ export function parseTakesBeforeCursor(rest: readonly string[]): { updatedAt: st
 }
 
 /**
+ * The Markdown file `takes revisit` opens for the page stored as `slug`. A page that records a file (`pages.source_path`, a
+ * `.md` or `.mdx` path) opens that file, placed under its source's root the way sync and `gbrain repair` place it: the source's
+ * own checkout, else the configured brain repo (`.sources/<id>` for a source other than `default`); a name-only path from an
+ * older import is looked for under the slug's folder. A page that records none opens `<repo>/<slug>.md`. Either path must stay
+ * inside that root, symlinks followed; one that does not is refused, never opened and never created. A page in a read-only
+ * checkout (a mirror, or a clone gbrain pulls) is refused too, since the revisit marker would change a file gbrain never writes.
+ */
+type RevisitTarget = { ok: true; filePath: string } | { ok: false; why: 'outside_root' } | { ok: false; why: 'read_only'; sourceId: string; reason: string };
+
+async function revisitFile(engine: BrainEngine, repoPath: string, slug: string): Promise<RevisitTarget> {
+  const { join } = await import('node:path');
+  const { existsSync, statSync } = await import('node:fs');
+  // The page in the `default` source first, then any source; a live page before a deleted one.
+  let row: Page | null = null;
+  for (const includeDeleted of [false, true]) {
+    row = await engine.getPage(slug, { sourceId: 'default', includeDeleted }) ?? await engine.getPage(slug, { includeDeleted });
+    if (row) break;
+  }
+  if (row) {
+    const reason = await readOnlyCheckout(engine, row.source_id);
+    if (reason) return { ok: false, why: 'read_only', sourceId: row.source_id, reason };
+  }
+  const recorded = row?.source_path?.trim();
+  if (!row || !recorded) {
+    const filePath = join(repoPath, `${slug}.md`);
+    return isWriteTargetContained(filePath, repoPath) ? { ok: true, filePath } : { ok: false, why: 'outside_root' };
+  }
+  const local = (await engine.getSource(row.source_id))?.local_path;
+  const sourceRoot = local ? msysToNativePath(local) : row.source_id === 'default' ? repoPath : join(repoPath, '.sources', row.source_id);
+  const usable = !local || isHostAbsolutePath(sourceRoot) && existsSync(sourceRoot) && statSync(sourceRoot).isDirectory();
+  const filePath = usable ? resolveSourceLocalFilePath(sourceRoot, recorded, slug, await scannerSlugRootMode(engine, row.source_id, sourceRoot)) : null;
+  return filePath && isWriteTargetContained(filePath, sourceRoot) ? { ok: true, filePath } : { ok: false, why: 'outside_root' };
+}
+
+/**
  * v0.36.1.0 (TD4 / D30) — `gbrain takes revisit <slug>` opens $EDITOR on
  * the source page so the user can write a follow-up immediately. The
  * action the admin SPA's "revisit now" link triggers (via a small
@@ -692,9 +948,9 @@ export function parseTakesBeforeCursor(rest: readonly string[]): { updatedAt: st
  * Inserts a `<!-- gbrain:revisit -->` cursor marker at the bottom of the
  * page body so the editor opens with intent visible.
  */
-async function cmdRevisit(_engine: BrainEngine, rest: string[]): Promise<void> {
-  const slug = rest[0];
-  if (!slug) {
+async function cmdRevisit(engine: BrainEngine, rest: string[]): Promise<void> {
+  const typed = rest[0];
+  if (!typed) {
     process.stderr.write('Usage: gbrain takes revisit <slug>\n');
     process.exit(1);
   }
@@ -708,7 +964,16 @@ async function cmdRevisit(_engine: BrainEngine, rest: string[]): Promise<void> {
     process.stderr.write('No brain repo configured. Run `gbrain config set sync.repo_path /path/to/brain`.\n');
     process.exit(1);
   }
-  const filePath = join(repoPath, `${slug}.md`);
+  // The page the typed name selects (see readSlug) owns the file: its recorded file when it has one, else `<slug>.md`.
+  const slug = await readSlug(engine, typed);
+  const target = await revisitFile(engine, repoPath, slug);
+  if (!target.ok) {
+    process.stderr.write(target.why === 'read_only'
+      ? `Refusing to open ${typed}: its source ${target.sourceId} is a read-only checkout (${target.reason}), and the revisit marker would change a file gbrain does not write. Open the file in your editor directly.\n`
+      : `Refusing to open the file recorded for ${typed}: it is not a Markdown file inside the source root.\n`);
+    process.exit(1);
+  }
+  const filePath = target.filePath;
   if (!existsSync(filePath)) {
     process.stderr.write(`Page not found: ${filePath}\n`);
     process.exit(1);
@@ -727,4 +992,109 @@ async function cmdRevisit(_engine: BrainEngine, rest: string[]): Promise<void> {
     process.stderr.write(`Editor exited with status ${result.status ?? 'unknown'}\n`);
   }
   void execFileSync;
+}
+
+/**
+ * W7: the stated horizon of each take (`scan`, preview-first) and the
+ * owner's own horizon (`set`, `clear`), in the private `take_horizons`
+ * table (src/core/takes-horizon.ts). Trusted local only: there is no MCP op,
+ * so a thin client refuses it.
+ */
+async function cmdHorizon(engine: BrainEngine, args: string[]): Promise<void> {
+  const usage = 'Usage: gbrain takes horizon scan [--apply] [--source-id <id>] [--json]\n' +
+    '       gbrain takes horizon set <slug> --row N --date YYYY-MM-DD [--source-id <id>]\n' +
+    '       gbrain takes horizon clear <slug> --row N [--source-id <id>]';
+  const fail = (message: string): never => { process.stderr.write(`${message}\n`); process.exit(1); };
+  const { scanStatedHorizons, setTakeHorizon, clearTakeHorizon } = await import('../core/takes-horizon.ts');
+  const [sub, ...rest] = args;
+  const json = flagPresent(rest, '--json');
+
+  if (sub === 'scan') {
+    const apply = flagPresent(rest, '--apply');
+    const sourceId = flagValue(rest, '--source-id');
+    const scan = await scanStatedHorizons(engine, { apply, ...(sourceId ? { sourceId } : {}) });
+    if (json) {
+      console.log(JSON.stringify({ applied: apply, ...scan }, null, 2));
+      return;
+    }
+    for (const p of scan.proposed) console.log(`  take ${p.take_id}: ${p.horizon_date} (${p.basis}, "${p.phrase}")${p.replaces ? ` replaces ${p.replaces}` : ''}  ${p.claim}`);
+    const tail = `${scan.kept_owner} owner horizon(s) kept, ${scan.unparsed} take(s) state no single deadline.`;
+    if (apply) console.log(`Wrote ${scan.written} stated horizon(s). ${tail}`);
+    else console.log(`${scan.proposed.length} stated horizon(s) to write. ${tail}${scan.proposed.length ? ' Write them with: gbrain takes horizon scan --apply' : ''}`);
+    return;
+  }
+
+  if (sub !== 'set' && sub !== 'clear') fail(usage);
+  const typed = rest[0] && !rest[0].startsWith('-') ? rest[0] : fail(usage);
+  const rowRaw = flagValue(rest, '--row');
+  const row = rowRaw === undefined ? NaN : Number(rowRaw);
+  if (!Number.isSafeInteger(row) || row < 1) fail(`--row requires the take's row number (a positive integer), e.g. --row 1.\n${usage}`);
+  const sourceId = await resolveSourceId(engine, flagValue(rest, '--source-id') ?? null);
+  // The page stored under the exact spelling typed (or its lowercase) first, then the normal form, as an existing-page write resolves it.
+  const slug = await storedWriteSlug(engine, sourceId, typed, normalizeSlug(typed)) ?? normalizeSlug(typed);
+  const [take] = await engine.executeRaw<{ id: number | string }>(
+    `SELECT t.id FROM takes t JOIN pages p ON p.id = t.page_id
+      WHERE p.source_id = $1 AND p.slug = $2 AND t.row_num = $3 AND p.deleted_at IS NULL`,
+    [sourceId, slug, row]);
+  if (!take) fail(`No take ${slug}#${row} on source ${sourceId}. List the page's takes with: gbrain takes ${slug}`);
+  const takeId = Number(take!.id);
+
+  if (sub === 'set') {
+    const date = flagValue(rest, '--date') ?? fail(`--date YYYY-MM-DD is required.\n${usage}`);
+    await setTakeHorizon(engine, takeId, date, 'owner').catch((e: Error) => fail(e.message));
+    console.log(`Set the horizon of ${slug}#${row} to ${date} (owner).`);
+    return;
+  }
+  console.log(await clearTakeHorizon(engine, takeId) ? `Cleared the horizon of ${slug}#${row}.` : `${slug}#${row} had no horizon.`);
+}
+
+/**
+ * W7: the private forecast journal (src/core/forecast-journal.ts). Every
+ * prediction with its prediction time (certified or labelled uncertified),
+ * horizon, state and resolution; the totals keep the unresolved denominator
+ * whatever --state or --limit shows. Trusted local only: there is no MCP op,
+ * so a thin client refuses it.
+ */
+async function cmdJournal(engine: BrainEngine, args: string[]): Promise<void> {
+  const usage = 'Usage: gbrain takes journal [--holder h | --who h] [--about <slug-prefix>] [--state resolved|overdue|open|undated]\n' +
+    '       [--since YYYY-MM] [--until YYYY-MM] [--limit N] [--source-id <id>] [--json]';
+  const fail = (message: string): never => { process.stderr.write(`${message}\n`); process.exit(1); };
+  const { readForecastJournal } = await import('../core/forecast-journal.ts');
+  const state = flagValue(args, '--state');
+  if (state !== undefined && !['resolved', 'overdue', 'open', 'undated'].includes(state)) fail(usage);
+  const limitRaw = flagValue(args, '--limit');
+  const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+  if (limit !== undefined && !(Number.isSafeInteger(limit) && limit >= 1)) fail(`--limit requires a positive integer, e.g. --limit 50.\n${usage}`);
+  const value = (flag: string) => flagValue(args, flag);
+  const rawHolder = value('--holder') ?? value('--who');
+  let holderFilter: { holder?: string; holders?: string[] } = {};
+  if (rawHolder === DEFAULT_OWNER_HOLDER) {
+    const resolvedOwner = await resolveOwnerHolders(engine, { override: rawHolder, remote: false });
+    holderFilter = resolvedOwner.holders.length > 1
+      ? { holders: resolvedOwner.holders }
+      : { holder: resolvedOwner.canonical };
+  } else if (rawHolder) {
+    holderFilter = { holder: rawHolder };
+  }
+  const journal = await readForecastJournal(engine, {
+    ...(value('--source-id') ? { sourceId: value('--source-id') } : {}), ...holderFilter,
+    ...(value('--about') ? { about: value('--about') } : {}), ...(value('--since') ? { since: value('--since') } : {}),
+    ...(value('--until') ? { until: value('--until') } : {}), ...(state ? { state: state as 'resolved' } : {}), ...(limit ? { limit } : {}),
+  });
+  if (flagPresent(args, '--json')) {
+    console.log(JSON.stringify(journal, null, 2));
+    return;
+  }
+  const t = journal.totals;
+  console.log(`${t.predictions} predictions: ${t.resolved} resolved, ${t.unresolved} unresolved (${t.overdue} overdue, ${t.open} open, ${t.undated} undated)`);
+  console.log(`Prediction times certified by the belief ledger: ${t.certified_prediction_times} of ${t.predictions}.`);
+  for (const e of journal.entries) {
+    const predicted = e.prediction.at ? `${e.prediction.at} (${e.prediction.basis}, ${e.prediction.certified ? 'certified' : 'uncertified'})` : 'unknown';
+    const horizon = e.horizon ? `${e.horizon.date} (${e.horizon.basis})` : 'none';
+    const weight = e.weight === null ? '' : ` w=${e.weight.toFixed(2)}`;
+    const resolution = e.resolution ? `  resolved ${e.resolution.quality}${e.resolution.resolved_at ? ` ${e.resolution.resolved_at.slice(0, 10)}` : ''}${e.resolution.resolved_by ? ` by ${e.resolution.resolved_by}` : ''}` : '';
+    const grade = e.grade ? `  grade ${e.grade.verdict} @ ${e.grade.confidence.toFixed(2)}${e.grade.applied ? ' applied' : ''}${e.grade.judge_measured ? '' : ' (judge not measured)'}` : '';
+    console.log(`\n[${e.state}] ${e.page_slug}#${e.row_num}  ${e.holder}${weight}  predicted ${predicted}  horizon ${horizon}${resolution}${grade}\n  ${e.claim}`);
+  }
+  if (journal.entries.length < (state ? t[state as 'resolved'] : t.predictions)) console.log(`\nShowing ${journal.entries.length}; the totals count every match.`);
 }

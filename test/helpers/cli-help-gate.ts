@@ -16,9 +16,10 @@ import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { CLI_COMMANDS } from '../../src/cli/command-table.ts';
 import { ROUTERS } from '../../src/cli/subcommands.ts';
 import { STRICT_SUBCOMMANDS } from '../../src/cli/strict-args.ts';
+import { fileURLToPath } from 'node:url';
 
 export const GATE_PARTS = 4;
-const REPO = new URL('../..', import.meta.url).pathname.replace(/\/$/, '');
+const REPO = fileURLToPath(new URL('../..', import.meta.url)).replace(/\/$/, '');
 const PROBE = join(REPO, 'test/helpers/cli-side-effect-probe.ts');
 /** Files any run may touch without acting: the agent-contract event log is written by the error/exit seam. */
 const TREE_ALLOW = [/^\.gbrain\/agent-contract\//];
@@ -101,7 +102,7 @@ function offlineEnv(root: string, unsuppressed: boolean, log: string): Record<st
     if (v === undefined || k.startsWith('GBRAIN_') || /_API_KEY$|_API_TOKEN$/.test(k) || k === 'DATABASE_URL') continue;
     env[k] = v;
   }
-  Object.assign(env, { HOME: root, GBRAIN_HOME: root, GBRAIN_NON_INTERACTIVE: '1', GBRAIN_NO_RETRY_CONNECT: '1', GBRAIN_TEST_SIDE_EFFECT_LOG: log,
+  Object.assign(env, { HOME: root, GBRAIN_HOME: root, GBRAIN_NON_INTERACTIVE: '1', GBRAIN_NO_RETRY_CONNECT: '1', GBRAIN_TEST_BLOCK_LIVE_TELEMETRY: '1', GBRAIN_TEST_SIDE_EFFECT_LOG: log,
     // Bun's own transpiler cache, kept outside HOME so the tree comparison sees only gbrain's writes.
     BUN_RUNTIME_TRANSPILER_CACHE_PATH: join(tmpdir(), 'gbrain-help-gate-bun-cache') });
   if (unsuppressed) delete env.NODE_ENV;

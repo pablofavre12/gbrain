@@ -26,9 +26,20 @@
     },
     "batchLoadEmotionalInputs#default": {},
     "batchLoadEmotionalInputs#slugs": {},
+    "clearCodeTraversalCache#allSources": {
+      "raw": 1
+    },
+    "clearCodeTraversalCache#sourceId": {
+      "raw": 1
+    },
     "consolidateFact#default": {},
     "countChunklessPagesWithContent#default": {},
     "countChunklessPagesWithContent#sourceId": {},
+    "countDefaultSourceSplit#default": {
+      "raw": 1
+    },
+    "countPagesBy#grouped+since+remote": {},
+    "countPagesBy#totals": {},
     "countStaleChunks#default": {
       "raw": 1
     },
@@ -75,6 +86,8 @@
     "findOrphanPages#inbound": {},
     "findOrphanPages#sourceId": {},
     "findOrphanPages#sourceIds+excludePrivate": {},
+    "findPages#glob+types+sourceIds+remote": {},
+    "findPages#name": {},
     "findTrajectory#default": {},
     "findTrajectory#event": {},
     "findTrajectory#sourceIds+metric+since+until": {},
@@ -95,33 +108,40 @@
     "getCallersOf#default": {},
     "getCallersOf#sourceId": {},
     "getChunkPage#default": {
-      "raw": 1
+      "raw": 2
     },
     "getChunkPage#sourceIds+excludePrivate": {
+      "raw": 2
+    },
+    "getChunkWindows#default": {
       "raw": 1
     },
-    "getChunkWindows#default": {},
-    "getChunkWindows#scopedPrivateSafe": {},
-    "getChunks#default": {
+    "getChunkWindows#scopedPrivateSafe": {
       "raw": 1
+    },
+    "getChunks#default": {
+      "raw": 2
     },
     "getChunks#excludePrivate": {
-      "raw": 1
+      "raw": 2
     },
     "getChunks#includeEmbedding": {
-      "raw": 1
+      "raw": 2
     },
     "getChunks#includeUnsealed": {
-      "raw": 1
+      "raw": 2
     },
     "getChunks#requireSafeChunks": {
-      "raw": 1
+      "raw": 2
     },
     "getChunks#sourceIds": {
-      "raw": 1
+      "raw": 2
     },
     "getChunksWithEmbeddings#default": {},
     "getChunksWithEmbeddings#sourceId+includeUnsealed": {},
+    "getCodeTraversalCache#default": {
+      "raw": 1
+    },
     "getContradictionCacheEntry#default": {},
     "getEdgesByChunk#default": {},
     "getEdgesByChunk#in+edgeType": {},
@@ -165,6 +185,9 @@
     "getScorecard#sourceId": {},
     "getSince#default": {},
     "getSince#kind+sourceId": {},
+    "getSource#default": {
+      "raw": 1
+    },
     "getTags#default": {},
     "getTags#excludePrivate+liveOnly": {},
     "getTags#sourceIds": {},
@@ -204,6 +227,9 @@
       "raw": 3,
       "tx": 1
     },
+    "listActiveSourceConfigs#default": {
+      "raw": 1
+    },
     "listActiveTakesForPages#allowList": {},
     "listActiveTakesForPages#default": {},
     "listAllPageRefs#default": {},
@@ -221,8 +247,12 @@
       "raw": 1
     },
     "listEnrichCandidates#default": {},
+    "listEnrichCandidates#owner-contact": {},
+    "listEnrichCandidates#owner-contact-no-owner": {},
     "listEnrichCandidates#sourceId": {},
     "listEnrichCandidates#sourceIds+reenrich": {},
+    "listEntityKeyRows#after": {},
+    "listEntityKeyRows#default": {},
     "listFactsByEntity#allFilters": {},
     "listFactsByEntity#default": {},
     "listFactsBySession#allFilters": {},
@@ -232,10 +262,20 @@
     "listFactsKeyset#strictTime": {},
     "listFactsSince#allFilters": {},
     "listFactsSince#default": {},
+    "listFiles#default": {},
+    "listFiles#page_slug": {},
     "listFilesForPage#default": {},
+    "listImportOriginDirs#default": {
+      "raw": 1
+    },
+    "listKnownNames#person": {},
+    "listKnownNames#remote": {},
     "listLinkSources#default": {},
     "listLinkSources#sourceId": {},
     "listLinkSources#sourceIds": {},
+    "listLocalPathSources#default": {
+      "raw": 1
+    },
     "listPages#default": {},
     "listPages#effective_after": {},
     "listPages#effective_before": {},
@@ -251,6 +291,10 @@
     "listPages#updated_after": {},
     "listPrefixSampledPages#default": {},
     "listPrefixSampledPages#sourceIds": {},
+    "listSourceLocalPaths#default": {},
+    "listSourceRoutingRows#default": {
+      "raw": 1
+    },
     "listStaleChunks#default": {
       "raw": 1
     },
@@ -283,25 +327,38 @@
       "raw": 4,
       "tx": 1
     },
+    "lockSourceRow#default": {
+      "raw": 1
+    },
     "markPagesAttendanceBlocked#default": {},
     "markPagesExtractedBatch#default": {},
+    "markSourceSynced#default": {
+      "raw": 1
+    },
     "mergeOntologyFact#corroborate": {},
     "mergeOntologyFact#insert": {},
     "mergeOntologyFact#supersede": {},
-    "migrateFactsToCanonical#default": {},
-    "purgeDeletedPages#default": {},
+    "migrateFactsToCanonical#default": {
+      "raw": 1
+    },
+    "purgeDeletedPages#default": {
+      "raw": 4
+    },
     "purgeDeletedPages#dryRun": {},
+    "putCodeTraversalCache#default": {
+      "raw": 1
+    },
     "putContradictionCacheEntry#default": {},
     "putPage#blankBody": {
-      "raw": 4,
+      "raw": 5,
       "tx": 1
     },
     "putPage#default": {
-      "raw": 4,
+      "raw": 5,
       "tx": 1
     },
     "putPage#expectedRevision": {
-      "raw": 4,
+      "raw": 5,
       "tx": 1
     },
     "readEmbeddingStateCounts#full": {
@@ -316,6 +373,9 @@
     "readPageSnapshot#default": {},
     "readPageSnapshot#sourceId": {},
     "readPageSnapshotsBatch#default": {},
+    "readSourceRow#default": {
+      "raw": 1
+    },
     "refreshPageBody#default": {},
     "removeLink#default": {},
     "removeLink#linkSource": {},
@@ -346,16 +406,36 @@
     "resolveSlugs#sourceIds": {},
     "resolveSlugsByPaths#default": {},
     "resolveTake#default": {},
-    "restorePage#default": {},
-    "restorePage#sourceId": {},
+    "restorePage#default": {
+      "raw": 1,
+      "tx": 1
+    },
+    "restorePage#sourceId": {
+      "raw": 1,
+      "tx": 1
+    },
     "revertToVersion#default": {},
     "revertToVersion#sourceId": {},
+    "sampleDefaultHashTwinSlugs#default": {
+      "raw": 1
+    },
+    "sampleImportedDirSlugs#default": {
+      "raw": 1
+    },
+    "sealChunks#default": {
+      "raw": 4,
+      "tx": 1
+    },
+    "sealChunks#expectedRevision": {
+      "raw": 4,
+      "tx": 1
+    },
     "searchKeyword#cjk": {
-      "raw": 3,
+      "raw": 2,
       "tx": 1
     },
     "searchKeyword#cjk+sourceIds+detailLow": {
-      "raw": 3,
+      "raw": 2,
       "tx": 1
     },
     "searchKeywordChunks#cjk": {
@@ -408,11 +488,11 @@
     "traversePathsDetailed#out+sourceId+linkType": {},
     "updatePageContextualRetrievalState#default": {},
     "updateSlug#moved": {
-      "raw": 10,
+      "raw": 19,
       "tx": 1
     },
     "updateSlug#noop": {
-      "raw": 1,
+      "raw": 2,
       "tx": 1
     },
     "updateSourceConfig#default": {},

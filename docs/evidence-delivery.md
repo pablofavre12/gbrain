@@ -15,7 +15,7 @@
 > (`docs/benchmarks/2026-09-30-evidence-auto-v2.md`). Earlier history: whole
 > sessions beat chunks 361/400 against 253/400 while neighbor windows reached
 > only 285–292, and a lexical excerpt selector lost 53/60 → 48/60 (see
-> [`docs/eval/ANSWER_PACKET_RESULTS.md`](eval/ANSWER_PACKET_RESULTS.md)).
+> [`internal/docs/eval/ANSWER_PACKET_RESULTS.md`](../internal/docs/eval/ANSWER_PACKET_RESULTS.md)).
 
 Search returns ranked **chunks**. An agent that needs the surrounding
 conversation or section has to call `get_page` for each hit. Evidence delivery
@@ -82,6 +82,12 @@ Per-call params on `search`, `query`, `recall`:
 
 - `return_unit`: `chunk` | `window` | `section` | `page` | `auto`. Default from
   config `search.return_unit` (default `auto`).
+- `search.long_page_unit` (config only, default `section`): `off` | `window` |
+  `section` | `page` for long non-conversation hits under the implied `auto`; see
+  [Long pages](#long-pages-searchlong_page_unit).
+- `search.long_page_min_chars` (config only, default 20,000): the
+  rendered-body length in characters at which a page counts as long for
+  `search.long_page_unit`.
 - `return_window`: integer 1–3, default from `search.return_window` (default 1).
   Used by `window` (and by the `section` fallback to `window`).
 - Budget: `token_budget` on `search` / `query`, `budget_tokens` on `recall`.
@@ -136,6 +142,15 @@ Think reads `think.return_unit` (default `auto`) and never
 Under `auto`, think renders conversation pages whole and keeps its usual
 excerpts for every other page.
 
+### Query budgets (GBRA-205)
+
+`query`'s `token_budget` without a `return_unit` keeps its chunk-mode
+meaning by default. `gbrain config set search.query_budget_unit auto` makes
+it the same hard cap `search` uses: conversations come back whole or cut,
+packed by `search.auto_packing`. A budget below 32 is then refused.
+`search.evidence_titles` (default off) appends each page block's title to
+its date header line when date headers are on.
+
 ### Date headers
 
 With `search.evidence_date_header` on (default off), every delivered block,
@@ -158,18 +173,77 @@ and its newline are part of `chunk_text`: they count in `delivered.tokens`,
 them first and a cut keeps the header line whole. `recall` facts gain
 `date_header: "[observed 2026-02-10; valid 2026-03-01 to unknown]"`. A fact's
 `observed` date is the observation date of the page it came from
-(`source_markdown_slug`, such as the conversation it was extracted from), and it
-reads `unknown` for a fact kept only in its entity page's facts fence. `valid`
+(`source_markdown_slug`, such as the conversation it was extracted from), read
+under the caller's own page access, and it reads `unknown` for a fact kept only
+in its entity page's facts fence or taken from a page the caller may not read.
+If that read fails, the header reads `unknown` and the response reports the
+degraded stage `fact_observed_date_unavailable` (`recall`:
+`facts_degraded.reason`). The facts block, the temporal fact reserve and the
+facts arm date their fact rows the same way. In the facts block, when the
+question names one date (`questionDate`, the shared temporal grammar), a fact
+said after it ends its header `; told after DATE` and a fact whose `observed`
+is `unknown` ends it `; learn date unknown`:
+`[observed 2026-06-30; valid 2026-02-15 to unknown; told after 2026-04-01]`.
+On a history cue (a word such as before, earlier or previously, or a time the
+question names that has already passed) the block also takes the named
+entity's ended facts, superseded or closed by a past `valid_until`, each with
+its window; a forgotten or withdrawn fact never appears. A fact in a pending
+supersede proposal ends with `(contested by #<id>)` when the caller can read
+the other fact, as `recall` labels it; if that lookup fails the rows carry no
+label and the response reports the degraded stage `contested_unavailable`. `valid`
 starts at the fact's `valid_from`: `remember` sets it from its `valid_from`
 parameter (when the fact was said or became true). A `valid_from` that only
 records the write time (within a minute of `created_at`) reads `unknown`, so a
 header never presents when a fact was written as when it became true. An open
-validity end reads `unknown`. The setting
+validity end reads `unknown`. When a conversation fact carries a slot
+(`location` including headquarters, `employer`, `role`, `team`, `manager`,
+`compensation`, `status`, `plan`, `valuation`, `budget`, or scoped
+`lead` / `vendor`, tagged by a second small call after extraction on facts
+about any live entity page whose page the extractor named exactly, or an
+unbacked two-word name tag),
+the facts block and the temporal fact reserve work out its end
+at read time: the start of the next different value for the same entity and
+slot, when that value came from the same conversation or its fact says the
+value changed (moved, relocated, joined, switched, took over, replaced and
+similar words). Otherwise both values stay open and the end reads `unknown`.
+Nothing is written. Read-time ends apply only to single-valued slots (and
+scoped functional slots such as `lead:ops` or `vendor:cloud`, where distinct
+functions never close one another); multi-valued attributes such as street
+addresses, policies, owners, advisors or projects never end each other. A
+question that asks for history (a history word, "oldest first", "held", a
+timeline, a point in time or years compared, or a single-valued slot named in
+the plural, such as job titles, employers or cities) about one named person or
+company, and not for its current value ("now", "currently", "these days"),
+also gets that entity's dated facts the caller may read, slotted or not,
+across one or several attributes, oldest first, each with its own window,
+inside the block's share and row count. The entity is the page the question names or, when no page
+matches, the one name tag (a name of two or more words saved with no page)
+whose words the question holds in order; two candidates match none. A page
+written later at `people/<tag>` takes over the tag's facts on this read. If
+that read fails the block keeps its other rows and the response reports the
+degraded stage `facts_history_unavailable`. The setting
 applies to `search`, `query`, `recall`, `think` and `assemble_evidence`.
+
+### Tail trim
+
+With `search.evidence_tail_trim` on (default off), an `auto` delivery for
+`search` or `query` drops whole-conversation blocks past the top 3 whose
+search score is under half of rank one's. A block that holds the query's terms
+nearly as fully as rank one (at least 80% of rank one's share of them) is kept:
+a low-scoring session can restate the asked fact with an earlier value, which
+an update question needs. Ranked chunks, saved facts and long pages are never
+dropped, and a delivery without a usable score on every row is unchanged.
+`delivery.tail_trim` reports `{ dropped, kept_by_query_terms }` and
+`dropped_reasons.tail_trim` counts the dropped blocks. On LongMemEval-S
+(development evidence), the trim cut delivered tokens by about 36% on the
+questions it touched, with no measurable loss on three reader models
+([gbrain-evals#185](https://github.com/garrytan/gbrain-evals/pull/185)). The
+library `assembleEvidenceForHits` runs it when the call passes `query` and
+each hit's `score`.
 
 Config keys: `search.return_unit`, `search.return_window`,
 `search.return_budget_default`, `search.return_budget_conversation`,
-`search.return_budget_max_remote`, `search.evidence_date_header`, `search.auto_packing`,
+`search.return_budget_max_remote`, `search.evidence_date_header`, `search.evidence_titles`, `search.evidence_tail_trim`, `search.auto_packing`, `search.query_budget_unit`,
 `search.page_rank_cut`, `search.page_rank_cut_factor`, `think.return_unit`. Kill switch:
 `gbrain config set search.return_unit chunk` and
 `gbrain config set think.return_unit chunk` (or pass `return_unit: "chunk"`
@@ -204,13 +278,92 @@ explicit budget never returns less than `chunk` would, and `budget_used`
 exceeds `budget_tokens` only by such unchanged chunks. An explicit budget
 changes this; see the next section.
 
+### Long pages (`search.long_page_unit`)
+
+On by default as `section`: `search` and `query` deliver a **long
+non-conversation hit** in its section under the implied `auto`, the way `auto`
+already delivers conversations whole. `gbrain config set search.long_page_unit
+window` (or `page`) picks another unit, and `gbrain config set
+search.long_page_unit off` keeps every non-conversation hit its ranked chunk,
+as before the default changed (approved default flip, gbrain-evals#653). Every other hit keeps its ranked chunk
+unchanged. The value is a delivery unit from the table above and the unit
+algorithms are the same; nothing selects passages by term overlap, so the
+delivered unit is always the one around the ranked hit.
+
+**Which unit applies.** One table decides, per call and hit:
+
+| # | Source | When it applies | Unit |
+|---|---|---|---|
+| 1 | `return_unit` on the call | always (`auto` included: an explicit `auto` keeps every non-conversation chunk) | that unit |
+| 2 | `search.return_unit` set to anything but `auto` | `return_unit` omitted | that unit, every hit |
+| 3 | `search.long_page_unit` (unset is `section`; not `off`) | `return_unit` omitted, `search.return_unit` unset or `auto`, no explicit `token_budget`, and the hit is a long non-conversation page | that unit (`delivered.reason: "long_page"`) |
+| 4 | implied `auto` | everything else | conversations whole, other hits their ranked chunk |
+
+The policy is resolved at the `search`/`query` caller and passed to the
+assembler, so `recall`, `think` (`think.return_unit`) and `assemble_evidence`
+never read the key and stay byte-identical with it on. `snippet_chars` does
+not turn it off: a row widened by it (`delivered: {unit, reason: "long_page"}`)
+is exempt from `snippet_chars` and comes back whole, because a head cut would
+drop the tail the unit was widened to reach. The widened row still sits inside
+`search.return_budget_conversation` and the long-page page and input-byte
+limits below, and `snippet_chars` still cuts every other row, ranked chunks
+included (those rows report `delivered: {truncated: true}`). The
+`delivered.unit` and `reason` on the row are what tell the reader why it is
+longer than `snippet_chars`. An explicit `token_budget` keeps it off because the cap (next section) keeps
+its own rules, and `query`'s bare `token_budget` is chunk-mode budgeting anyway.
+The subagent default snippet cap already keeps the implied `auto` on `chunk`.
+
+**What is long.** A page whose rendered body (compiled truth plus timeline;
+compiled truth only under `detail: "low"`) holds at least
+`search.long_page_min_chars` characters (default **20,000**;
+`gbrain config set` refuses anything but a positive whole number, and an
+unusable stored value reads as the default). The size preflight compares the
+stored body's character count; delivery confirms the threshold on the rendered
+text (`pageEvidenceText`), and a page under it keeps its ranked chunk with no
+fallback code. Conversation pages
+(see [Conversation detection](#conversation-detection)) and saved-fact rows are
+never long pages.
+
+**Limits.** One size preflight query reads the character and byte counts of the hit pages
+under the caller's read scope; it never reads a body. Then, in rank order, at
+most **5** long pages (`LONG_PAGE_MAX_PAGES`) holding at most **1,000,000**
+stored-body bytes together (`LONG_PAGE_MAX_INPUT_BYTES`, the timeline counted
+even under `detail: "low"`, since the read returns it) are fetched in one
+bounded batched call of their own, so they can neither slow nor fail the
+conversation fetch. A page that would cross a limit is skipped whole, never
+sliced: bodies are sanitized whole before any cut. Preflight plus fetch,
+fence-overlay reads included, share a cooperative **2,000 ms** deadline (`LONG_PAGE_DEADLINE_MS`). A long page that
+cannot be delivered in its unit keeps its ranked chunk, byte-identical to the
+off path, with `delivered.reason: "long_page_chunk"` and a fallback code
+saying why (below). A preflight that fails or misses the deadline leaves the
+call on the off path.
+
+**Budget.** Long pages are counted in the same delivery budget as
+conversations (`search.return_budget_conversation`, default 24,000, clamped for
+remote callers): unchanged chunks are paid for first, then conversations and
+long pages reserve their matching span and grow in rank order. A long page
+whose matching span no longer fits keeps its ranked chunk
+(`long_page_chunk`, fallback `long_page_over_budget`), so the key never returns
+less than `chunk` would. Only a block's first ranked passage is reserved: a later
+ranked passage on the same page (or conversation) that the budget leaves out
+comes back as its own ranked-chunk row the same way, never dropped.
+
+**Response.** A long-page block is an ordinary delivered row (`delivered.unit`
+is the unit that ran; a `section` with no structure falls back to `window`
+with `no_section_structure`). Lean rows (the remote default) keep
+`delivered: { unit, reason }` on both long-page reasons, plus `truncated: true`
+when cut; every other lean row keeps only `{ truncated: true }`. A response
+with no long page and no conversation is byte-identical to the key off.
+
 ### Explicit budgets (the cap)
 
 When the caller passes a budget (`token_budget` on `query`, `search` and
 `assemble_evidence`, `budget_tokens` on `recall`) and the unit is `auto`, the
 budget is a hard cap on the delivered evidence: the recount of every result's
 title plus `chunk_text` (the evidence, its omission lines, cut markers and
-snippet markers) never exceeds it. JSON fields outside those two (`delivered`,
+snippet markers) never exceeds it, except that a quoted conversation row at
+rank one is kept when its quote fence alone exceeds a very small budget (see
+[Response shape](#response-shape-additive)). JSON fields outside those two (`delivered`,
 spans, scores, the `delivery` meta) are not counted. The four operations share
 one rule:
 
@@ -264,13 +417,17 @@ so a bare budget does not engage the cap.
 
 1. An explicit `snippet_chars` wins: delivered blocks are capped at that many
    characters (spans are clipped, `delivered.truncated` becomes true and
-   `snippet_cap` is reported).
+   `snippet_cap` is reported). The one exemption is a row widened by
+   `search.long_page_unit` (`delivered.reason: "long_page"`): it comes back
+   whole, within `search.return_budget_conversation` and the long-page limits.
 2. Then an explicit `return_unit`: the subagent default snippet cap is skipped
    for its blocks.
 3. Then the subagent default snippet cap (`agent.search_snippet_chars`, 300):
    when it applies, neither the implied `auto` nor a config-level
    `search.return_unit` expands.
-4. Then `search.return_unit` from config, else `auto`.
+4. Then `search.return_unit` from config, else `auto` (with `search.long_page_unit`
+   for long non-conversation hits, whose widened rows are exempt from an
+   explicit `snippet_chars`; see rule 1).
 
 ## Response shape (additive)
 
@@ -292,7 +449,7 @@ so those responses carry neither `delivered` nor `delivery`.
   "revision": "3f0c…",            // pages.knowledge_revision the text was read from
   "unmapped_chunk_ids": [],       // hits whose chunk is no longer in the current revision (present only when non-empty)
   "fallback_reason": "fetch_failed", // present only when the block fell back to the hit chunk text
-  "reason": "conversation_type"     // auto only: conversation_type | conversation_slug | not_conversation | conversation_over_budget
+  "reason": "conversation_type"     // auto only: conversation_type | conversation_slug | not_conversation | conversation_over_budget | saved_fact | long_page | long_page_chunk
 }
 ```
 
@@ -308,12 +465,36 @@ the returned `chunk_text`, computed after every text transformation (sanitizing,
 cuts, omission lines and secret redaction). The text carries no inline markers.
 A hit whose chunk cannot be located is listed in `unmapped_chunk_ids` instead.
 
+A row of third-party text is returned as a quoted excerpt (#7600, #8042,
+`search/transcript-quote.ts`): a page whose type holds someone else's words
+(`conversation`, `meeting`, `slack`, `slack-dm-day`, `slack-thread`,
+`email`, `email-digest`, `imessage`, `imessage-daily`, `transcript`, `chat`)
+or a fact row taken from one (marker `fact <id>`): `facts.source`
+`cli:extract-conversation-facts…`, or a fact whose `source_markdown_slug`,
+`derivation_inputs` or backstop `source_session` page (`sync:<slug>`,
+`put_page:<slug>`) is such a page (the facts backstop's facts).
+Tool-call blocks become a one-line summary, then a marker line and a code
+fence wrap the text. `assemble_evidence`, `search` and `query` quote these
+rows for every caller; `recall` quotes its `results` and `facts` for remote
+callers, and think's prompt quotes them on every run. A remote (MCP)
+reader also gets a row below the owner's trust tier (agent-written, tool
+data, external or unverified origin; GST-687) quoted the same way, by its
+stored tier; only third-party types get tool calls summarized. Its
+`match_spans` index that returned text (a span inside a summarized block
+covers the summary), and its `tokens`, the meta `tokens_delivered` and
+`budget_used` and `evidenceFingerprint` count or hash the fenced text. An
+explicit `snippet_chars` caps the text inside the fence, so the row can run
+longer than the cap by the marker and fence lines. Under `auto` an explicit
+budget pays for the fence, except that a rank-one row is kept when the fence
+alone exceeds a very small budget; budgets under other units do not count it.
+With `date_header`, the header stays the first line of the row, ahead of the marker and the fence.
+
 One result is returned per expanded page, at the page's best rank. `chunk_id`,
 `chunk_index`, `score` and the other ranking fields stay those of the page's
 best-ranked hit (anchor provenance).
 
 Response meta (`_meta.retrieval.delivery` over MCP; top-level `delivery` on
-`recall`):
+`recall` — omitted on happy-path lean remote MCP unless `dropped > 0`, `fallbacks` is non-empty, or `include_meta: true` is set):
 
 ```jsonc
 "delivery": {
@@ -331,13 +512,14 @@ Response meta (`_meta.retrieval.delivery` over MCP; top-level `delivery` on
   "fallbacks": ["budget_clamped"], // distinct non-fatal problem codes, never silent
   "budget_clamped": { "requested": 50000, "max": 32000 },
   "date_header": true,             // only when search.evidence_date_header is on
+  "tail_trim": { "dropped": 1, "kept_by_query_terms": 0 }, // only when search.evidence_tail_trim ran
   "auto_packing": "cap_only"       // explicit auto budgets only: the packing that ran
 }
 ```
 
 `recall` keeps its frozen v1 fields (`chunk`, `evidence`, char/4 packing via
 `budget_tokens`); with a non-`chunk` unit its `results[].chunk` carries the
-delivered text and each result gains `delivered`.
+delivered text and each result gains `delivered` (lean remote MCP keeps citation locators, `truncated`, and long-page / `conversation_over_budget` markers; pass `include_meta: true` for full token accounting).
 
 ### Fallback and drop codes
 
@@ -349,18 +531,23 @@ delivered text and each result gains `delivered`.
 | `no_section_structure` | `section` found no headings or speaker turns. | A `window` block (`delivered.unit: "window"`). |
 | `no_text_chunks` / `anchor_not_located` | No hit could be placed in the page text: no text chunk was in reach and the hit text itself was not found, or none of the located chunks overlap a hit. | The hit chunk (a code chunk without its synthesized header line), `fallback_reason` set. |
 | `page_missing` | A hit carried no page id (cannot be re-authorized by id). | The hit chunk (live hits only), `fallback_reason` set. |
+| `segment_read_failed` | A page stored in segments could not be read around its hits (its stored projection metadata was unusable, or a segment read failed). | The hit chunk (live hits only; cached hits are dropped as `not_readable`), `fallback_reason` set. |
 | `redaction_unmapped` | Secret redaction changed a block. | Redacted block; its spans move to `unmapped_chunk_ids`. |
 | `image_query_unsupported` | `query` with `image`: image hits are never expanded. | Plain image results; meta says so. |
 | `snippet_cap` | An explicit `snippet_chars` cut a block. | Capped block, `truncated: true`. |
 | `budget_clamped` | A remote budget above the max was clamped. | Clamped budget. |
 | `tokenizer_heuristic` | cl100k unavailable; char/4 heuristic used. | Counts from the heuristic. |
 | `date_header_unavailable` | Date headers are on but the page dates could not be read. | Every header reads `[observed unknown]`. |
+| `long_page_pages` / `long_page_bytes` | `search.long_page_unit`: the long page came after 5 long pages, or would cross 1,000,000 stored-body bytes. | Its ranked chunk (`reason: long_page_chunk`). |
+| `long_page_over_budget` | `search.long_page_unit`: the long page's matching span no longer fit the budget. | Its ranked chunk (`reason: long_page_chunk`). |
+| `long_page_deadline` / `long_page_fetch_failed` / `long_page_preflight_failed` | `search.long_page_unit`: the size preflight or the long-page fetch (its fence-overlay reads included) missed the 2,000 ms deadline or failed. | Its ranked chunk (`reason: long_page_chunk`); a failed preflight leaves the call on the off path. |
 | drop `not_readable` | The page is no longer readable by this caller (deleted, private, grant revoked, quarantined, archived source, source outside scope). | Result removed. Never falls back to cached text. |
 | `snippet_marker_omitted` | Under an explicit `auto` budget, a row's allocation could not hold the snippet recovery marker. | Capped block without the marker, `truncated: true`. |
 | drop `budget_floor` | Not even the block's matching span fits the remaining budget. | Result removed (rank one is instead cut to fit). Under `auto` without an explicit budget nothing is dropped for budget: the conversation keeps its ranked chunks. |
 | drop `budget_note` | Explicit `auto` budget: a non-conversation chunk after rank one did not fit, or came after one that did not. | Result removed. |
 | drop `breadth_cap` | `breadth_capped`: the conversation is past the prefix whose target windows fit. | Result removed. |
 | drop `budget_recount` | Explicit `auto` budget: the final recount (after redaction and snippet markers) left no room for the row's title and a body. | Result removed. |
+| drop `weak_keyword_tail` | Keyword-only search page 1: low-score (`< 0.15`) OR-relaxed `weak_keyword` rows past the 5-row cap (skipped on explicit `match: "keyword"`). | Tail noise rows removed and delivery counters reconciled; remaining low-score OR-relaxed `weak_keyword` blocks cap at 300 characters unless `snippet_chars`, `return_unit`, or `match: "keyword"` is passed (`long_page` rows exempt). |
 
 ## Errors
 
@@ -404,7 +591,10 @@ warning naming the minimum server version.
   part of delivered text; `page` text is the sanitized body only.
 - **Non-mutation.** The stage returns new result objects and never mutates or
   caches expanded text.
-- **Bounded work.** One engine query per request. It reads each hit page's
+- **Bounded work.** One engine query per request (with `search.long_page_unit`
+  on, the default: plus one size preflight when a non-conversation hit is
+  present, and one bounded long-page fetch when a long page is among the hits,
+  see [Long pages](#long-pages-searchlong_page_unit)). It reads each hit page's
   body once (bounded by the import size cap) plus the chunks within
   ±`return_window` of each hit; each block ≤ 60,000 characters (under the
   64 KiB output-redaction field limit).
@@ -423,7 +613,10 @@ warning naming the minimum server version.
    `serializeMarkdown` writes); `project` is `credentialSafeProjection`
    (`src/core/credential-projection.ts`), the function the markdown and code
    chunkers apply before splitting, so chunks and page text agree on every
-   redacted key. Each fetched chunk is located in that text in
+   redacted key. Each fetched chunk is placed by its stored byte span when the
+   span still holds the chunk's text, so text repeated under two headings is
+   placed where it was cut. A chunk with no span or a stale one is located in
+   that text in
    `chunk_index` order: exact match first, then a whitespace-insensitive match
    (the chunker trims chunks and folds some whitespace-only runs, so chunk text
    is not always verbatim). A fenced-code hit is placed by its code without the

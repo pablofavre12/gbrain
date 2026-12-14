@@ -26,8 +26,73 @@ export const PERSISTENCE_SYNC_RUN_INDEXES = [
 export const PERSISTENCE_REQUEST_SLUG_INTENT_INDEX_SQL = `CREATE INDEX IF NOT EXISTS persistence_requests_slug_intent
   ON persistence_requests(source_id,slug,sequence) WHERE intent IS NOT NULL AND NOT compacted`;
 export const PERSISTENCE_REQUEST_SLUG_INTENT_INDEX = { name: 'persistence_requests_slug_intent', table: 'persistence_requests', sql: PERSISTENCE_REQUEST_SLUG_INTENT_INDEX_SQL } as const;
+/**
+ * #6757: dream synthesis postprocessing joins each child's committed `put_page` to its journal row by request id
+ * within the cycle's source (`loadCommittedSynthesisOutputs`). The only index holding `request_id` leads with the
+ * principal, which that read does not know, so it ran as a sequential scan of the request table. Postgres builds it
+ * CONCURRENTLY in the persistence_request_id_index migration (`transaction: false`); PGLite inline.
+ */
+export const PERSISTENCE_REQUEST_ID_INDEX_SQL = `CREATE INDEX IF NOT EXISTS persistence_requests_request_id
+  ON persistence_requests(source_id,request_id)`;
+export const PERSISTENCE_REQUEST_ID_INDEX = { name: 'persistence_requests_request_id', table: 'persistence_requests', sql: PERSISTENCE_REQUEST_ID_INDEX_SQL } as const;
+/**
+ * #7649: the write claims' foreground-commit probe (journal.ts `FOREGROUND_WAITING_ON`: a committed non-sync request on the
+ * worktree after the `syncSeen` bound). After a restart the bound is 0, and with no index on (worktree, sequence) for committed
+ * rows the probe walked the sequence key (or the heap) through every receipt, sync receipts included, on each claim. The
+ * predicate is the probe's `state='committed' AND NOT SYNC_KIND(c)` written the same way, so the planner can use it; like the probe it
+ * also covers compacted receipts of any kind (their intent is NULL), so on a long-lived brain it holds most committed rows. Postgres
+ * builds it CONCURRENTLY in the persistence_foreground_committed_index migration (`transaction: false`); PGLite inline.
+ */
+export const PERSISTENCE_FOREGROUND_COMMITTED_INDEX_SQL = `CREATE INDEX IF NOT EXISTS persistence_requests_foreground_committed
+  ON persistence_requests(worktree_id,sequence) WHERE state='committed' AND NOT COALESCE(intent->>'kind','') LIKE 'managed_sync_%'`;
+export const PERSISTENCE_FOREGROUND_COMMITTED_INDEX = { name: 'persistence_requests_foreground_committed', table: 'persistence_requests', sql: PERSISTENCE_FOREGROUND_COMMITTED_INDEX_SQL } as const;
+/**
+ * #8707: `gbrain repair failed-writes` finds a refused write's replay attempts by request id alone (the id is derived
+ * from the refused request, so neither the principal nor the source is known), and finds the later requests of its page
+ * (supersession, recovered fact requests) by source, slug and sequence over every receipt, compacted ones included,
+ * which the partial slug index above does not hold. Without these each lookup was a sequential scan of the request
+ * table, and the preview ran several per refused write. Postgres builds them CONCURRENTLY in the
+ * persistence_request_replay_indexes migration (`transaction: false`); PGLite inline.
+ */
+export const PERSISTENCE_REQUEST_REPLAY_ID_INDEX_SQL = `CREATE INDEX IF NOT EXISTS persistence_requests_replay_id
+  ON persistence_requests(request_id)`;
+export const PERSISTENCE_REQUEST_REPLAY_ID_INDEX = { name: 'persistence_requests_replay_id', table: 'persistence_requests', sql: PERSISTENCE_REQUEST_REPLAY_ID_INDEX_SQL } as const;
+export const PERSISTENCE_REQUEST_SLUG_SEQUENCE_INDEX_SQL = `CREATE INDEX IF NOT EXISTS persistence_requests_slug_sequence
+  ON persistence_requests(source_id,slug,sequence)`;
+export const PERSISTENCE_REQUEST_SLUG_SEQUENCE_INDEX = { name: 'persistence_requests_slug_sequence', table: 'persistence_requests', sql: PERSISTENCE_REQUEST_SLUG_SEQUENCE_INDEX_SQL } as const;
+/**
+ * #10605: the segmented-storage gate's evidence read (engine-sql/writer-versions.ts SEGMENTED_GATE_EVIDENCE_SQL, doctor and
+ * the maintenance tick) bounds its admitter arm on `created_at` and its consumer arm on `COALESCE(published_at, completed_at)`
+ * of committed receipts. No index led on either, so every read scanned the whole request table, TOAST included (about
+ * 270 MB per call at 200k receipts), and pushed search data out of a small database's cache. These two keep each arm to
+ * the receipts inside its window. The consumer index names `published_at`, which v178 adds, so it stays out of
+ * PERSISTENCE_SCHEMA_STATEMENTS (v151 replays that list before v178 runs); a fresh install replays every migration, so
+ * v344 builds both there too. Postgres builds them CONCURRENTLY in v344 (`transaction: false`); PGLite inline.
+ * `gbrain repair request-indexes` rebuilds either.
+ */
+export const PERSISTENCE_REQUEST_CREATED_INDEX = { name: 'persistence_requests_created', table: 'persistence_requests',
+  sql: `CREATE INDEX IF NOT EXISTS persistence_requests_created
+  ON persistence_requests(created_at)` } as const;
+export const PERSISTENCE_COMMITTED_SEEN_INDEX = { name: 'persistence_requests_committed_seen', table: 'persistence_requests',
+  sql: `CREATE INDEX IF NOT EXISTS persistence_requests_committed_seen
+  ON persistence_requests((COALESCE(published_at,completed_at))) WHERE state='committed'` } as const;
+/**
+ * #10605: the sync tail's imported-slugs read (sync-tail.ts) finds a pass's committed imports by source and `intent->>'passId'`,
+ * and an atom batch's rows (atom-maintenance.ts `atomBatchRows`) by source and `intent->>'runKey'`. Neither key had an index,
+ * so both read every receipt of the source and its TOASTed intent (6 to 11 s each at 200k receipts). Each index holds only the
+ * receipts that carry the key, and compaction (which drops the intent) removes them. Postgres builds both CONCURRENTLY in v345
+ * (`transaction: false`); PGLite inline. `gbrain repair request-indexes` rebuilds either.
+ */
+export const PERSISTENCE_REQUEST_PASS_INDEX = { name: 'persistence_requests_pass', table: 'persistence_requests',
+  sql: `CREATE INDEX IF NOT EXISTS persistence_requests_pass
+  ON persistence_requests(source_id,(intent->>'passId')) WHERE intent ? 'passId'` } as const;
+export const PERSISTENCE_REQUEST_ATOM_RUN_INDEX = { name: 'persistence_requests_atom_run', table: 'persistence_requests',
+  sql: `CREATE INDEX IF NOT EXISTS persistence_requests_atom_run
+  ON persistence_requests(source_id,(intent->>'runKey')) WHERE intent->>'kind' LIKE 'managed_atom_%'` } as const;
 /** Every request-table index built online (a migration, then `gbrain repair request-indexes` and doctor `persistence_request_indexes`). */
-export const PERSISTENCE_REQUEST_ONLINE_INDEXES = [...PERSISTENCE_SYNC_RUN_INDEXES, PERSISTENCE_REQUEST_SLUG_INTENT_INDEX] as const;
+export const PERSISTENCE_REQUEST_ONLINE_INDEXES = [...PERSISTENCE_SYNC_RUN_INDEXES, PERSISTENCE_REQUEST_SLUG_INTENT_INDEX, PERSISTENCE_REQUEST_ID_INDEX,
+  PERSISTENCE_FOREGROUND_COMMITTED_INDEX, PERSISTENCE_REQUEST_REPLAY_ID_INDEX, PERSISTENCE_REQUEST_SLUG_SEQUENCE_INDEX,
+  PERSISTENCE_REQUEST_CREATED_INDEX, PERSISTENCE_COMMITTED_SEEN_INDEX, PERSISTENCE_REQUEST_PASS_INDEX, PERSISTENCE_REQUEST_ATOM_RUN_INDEX] as const;
 /**
  * #6317: the movement watermark (the newest committed receipt of a worktree)
  * that `writer movement`, `data_moving` and doctor `managed_sync_not_moving`
@@ -92,12 +157,14 @@ export const PERSISTENCE_CONSUMERS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS persi
     version text NOT NULL,
     boot_id text,
     process_start text,
+    segment_reader boolean,
     PRIMARY KEY(host_id,pid,nonce)
   )`;
 /** Indexes the Postgres blob omits because a migration builds them CONCURRENTLY. */
 export const POSTGRES_CONCURRENT_PERSISTENCE_INDEXES: ReadonlySet<string> = new Set([
   PERSISTENCE_DATABASE_PENDING_INDEX_SQL, PERSISTENCE_SYNC_RUN_OPEN_INDEX_SQL, PERSISTENCE_SYNC_RUN_COMMITTED_INDEX_SQL, PERSISTENCE_SYNC_WATERMARK_INDEX_SQL, PERSISTENCE_COMPACTABLE_INDEX_SQL,
-  PERSISTENCE_REQUEST_SLUG_INTENT_INDEX_SQL,
+  PERSISTENCE_REQUEST_SLUG_INTENT_INDEX_SQL, PERSISTENCE_REQUEST_ID_INDEX_SQL, PERSISTENCE_FOREGROUND_COMMITTED_INDEX_SQL,
+  PERSISTENCE_REQUEST_REPLAY_ID_INDEX_SQL, PERSISTENCE_REQUEST_SLUG_SEQUENCE_INDEX_SQL,
 ]);
 /** Durable infrastructure: never reconstruct or discard these rows during page reindexing. */
 export const PERSISTENCE_SCHEMA_STATEMENTS = [
@@ -192,6 +259,10 @@ export const PERSISTENCE_SCHEMA_STATEMENTS = [
   PERSISTENCE_SYNC_WATERMARK_INDEX_SQL,
   PERSISTENCE_COMPACTABLE_INDEX_SQL,
   PERSISTENCE_REQUEST_SLUG_INTENT_INDEX_SQL,
+  PERSISTENCE_REQUEST_ID_INDEX_SQL,
+  PERSISTENCE_FOREGROUND_COMMITTED_INDEX_SQL,
+  PERSISTENCE_REQUEST_REPLAY_ID_INDEX_SQL,
+  PERSISTENCE_REQUEST_SLUG_SEQUENCE_INDEX_SQL,
   `CREATE INDEX IF NOT EXISTS persistence_requests_principal ON persistence_requests(principal_kind,principal_id,sequence DESC)`,
   `CREATE TABLE IF NOT EXISTS persistence_effects (
     id bigserial PRIMARY KEY,

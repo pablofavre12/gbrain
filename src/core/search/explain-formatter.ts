@@ -13,6 +13,7 @@
  *      + salience ×1.05 (mattering)             ← when salience_boost > 1
  *      + recency  ×1.00 (no decay applied)      ← when recency_boost > 1
  *      + exact-match ×1.50                      ← when exact_match_boost > 1
+ *      + title-mention ×1.25                    ← when title_mention_boost > 1
  *      + adjacency ×1.05 (hits=3)               ← when graph_adjacency_boost set
  *      + cross_source ×1.10 (other_sources=2)   ← when graph_cross_source_boost set
  *      - session_demote ×0.95 (prefix=chat/x)   ← when session_demote_factor set
@@ -32,6 +33,7 @@ import type { SearchResult, HybridSearchMeta } from '../types.ts';
 import type { DeliveryMeta } from './evidence-delivery.ts';
 import type { AutocutDecision } from './autocut.ts';
 import { formatTimingsSummary, type SearchTimingsMeta } from './stage-timings.ts';
+import type { TermEvidenceMeta } from './term-evidence.ts';
 
 /**
  * Format a single result with per-stage attribution. Returns a string
@@ -43,7 +45,7 @@ export function formatResultExplain(
   rank: number,  // 1-based for human display
 ): string {
   const lines: string[] = [];
-  lines.push(`${rank}. ${result.slug} (score=${fmt(result.score)})`);
+  lines.push(`${rank}. ${result.slug} (score=${fmt(result.score)})${result.source_id ? ` [${result.source_id}]` : ''}`);
 
   // base_score is the pre-boost RRF+cosine result. When undefined
   // (result wasn't routed through runPostFusionStages), fall back to
@@ -80,6 +82,14 @@ export function formatResultExplain(
   if (result.exact_match_boost !== undefined && result.exact_match_boost !== 1.0) {
     anyBoost = true;
     lines.push(`   + exact-match ×${fmt(result.exact_match_boost)}`);
+  }
+  if (result.title_mention_boost !== undefined && result.title_mention_boost !== 1.0) {
+    anyBoost = true;
+    lines.push(`   + title-mention ×${fmt(result.title_mention_boost)}`);
+  }
+  if (result.temporal_date_boost !== undefined && result.temporal_date_boost !== 1.0) {
+    anyBoost = true;
+    lines.push(`   + temporal-date ×${fmt(result.temporal_date_boost)}`);
   }
   if (result.graph_adjacency_boost !== undefined) {
     anyBoost = true;
@@ -123,6 +133,9 @@ export function formatResultExplain(
   if (d) {
     const why = [d.reason, d.fallback_reason ? `fallback ${d.fallback_reason}` : null].filter(Boolean).join(', ');
     lines.push(`   evidence: ${d.unit}${why ? ` (${why})` : ''}${d.truncated ? ', truncated' : ''}`);
+  }
+  if (Array.isArray(result.missing_terms) && result.missing_terms.length > 0) {
+    lines.push(`   missing terms: ${result.missing_terms.join(', ')}`);
   }
   return lines.join('\n');
 }
@@ -200,15 +213,20 @@ export function formatDecideSummary(decide: HybridSearchMeta['decide'] | undefin
  * the formatter handles enumeration. Returns a single string (multi-line
  * with trailing newline so callers can `process.stdout.write(out)`).
  */
+export function formatTermEvidenceSummary(termEvidence: TermEvidenceMeta | undefined): string | null {
+  if (!termEvidence || !Array.isArray(termEvidence.missing_from_results) || termEvidence.missing_from_results.length === 0) return null;
+  return `missing from results: ${termEvidence.missing_from_results.join(', ')}`;
+}
+
 export function formatResultsExplain(
   results: SearchResult[],
-  meta?: HybridSearchMeta & { delivery?: DeliveryMeta; timings?: SearchTimingsMeta },
+  meta?: HybridSearchMeta & { delivery?: DeliveryMeta; timings?: SearchTimingsMeta; term_evidence?: TermEvidenceMeta },
 ): string {
   if (results.length === 0) return 'No results.\n';
   const body = results.map((r, i) => formatResultExplain(r, i + 1)).join('\n\n') + '\n';
   // v0.42.3.0 — prepend the autocut summary when meta carries a decision;
   // v0.48.2 — and the degraded summary when any stage was skipped.
-  const head = [formatAutocutSummary(meta?.autocut), formatDegradedSummary(meta?.degraded), formatRerankGateSummary(meta?.rerank_gate), formatDeliverySummary(meta?.delivery), formatDecideSummary(meta?.decide), formatTimingsSummary(meta?.timings)]
+  const head = [formatAutocutSummary(meta?.autocut), formatDegradedSummary(meta?.degraded), formatRerankGateSummary(meta?.rerank_gate), formatDeliverySummary(meta?.delivery), formatDecideSummary(meta?.decide), formatTermEvidenceSummary(meta?.term_evidence), formatTimingsSummary(meta?.timings)]
     .filter((l): l is string => l !== null);
   return head.length > 0 ? `${head.join('\n')}\n\n${body}` : body;
 }
@@ -257,7 +275,9 @@ export function buildScoreDetails(result: SearchResult): ScoreDetails {
   add('salience', result.salience_boost);
   add('recency', result.recency_boost);
   add('chronicle', result.chronicle_boost);
+  add('temporal_date', result.temporal_date_boost);
   add('title', result.title_match_boost);
+  add('title_mention', result.title_mention_boost);
   add('adjacency', result.graph_adjacency_boost, { hits: result.graph_adjacency_hits });
   add('cross_source', result.graph_cross_source_boost, { other_sources: result.graph_cross_source_hits });
   add('session_demote', result.session_demote_factor, { prefix: result.graph_session_prefix });

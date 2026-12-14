@@ -13,6 +13,7 @@
 import { describe, expect, test } from 'bun:test';
 import { randomBytes } from 'crypto';
 import { correctedEntropy, patternSince, redactFindings, scanText, shannonEntropy } from '../src/core/secret-scan.ts';
+import { PROVIDER_KEY_SHAPES, PROVIDER_PREFIX_PROSE } from './helpers/provider-keys.ts';
 
 const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 /** Random alphanumeric string that always carries a digit (entropy rule input). */
@@ -104,6 +105,71 @@ describe('A2 url_credentials: http(s) userinfo carrying a password', () => {
     expect(text.includes('x-access-token')).toBe(false);
     expect(redactions.map((r) => r.pattern)).toContain('github_token');
     expect(text.endsWith('github.com/org/repo')).toBe(true);
+  });
+});
+
+// A raw `@` inside a password: URL parsers and database drivers split the userinfo at the LAST `@` of the
+// authority, so such a URL connects. A rule that stops at the first `@` redacts only the start of the password
+// and leaves the rest of it in the text after the marker.
+describe('a raw @ inside a URL password is redacted whole', () => {
+  const at = '@';
+  test('db_url_credentials covers the whole password and keeps the host', () => {
+    for (const scheme of ['postgresql', 'postgres', 'mysql', 'redis', 'mongodb+srv']) {
+      const parts = [rand(10), rand(10), rand(10)];
+      const url = userinfoUrl(scheme, 'alice-example', parts.join(at), 'db.example:5432/app');
+      const { text } = redactFindings(`DATABASE_URL=${url}`);
+      expect(text).toBe(`DATABASE_URL=${REDACTED('db_url_credentials')}db.example:5432/app`);
+      for (const part of parts) expect(text.includes(part)).toBe(false);
+    }
+  });
+
+  test('db_url_credentials still ends at the userinfo when an @ sits in the path or query', () => {
+    const pw = rand(16);
+    const url = userinfoUrl('postgresql', 'u', pw, ['db.example:5432/app?application_name=a', 'b'].join(at));
+    expect(redactFindings(url).text).toBe(`${REDACTED('db_url_credentials')}${['db.example:5432/app?application_name=a', 'b'].join(at)}`);
+  });
+
+  test('url_credentials covers the whole password and keeps the host and path', () => {
+    const parts = [rand(10), rand(10)];
+    const url = userinfoUrl('https', 'x-access-token', parts.join(at));
+    const { text } = redactFindings(`git clone ${url}.git`);
+    expect(text).toBe(`git clone ${REDACTED('url_credentials')}host.example/path.git`);
+    for (const part of parts) expect(text.includes(part)).toBe(false);
+  });
+
+  test('url_credentials redacts a password that reads as a placeholder only when its pieces are joined', () => {
+    for (const [open, close] of [['<', '>'], ['${', '}']]) {
+      const parts = [rand(10), rand(10)];
+      const url = userinfoUrl('https', 'u', `${open}${parts.join(at)}${close}`);
+      const { text } = redactFindings(url);
+      expect(text).toBe(`${REDACTED('url_credentials')}host.example/path`);
+      for (const part of parts) expect(text.includes(part)).toBe(false);
+    }
+  });
+
+  test('url_credentials redacts a password whose first piece reads as a mask', () => {
+    for (const first of ['***', 'xxx']) {
+      const rest = rand(12);
+      const url = userinfoUrl('https', 'u', [first, rest].join(at));
+      const { text } = redactFindings(url);
+      expect(text).toBe(`${REDACTED('url_credentials')}host.example/path`);
+      expect(text.includes(rest)).toBe(false);
+    }
+  });
+
+  test('url_credentials redacts a password whose first piece reads as a $VARIABLE', () => {
+    for (const first of [`$${'A'}${rand(6)}`, `$${'Summer'}2024`]) {
+      const rest = rand(12);
+      const url = userinfoUrl('https', 'u', [first, rest].join(at));
+      const { text } = redactFindings(url);
+      expect(text).toBe(`${REDACTED('url_credentials')}host.example/path`);
+      expect(text.includes(rest)).toBe(false);
+    }
+  });
+
+  test('url_credentials still leaves a whole placeholder password alone', () => {
+    const url = userinfoUrl('https', 'u', '<password>');
+    expect(redactFindings(url).text).toBe(url);
   });
 });
 
@@ -292,6 +358,47 @@ describe('A5 high_entropy_assignment: punctuated values', () => {
       'password=<your-password-here>',
     ]) {
       expect(he(s).text).toBe(s);
+    }
+  });
+});
+
+describe('A6 AI-provider keys (#7959)', () => {
+  test('each key fires under its own rule in prose, KEY=value, JSON and after Bearer, and redacts to its token', () => {
+    for (const shape of PROVIDER_KEY_SHAPES) {
+      const key = shape.make();
+      for (const line of [
+        `router key ${key} end`,
+        `API_KEY=${key}`,
+        JSON.stringify({ api_key: key }),
+        `Authorization: Bearer ${key}`,
+      ]) {
+        for (const opts of [{}, { highEntropy: true, labeledCredentials: true }]) {
+          const findings = scanText(line, opts);
+          expect(findings.map((f) => f.pattern), line).toEqual([shape.pattern]);
+          expect(JSON.stringify(findings).includes(key)).toBe(false);
+          expect(redactFindings(line, opts).text.includes(key)).toBe(false);
+        }
+      }
+      expect(redactFindings(`k ${key} end`).text).toBe(`k ${REDACTED(shape.pattern)} end`);
+    }
+  });
+
+  test('near misses fire no rule at all: wrong length, case or separator, or the prefix inside a longer word', () => {
+    for (const shape of PROVIDER_KEY_SHAPES) {
+      for (const miss of shape.nearMisses()) {
+        expect(scanText(`see ${miss} end`, { highEntropy: true, labeledCredentials: true }), miss).toEqual([]);
+      }
+    }
+    expect(scanText(PROVIDER_PREFIX_PROSE, { highEntropy: true, labeledCredentials: true })).toEqual([]);
+  });
+
+  test('the rules carry one since version, which every finding reports', () => {
+    const since = patternSince('openrouter');
+    expect(since).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
+    expect(since).not.toBe(patternSince('digitalocean'));
+    for (const shape of PROVIDER_KEY_SHAPES) {
+      expect(patternSince(shape.pattern)).toBe(since);
+      expect(scanText(`k ${shape.make()}`)[0]!.since).toBe(since);
     }
   });
 });
