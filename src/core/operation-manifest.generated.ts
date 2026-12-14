@@ -1197,7 +1197,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       "stdin": "content"
     },
     "area": "pages",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": false
   },
   {
     "name": "confirm_page_write",
@@ -1220,7 +1221,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       ]
     },
     "area": "pages",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": false
   },
   {
     "name": "cancel_page_write",
@@ -1243,7 +1245,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       ]
     },
     "area": "pages",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": true
   },
   {
     "name": "edit_page",
@@ -2968,7 +2971,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       "name": "timeline-baseline"
     },
     "area": "timeline",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": false
   },
   {
     "name": "apply_timeline_from_contradictions",
@@ -2991,7 +2995,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       "name": "timeline-apply"
     },
     "area": "timeline",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": false
   },
   {
     "name": "add_timeline_entry",

@@ -104,6 +104,11 @@ export const OP_DESTRUCTIVE: Readonly<Record<string, boolean>> = {
   remember: false,
   put_page: false,
   put_pages: false,
+  // Fork governed writes: a proposal only previews; confirm applies a versioned page write;
+  // cancel withdraws a pending proposal (a cancellation, so destructive).
+  propose_page_write: false,
+  confirm_page_write: false,
+  cancel_page_write: true,
   capture: false,
   edit_page: false,
   append_page: false,
@@ -116,6 +121,9 @@ export const OP_DESTRUCTIVE: Readonly<Record<string, boolean>> = {
   add_tag: false,
   add_link: false,
   add_timeline_entry: false,
+  // Fork timeline backfills: idempotent, additive rows only.
+  apply_timeline_baseline: false,
+  apply_timeline_from_contradictions: false,
   confirm_memory: false,
   promote_guest_note: false,
   extract_facts: false,
