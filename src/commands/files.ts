@@ -3,7 +3,7 @@ import { readFileSync, readdirSync, statSync, lstatSync, existsSync, writeFileSy
 import { join, relative, extname, basename, dirname, resolve } from 'path';
 import { createHash } from 'crypto';
 import type { BrainEngine } from '../core/engine.ts';
-import type { StorageBackend, StorageConfig } from '../core/storage.ts';
+import { hashStorageFile, uploadUnchangedFile, type StorageBackend, type StorageConfig } from '../core/storage.ts';
 import { sqlQueryForEngine, executeRawJsonb, FILES_METADATA_MERGE_SQL } from '../core/sql-query.ts';
 import { humanSize } from '../core/file-resolver.ts';
 import { createProgress } from '../core/progress.ts';
@@ -42,8 +42,7 @@ export function getMimeType(filePath: string): string | null {
 }
 
 function fileHash(filePath: string): string {
-  const content = readFileSync(filePath);
-  return createHash('sha256').update(content).digest('hex');
+  return hashStorageFile(filePath);
 }
 
 export function formatFileSizeKb(rawSizeBytes: number | bigint | string | null): string {
@@ -201,10 +200,9 @@ async function uploadFile(engine: BrainEngine, args: string[]) {
     return;
   }
 
-  const content = readFileSync(filePath);
-  const method = content.length >= SIZE_THRESHOLD ? 'TUS resumable' : 'standard';
+  const method = stat.size >= SIZE_THRESHOLD ? 'TUS resumable' : 'standard';
   console.log(`Uploading ${humanSize(stat.size)} via ${method}...`);
-  await storage.upload(storagePath, content, mimeType || undefined);
+  await uploadUnchangedFile(storage, storagePath, filePath, hash, mimeType || undefined);
 
   // files.metadata is JSONB — bind a real object via executeRawJsonb instead
   // of casting a string into ::jsonb (the #2339 double-encode class).
@@ -213,12 +211,14 @@ async function uploadFile(engine: BrainEngine, args: string[]) {
   // legacy `{}` row heals on its next content change.
   await executeRawJsonb(
     engine,
-    `INSERT INTO files (page_slug, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
-     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+    `INSERT INTO files (page_slug, page_id, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
+     VALUES ($1, (SELECT id FROM pages WHERE source_id = 'default' AND slug = $1 AND deleted_at IS NULL), $2, $3, $4, $5, $6, $7::jsonb)
      ON CONFLICT (storage_path) DO UPDATE SET
        content_hash = EXCLUDED.content_hash,
        size_bytes = EXCLUDED.size_bytes,
        mime_type = EXCLUDED.mime_type,
+       page_id = COALESCE(EXCLUDED.page_id, files.page_id),
+       page_slug = CASE WHEN EXCLUDED.page_id IS NULL THEN files.page_slug ELSE EXCLUDED.page_slug END,
        ${FILES_METADATA_MERGE_SQL}`,
     [pageSlug, filename, storagePath, mimeType, stat.size, hash],
     [{ storage: storageConfig.backend }],
@@ -235,6 +235,7 @@ async function uploadFile(engine: BrainEngine, args: string[]) {
  *   >= 100 MB OR media  → upload to cloud storage, create .redirect.yaml pointer
  *
  * The .redirect.yaml pointer stays in the brain repo so git tracks what was stored.
+ * On a managed canonical worktree the pointer write is refused before the upload (#7346).
  */
 async function uploadRaw(engine: BrainEngine, args: string[]) {
   const filePath = args.find(a => !a.startsWith('--'));
@@ -310,12 +311,14 @@ async function uploadRaw(engine: BrainEngine, args: string[]) {
     const storagePath = relative(target.writeRoot, dest);
     await executeRawJsonb(
       engine,
-      `INSERT INTO files (source_id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+      `INSERT INTO files (source_id, page_slug, page_id, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
+       VALUES ($1, $2, (SELECT id FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL), $3, $4, $5, $6, $7, $8::jsonb)
        ON CONFLICT (storage_path) DO UPDATE SET
          content_hash = EXCLUDED.content_hash,
          size_bytes = EXCLUDED.size_bytes,
          mime_type = EXCLUDED.mime_type,
+         page_id = COALESCE(EXCLUDED.page_id, files.page_id),
+         page_slug = CASE WHEN EXCLUDED.page_id IS NULL THEN files.page_slug ELSE EXCLUDED.page_slug END,
          ${FILES_METADATA_MERGE_SQL}`,
       [sourceId, pageSlug, filename, storagePath, mimeType, stat.size, 'sha256:' + hash],
       [{ storage: 'git', ...(fileType ? { type: fileType } : {}) }],
@@ -341,23 +344,29 @@ async function uploadRaw(engine: BrainEngine, args: string[]) {
     process.exit(1);
   }
 
+  if (!noPointer && pageSlug) {
+    const refusal = (await import('../core/raw-file-upload.ts')).managedPointerRefusal(filePath, pageSlug, fileType);
+    if (refusal) throw refusal;
+  }
+
   const { createStorage } = await import('../core/storage.ts');
   const storage = await createStorage(config.storage as any);
-  const content = readFileSync(filePath);
-  const hash = createHash('sha256').update(content).digest('hex');
+  const hash = fileHash(filePath);
   const storagePath = pageSlug ? `${pageSlug}/${filename}` : `unsorted/${hash.slice(0, 8)}-${filename}`;
   const bucket = (config.storage as any).bucket || 'brain-files';
+  const backend = (config.storage as StorageConfig).backend;
+  const reference = `${backend}://${bucket}/${storagePath}`;
 
-  const method = content.length >= SIZE_THRESHOLD ? 'TUS resumable' : 'standard';
+  const method = stat.size >= SIZE_THRESHOLD ? 'TUS resumable' : 'standard';
   console.error(`Uploading ${humanSize(stat.size)} via ${method}...`);
-  await storage.upload(storagePath, content, mimeType || undefined);
+  await uploadUnchangedFile(storage, storagePath, filePath, hash, mimeType || undefined);
 
   // Create .redirect.yaml pointer in the brain repo
   let pointerPath: string | null = null;
   if (!noPointer && pageSlug) {
     const { stringify } = await import('../core/yaml-lite.ts');
     const pointer = stringify({
-      target: `supabase://${bucket}/${storagePath}`,
+      target: reference,
       bucket,
       storage_path: storagePath,
       size: stat.size,
@@ -379,24 +388,26 @@ async function uploadRaw(engine: BrainEngine, args: string[]) {
   // an actual object, not a JSON-encoded string (D1 wave).
   await executeRawJsonb(
     engine,
-    `INSERT INTO files (page_slug, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
-     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+    `INSERT INTO files (page_slug, page_id, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
+     VALUES ($1, (SELECT id FROM pages WHERE source_id = 'default' AND slug = $1 AND deleted_at IS NULL), $2, $3, $4, $5, $6, $7::jsonb)
      ON CONFLICT (storage_path) DO UPDATE SET
        content_hash = EXCLUDED.content_hash,
        size_bytes = EXCLUDED.size_bytes,
        mime_type = EXCLUDED.mime_type,
+       page_id = COALESCE(EXCLUDED.page_id, files.page_id),
+       page_slug = CASE WHEN EXCLUDED.page_id IS NULL THEN files.page_slug ELSE EXCLUDED.page_slug END,
        ${FILES_METADATA_MERGE_SQL}`,
     [pageSlug, filename, storagePath, mimeType, stat.size, 'sha256:' + hash],
-    [{ storage: (config.storage as StorageConfig).backend, ...(fileType ? { type: fileType } : {}), upload_method: method }],
+    [{ storage: backend, ...(fileType ? { type: fileType } : {}), upload_method: method }],
   );
 
   // Output JSON for scripting
   console.log(JSON.stringify({
     success: true,
-    storage: 'supabase',
+    storage: backend,
     storagePath,
     bucket,
-    reference: `supabase://${bucket}/${storagePath}`,
+    reference,
     pointerPath,
     size: stat.size,
     size_human: humanSize(stat.size),
@@ -452,11 +463,11 @@ async function syncFiles(engine: BrainEngine, dir?: string) {
 
     progress.tick(1);
 
+    const stat = statSync(filePath);
     const hash = fileHash(filePath);
     const filename = basename(filePath);
     const storagePath = relativePath.replace(/\\/g, '/');
     const mimeType = getMimeType(filePath);
-    const stat = statSync(filePath);
 
     const sql = sqlQueryForEngine(engine);
     const existing = await sql`SELECT id FROM files WHERE content_hash = ${hash} AND storage_path = ${storagePath}`;
@@ -470,7 +481,7 @@ async function syncFiles(engine: BrainEngine, dir?: string) {
     const pageSlug = pathParts.length > 1 ? pathParts.slice(0, -1).join('/') : null;
 
     // Actually put the bytes in storage before recording them as stored.
-    await storage.upload(storagePath, readFileSync(filePath), mimeType || undefined);
+    await uploadUnchangedFile(storage, storagePath, filePath, hash, mimeType || undefined);
 
     // files.metadata is JSONB — bind a real object via executeRawJsonb instead
     // of casting a string into ::jsonb (the #2339 double-encode class).
@@ -642,9 +653,8 @@ async function mirrorFiles(args: string[]) {
   let uploaded = 0;
   for (const filePath of files) {
     const relPath = relative(dir, filePath);
-    const data = readFileSync(filePath);
     const mime = getMimeType(filePath);
-    await storage.upload(relPath, data, mime || undefined);
+    await storage.uploadFile(relPath, filePath, mime || undefined);
     uploaded++;
   }
 

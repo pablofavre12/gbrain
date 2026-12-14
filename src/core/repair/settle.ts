@@ -6,7 +6,7 @@
  * one running reports `restart_required`).
  */
 import type { BrainEngine } from '../engine.ts';
-import { readJournalLimits } from '../persistence/limits.ts';
+import { outstandingAdmissionWindow } from '../persistence/limits.ts';
 import { isTerminalWriteState } from '../persistence/types.ts';
 import type { RepairItem } from './core.ts';
 
@@ -15,8 +15,7 @@ export interface SettledRepair extends PendingRepair { state: string; error_code
 
 /** Unresolved receipts one run keeps at once: half the principal's outstanding-request cap, at most 64. */
 export async function repairAdmissionWindow(engine: BrainEngine): Promise<number> {
-  const limits = await readJournalLimits(engine);
-  return Math.max(1, Math.min(64, Math.floor(limits.principalOutstanding / 2)));
+  return outstandingAdmissionWindow(engine);
 }
 
 /**
@@ -54,9 +53,9 @@ export async function repairPublicationOwner(engine: BrainEngine): Promise<{ ali
   if (local.state === 'open' && (!mode || mode === 'full' || mode === 'promoted')) {
     return local.restart_required ? { alive: false, owner: 'this process, which reports restart_required' } : { alive: true, owner: 'this process' };
   }
-  const { existingLocalHostId } = await import('../persistence/identity.ts');
+  const { existingHostIdFor } = await import('../persistence/identity.ts');
   const { listHostConsumers } = await import('../persistence/consumer-heartbeat.ts');
-  const host = existingLocalHostId();
+  const host = existingHostIdFor(engine);
   const rows = host ? await listHostConsumers(engine, host).catch(() => []) : [];
   const row = rows.find(r => !r.self && (r.mode === 'full' || r.mode === 'promoted') && r.liveness === 'live');
   if (!row) return { alive: false, owner: 'no live consumer on this host' };

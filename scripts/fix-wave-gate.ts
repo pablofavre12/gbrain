@@ -30,7 +30,8 @@ export const OVERRIDE_LABEL = 'maintainer-override';
 /** Humans who may apply the override label. Edit only through a reviewed PR to master. */
 export const MAINTAINERS: readonly string[] = ['garrytan'];
 export const COMMENT_MARKER = '<!-- fix-wave-gate -->';
-const CONTRIBUTING_URL = 'https://github.com/garrytan/gbrain/blob/master/CONTRIBUTING.md#where-does-my-change-go';
+const CONTRIBUTING_URL = 'https://github.com/garrytan/gbrain/blob/master/CONTRIBUTING.md#how-an-outside-pull-request-is-handled';
+const WELCOME_URL = 'https://github.com/garrytan/gbrain/blob/master/CONTRIBUTING.md#welcome-prs';
 
 interface Repo { id?: number; full_name?: string }
 interface Actor { login?: string; type?: string }
@@ -54,15 +55,29 @@ export interface GateClient {
 }
 
 export function gateMessage(handle: string): string {
+  const credit = 'credit you in full (`Contributed by @' + handle + '`, a `Co-Authored-By:` trailer, and a `CHANGELOG.md` entry)';
   return [
     COMMENT_MARKER,
-    `Thanks for this pull request, @${handle}. The work is welcome, and this PR stays open.`,
+    `Thanks for this pull request, @${handle}. Here is how we handle outside contributions, so you know what to expect:`,
     '',
-    'gbrain does not merge contributor pull requests into master directly. A maintainer folds the change into a fix-wave PR, revises it there (tests, agent-facing errors, conventions), and lands it with credit to you: the commit says `Contributed by @' + handle + '` and carries a `Co-Authored-By:` trailer with your name. When that fix wave merges, this PR is closed with a comment that links it.',
+    '- **Responsiveness is open; the code supply chain is closed.** We triage outside issues and pull requests quickly, and we treat external PRs as high-signal reference implementations, repros, and design proposals rather than direct merges.',
+    `- **Accepted code fixes are rebuilt and verified internally.** We re-implement accepted changes on current \`master\` through our full test, evaluation, security, and signed-release pipeline, ${credit}, and close this PR cleanly with a link to the verified fix.`,
+    '- **Direct external merges are rare exceptions**, limited to narrowly scoped, mechanically verified typo or human-readable documentation fixes (never Markdown that agents load, such as `SKILL.md` or `AGENTS.md`) or explicitly trusted maintainers, after full internal review and CI.',
     '',
-    `You don't need to do anything else. To see where a change belongs and what the fix wave checks, read CONTRIBUTING.md, "Where does my change go?": ${CONTRIBUTING_URL}`,
+    'For external code PRs, "closed, not merged" is the normal happy outcome and does not mean your contribution was turned down. When we do not take a change, we close the PR with a short note saying why and what would change our answer.',
     '',
-    'This message comes from the fix-wave gate check, which stays red on contributor PRs by design.',
+    'To help us triage and verify your contribution quickly, please include:',
+    '',
+    '- a minimal reproduction on current `master`, or a failing test;',
+    '- what goes wrong for someone using gbrain without the change;',
+    '- the version you saw it on (`gbrain version`).',
+    '',
+    'A limit of 3 open pull requests applies only to accounts whose recent pull requests have mostly been closed without being taken. It never applies to anyone who has had a contribution accepted in the last 90 days.',
+    '',
+    `How we welcome contributions and which areas should start with an issue: ${WELCOME_URL}`,
+    `Full details in CONTRIBUTING.md ("How an outside pull request is handled"): ${CONTRIBUTING_URL}`,
+    '',
+    'This comment comes from the fix-wave gate check. It is red on every outside pull request by design and is not a negative judgment of your work; a maintainer clears it only for an approved direct-merge exception.',
   ].join('\n');
 }
 

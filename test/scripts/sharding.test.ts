@@ -11,12 +11,16 @@ import {
   formatPredictedWeight,
   imbalanceRatio,
   loadWeights,
+  MEMORY_HEAVY_UNIT_FILES,
   partition,
   predictedWeight,
+  UNIT_SHARDS,
+  UNIT_SHARDS_PER_JOB,
+  unitShards,
   WeightsLoadError,
   type WeightMap,
 } from "../../scripts/sharding.ts";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -32,7 +36,7 @@ describe("computeMedian", () => {
     expect(computeMedian([])).toBe(0);
   });
   it("single value is itself", () => {
-    expect(computeMedian([42])).toBe(42);
+    expect(computeMedian([42])).toBe(42); // pregate-literal: UNIT_SHARDS=42 an arbitrary sample value, not the shard count
   });
   it("odd count: middle value", () => {
     expect(computeMedian([1, 5, 3])).toBe(3);
@@ -225,6 +229,66 @@ describe("partition — balance quality", () => {
   });
 });
 
+describe("partition — spread", () => {
+  const files = Array.from({ length: 16 }, (_, i) => `f${String(i).padStart(2, "0")}.test.ts`);
+  const weights: WeightMap = new Map(files.map((f, i) => [f, 100 - i]));
+  const heavy = new Set([files[0]!, files[1]!, files[8]!, files[9]!]);
+  const groupsOf = (shards: string[][]) => [0, 1, 2, 3].map(g => [...shards[2 * g]!, ...shards[2 * g + 1]!].filter(f => heavy.has(f)).length);
+
+  it("time-only packing can put two of the files in one group of shards", () => {
+    expect(Math.max(...groupsOf(partition(files, weights, 8)))).toBe(2);
+  });
+
+  it("puts one file in each group before any group gets a second", () => {
+    const out = partition(files, weights, 8, { spread: { files: heavy, groupSize: 2 } });
+    expect(groupsOf(out)).toEqual([1, 1, 1, 1]);
+    expect(out.flat().sort()).toEqual([...files].sort());
+    for (const shard of out) expect(shard).toEqual([...shard].sort());
+    expect(partition(files, weights, 8, { spread: { files: heavy, groupSize: 2 } })).toEqual(out);
+  });
+
+  it("a last group smaller than groupSize still takes its turn", () => {
+    const out = partition(files, weights, 7, { spread: { files: heavy, groupSize: 2 } });
+    const groups = [0, 1, 2, 3].map(g => out.slice(2 * g, 2 * g + 2).flat().filter(f => heavy.has(f)).length);
+    expect(groups).toEqual([1, 1, 1, 1]);
+  });
+
+  it("without spread files the partition is unchanged", () => {
+    expect(partition(files, weights, 8, { spread: { files: new Set(), groupSize: 2 } })).toEqual(partition(files, weights, 8));
+  });
+
+  it("rejects a group size that is not a positive integer", () => {
+    expect(() => partition(files, weights, 8, { spread: { files: heavy, groupSize: 0 } })).toThrow(RangeError);
+  });
+
+  it("isolates export-surface compiler tests from other memory-heavy unit files across runner pairs", () => {
+    const heavySet = new Set(MEMORY_HEAVY_UNIT_FILES);
+    expect(heavySet.has("test/export-surface-normalization.test.ts")).toBe(true);
+    expect(heavySet.has("test/export-surface-golden.test.ts")).toBe(true);
+
+    const corpus = Array.from(new Set([
+      ...MEMORY_HEAVY_UNIT_FILES,
+      "test/export-surface-normalization.test.ts",
+      "test/export-surface-golden.test.ts",
+      ...Array.from({ length: 120 }, (_, i) => `test/filler-${String(i).padStart(3, "0")}.test.ts`),
+    ]));
+    const realisticWeights: WeightMap = new Map([
+      ["test/export-surface-normalization.test.ts", 160_000],
+      ["test/export-surface-golden.test.ts", 55_000],
+      ["test/large-pages/remote-get-page-privacy.test.ts", 45_000],
+    ]);
+    const shards = partition(corpus, realisticWeights, UNIT_SHARDS, {
+      spread: { files: heavySet, groupSize: UNIT_SHARDS_PER_JOB },
+    });
+    const runners = Math.ceil(UNIT_SHARDS / UNIT_SHARDS_PER_JOB);
+    for (let r = 0; r < runners; r++) {
+      const pairFiles = shards.slice(r * UNIT_SHARDS_PER_JOB, (r + 1) * UNIT_SHARDS_PER_JOB).flat();
+      const heavyInRunner = pairFiles.filter((f) => heavySet.has(f));
+      expect(heavyInRunner.length).toBeLessThanOrEqual(1);
+    }
+  });
+});
+
 describe("loadWeights", () => {
   it("missing file → empty map (fail-soft)", () => {
     const w = loadWeights("/tmp/definitely-does-not-exist-weights.json");
@@ -390,6 +454,19 @@ describe("predictedWeight / --sum", () => {
       expect(await bad.exited).toBe(2);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("unitShards", () => {
+  it("names the signal when scripts/test-shard.sh is killed, as a bun test timeout does", () => {
+    const root = mkdtempSync(join(tmpdir(), "unit-shards-test-"));
+    try {
+      mkdirSync(join(root, "scripts"));
+      writeFileSync(join(root, "scripts", "test-shard.sh"), "kill -TERM $$\n");
+      expect(() => unitShards(root, 1)).toThrow("scripts/test-shard.sh --dry-run-list 1 1 killed by SIGTERM: ");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

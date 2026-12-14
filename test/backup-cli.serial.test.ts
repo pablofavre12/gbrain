@@ -34,6 +34,7 @@ import {
 } from '../src/core/backup/status-file.ts';
 import { surfaceSource } from './helpers/source-surface.ts';
 import * as snapshot from '../src/core/backup/snapshot.ts';
+import { pgliteBackupPreflight } from '../src/core/backup/preflight.ts';
 import * as fs from 'node:fs';
 
 /** The exact literal thrown by src/core/pglite-engine.ts on lock contention.
@@ -98,6 +99,7 @@ function stubEngine(opts: {
 } = {}): BrainEngine {
   return {
     kind: opts.kind ?? 'pglite',
+    countBrainLivePages: async () => opts.pages ?? 0,
     executeRaw: async (sql: string) => {
       if (sql.includes('FROM pages')) return [{ n: opts.pages ?? 0 }];
       if (sql.includes('FROM sources')) {
@@ -471,9 +473,12 @@ describe('runBackupCli — nag impression', () => {
 
 // ── create/restore failure diagnostic (#5312) ────────────────────────────────
 
+const REAL_CREATE = Symbol('real createPgliteBackup');
+
 describe('runBackupCli create — failure diagnostic for message-less errors (#5312)', () => {
+  /** `thrown === REAL_CREATE` runs the real createPgliteBackup against the test home's config. */
   async function failCreate(thrown: unknown, json: boolean) {
-    const spy = spyOn(snapshot, 'createPgliteBackup').mockImplementation(async () => { throw thrown; });
+    const spy = thrown === REAL_CREATE ? null : spyOn(snapshot, 'createPgliteBackup').mockImplementation(async () => { throw thrown; });
     const fd1: string[] = [];
     const realWriteSync = fs.writeSync;
     const fdSpy = spyOn(fs, 'writeSync').mockImplementation(((fd: number, buf: Buffer, off = 0, len?: number) => {
@@ -492,7 +497,7 @@ describe('runBackupCli create — failure diagnostic for message-less errors (#5
     } finally {
       (process.stderr as { write: unknown }).write = origStderr;
       fdSpy.mockRestore();
-      spy.mockRestore();
+      spy?.mockRestore();
     }
   }
 
@@ -525,6 +530,49 @@ describe('runBackupCli create — failure diagnostic for message-less errors (#5
       const out = `${r.stdout}${r.log}${r.stderr}`;
       expect(out).toContain('Backup failed with no error message (ErrnoError, code EIO).');
       expect(out).not.toContain('hunter2-secret');
+    }
+  });
+
+  test('#6649: a preflight refusal keeps its own code, fix and legacy reason instead of becoming storage_error', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'g6649-cli-'));
+    try {
+      const refusal = pgliteBackupPreflight(dir, join(dir, 'elsewhere', 'brain.pglite'), () => 0)!;
+      for (const json of [true, false]) {
+        const r = await failCreate(refusal, json);
+        expect(r.exitCode).toBe(1);
+        if (json) {
+          const doc = JSON.parse(r.stdout.trim());
+          expect(doc).toMatchObject({ ok: false, reason: 'unmanaged_database_path', code: 'unmanaged_database_path', class: 'host_only' });
+          expect(doc.fix).toMatchObject({ next: 'ask_user', verify: { argv: ['gbrain', 'doctor', '--json'] } });
+          expect(doc.fix.user_message).toContain('stop every gbrain writer');
+        } else {
+          expect(r.stderr).toContain('Error [unmanaged_database_path]');
+        }
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test('GBRA-585: on a Postgres brain the refusal names a pg_dump/pg_restore database dump, not doctor', async () => {
+    fs.mkdirSync(home(), { recursive: true });
+    fs.writeFileSync(join(home(), 'config.json'), JSON.stringify({ engine: 'postgres', database_url: ['postgresql://alice-example', 'hunter2-secret@db.example.invalid/brain'].join(':') }));
+    for (const json of [true, false]) {
+      const r = await failCreate(REAL_CREATE, json);
+      expect(r.exitCode).toBe(1);
+      const out = `${r.stdout}${r.log}${r.stderr}`;
+      expect(out).not.toContain('hunter2-secret');
+      if (json) {
+        const doc = JSON.parse(r.stdout.trim());
+        expect(doc).toMatchObject({ ok: false, reason: 'pglite_required', code: 'storage_error' });
+        expect(doc.message).toContain('pg_dump');
+        expect(doc.message).toContain('pg_restore');
+        expect(doc.fix).toMatchObject({ next: 'tell_user_to_run', actor: 'host_admin' });
+        expect(doc.fix.argv[0]).toBe('pg_dump');
+        expect(doc.fix.verify).toBeUndefined();
+        expect(doc.message).toContain('`pg_restore --list <DUMP_FILE>` reads it back');
+      } else {
+        expect(r.stderr).toContain('pg_dump');
+        expect(r.stderr).not.toContain('gbrain doctor --json');
+      }
     }
   });
 

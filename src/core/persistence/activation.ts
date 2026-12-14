@@ -1,11 +1,11 @@
 import { existsSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
 import type { Action } from '../agent-output.ts';
 import { opError, OperationError } from '../ops/contract.ts';
 import { readFix } from '../ops/op-fix.ts';
 import { acquireWorktree, getWorktreeBinding, readManagedMode, type WorktreeBinding } from './ownership.ts';
-import { localHostId, existingLocalHostId, persistenceHome, registerLocalWriter } from './identity.ts';
+import { persistenceHome, registerLocalWriter, hostIdFor, existingHostIdFor } from './identity.ts';
 import { nativeLockCapability, tryAcquireNativeLock, type NativeLockHandle } from './native-lock.ts';
 import { managedFilesystemDatastorePath, refreshManagedFilesystemRoots } from './filesystem-guard.ts';
 import { assertWriterAdminState, WRITER_INSPECTION_HINT } from './admin-intent.ts';
@@ -15,9 +15,10 @@ import { inspectLegacyWriterLocks } from './legacy-locks.ts';
 import { deleteLockRowExact } from '../db-lock.ts';
 import { catalogueError } from '../error-catalogue.ts';
 import { isConnectorSourceKind } from './connector-identity.ts';
-import { gitDurabilityState } from './git-durability-policy.ts';
+import { gitDurabilityPolicy, gitDurabilityState } from './git-durability-policy.ts';
 import { writeThroughConfigured } from './switches.ts';
 import { DATABASE_ONLY_SOURCES_KEY, unboundBindCommand } from './unbound-source.ts';
+import { upstreamSchemaVersionOf } from '../migrate-pending.ts';
 
 export interface ActivationReport {
   enabled: boolean;
@@ -33,6 +34,13 @@ export interface ActivationReport {
    * until `gbrain sources writer git-durability <source> --enable` runs.
    */
   git_durability?: Array<{ source_id: string; state: 'on' | 'off' | 'unknown'; enable_command: string | null }>;
+  /**
+   * #5182: one `git_durability_not_enabled` warning per filesystem source whose
+   * owner will not commit or push page writes (durability off, or not recorded
+   * and no legacy hook): their Git effects complete as skipped until the source
+   * is enabled, which re-queues them. Activation still proceeds.
+   */
+  warnings?: ActivationWarning[];
   /**
    * #6449: rooted, non-connector sources with no canonical owner on a brain whose `sync.write_through` is off. They are
    * database-only (page writes publish to the database with `databaseOnlyReason: disabled_by_config`, `writer status`
@@ -55,6 +63,45 @@ const gitDurabilityListing = (bindings: WorktreeBinding[]): NonNullable<Activati
   const state = gitDurabilityState(binding);
   return { source_id: binding.source_id, state, enable_command: state === 'on' ? null : `gbrain sources writer git-durability ${binding.source_id} --enable --dry-run` };
 });
+export interface ActivationWarning {
+  code: 'git_durability_not_enabled';
+  source_id: string;
+  state: 'off' | 'unknown';
+  message: string;
+  enable_command: string;
+  /** The legacy hook probe failed, so durability could not be verified (fail-closed: not durable). */
+  probe_error?: string;
+  fix: Action;
+}
+/** #5182: the sources whose Git effects activation would leave skipped, by the same policy the effect runner applies. */
+export async function gitDurabilityWarnings(bindings: WorktreeBinding[]): Promise<{ warnings?: ActivationWarning[] }> {
+  const warnings: ActivationWarning[] = [];
+  for (const binding of bindings) {
+    const state = gitDurabilityState(binding);
+    if (state === 'on' || !binding.local_path) continue;
+    let probeError: string | undefined;
+    if (state === 'unknown') {
+      const policy = await gitDurabilityPolicy(binding, binding.local_path).catch((error: unknown) => {
+        probeError = error instanceof Error ? error.message : String(error);
+        return null;
+      });
+      if (policy?.durable) continue;
+    }
+    const id = binding.source_id;
+    const enableCommand = `gbrain sources writer git-durability ${id} --enable --dry-run`;
+    const why = state === 'off' ? 'Git durability is disabled on its binding'
+      : probeError ? `Git durability is not recorded and the post-commit hook probe failed (${probeError})`
+      : 'Git durability is not recorded and no harden post-commit hook is installed';
+    warnings.push({ code: 'git_durability_not_enabled', source_id: id, state, enable_command: enableCommand,
+      ...(probeError ? { probe_error: probeError } : {}),
+      message: `Source ${id}: ${why}, so the owner will not commit or push its page writes; their Git effects complete as skipped (durability_not_enabled). `
+        + `Preview with ${enableCommand}, then apply it without --dry-run (admin-intent writer_git_durability); enabling re-queues the Git effects skipped while it was off.`,
+      fix: { ...readFix('Previews enabling Git durability for this source, the checkout checks and the skipped Git effects it would re-queue; changes nothing.',
+        { argv: ['gbrain', 'sources', 'writer', 'git-durability', id, '--enable', '--dry-run', '--json'] }),
+      verify: { argv: ['gbrain', 'sources', 'writer', 'status', '--source', id, '--json'] } } });
+  }
+  return warnings.length ? { warnings } : {};
+}
 interface SourceRoot { id: string; incarnation: string; root: string | null; connector: boolean; }
 const quiescence = () => new OperationError('writer_not_quiesced', 'Managed activation requires all older writers and maintenance jobs to be stopped.',
   WRITER_INSPECTION_HINT);
@@ -72,7 +119,7 @@ async function configuredSources(engine: BrainEngine, lock = false): Promise<Sou
 /** #5206: a recorded source directory that vanished is a named blocker with its exits, never a bare ENOENT. */
 function sourcePathMissing(source: SourceRoot, claimedRoot: string | null): OperationError {
   const error = catalogueError('activation_source_path_missing',
-    `Source '${source.id}' records the local path ${source.root}, which does not exist on this host, so activation cannot verify its canonical directory.`,
+    `Source '${source.id}' records the ${source.root && !isAbsolute(source.root) ? `relative local path ${source.root}, which names whatever directory gbrain runs from (#7630)` : `local path ${source.root}, which does not exist on this host`}, so activation cannot verify its canonical directory.`,
     `Point it at its checkout with gbrain sources set-path ${source.id} ${claimedRoot ? JSON.stringify(claimedRoot) : '<directory>'}, or remove it with gbrain sources remove ${source.id} --confirm-destructive; then rerun gbrain sources writer activate --confirm-quiesced --dry-run.`);
   error.detail = 'source_path_missing';
   return error;
@@ -92,7 +139,7 @@ async function validatedBindings(engine: BrainEngine, sources: SourceRoot[], hos
   for (const source of sources) {
     let binding = await getWorktreeBinding(engine, source.id, hostId);
     if ((!source.root || source.connector) && !binding) continue;
-    if (!binding && !source.connector && !existsSync(resolve(source.root!))) throw sourcePathMissing(source, null);
+    if (!binding && !source.connector && (!isAbsolute(source.root!) || !existsSync(source.root!))) throw sourcePathMissing(source, null);
     // #6449: onboarding already reports this source database_only; activation agrees instead of demanding a claim.
     if (!binding && !writeThrough) { databaseOnly.push(source.id); continue; }
     if (!binding) throw unboundRootedSource(source);
@@ -112,7 +159,7 @@ async function validatedBindings(engine: BrainEngine, sources: SourceRoot[], hos
         { fix: writerStatusFix(`Shows source ${source.id}'s owner host and registration, read-only.`, source.id) });
     }
     if (binding.owner_host_id === hostId) {
-      if (source.root && !existsSync(resolve(source.root))) throw sourcePathMissing(source, binding.local_path && join(binding.local_path, binding.relative_path));
+      if (source.root && (!isAbsolute(source.root) || !existsSync(source.root))) throw sourcePathMissing(source, binding.local_path && join(binding.local_path, binding.relative_path));
       if (!binding.local_path || !binding.coordination_path
         || source.root && realpathSync(resolve(source.root)) !== realpathSync(join(binding.local_path, binding.relative_path))) {
         throw opError('source_changed', `Source '${source.id}' no longer matches its registered canonical directory.`,
@@ -128,7 +175,7 @@ async function validatedBindings(engine: BrainEngine, sources: SourceRoot[], hos
 /** Explicit coordinated-upgrade boundary. Refusal records become durable before enabled does. */
 export async function activatePersistence(engine: BrainEngine, opts: { confirmQuiesced?: boolean; dryRun?: boolean; expectedState?: string; cleanupDeadLocalLocks?: boolean } = {}): Promise<ActivationReport> {
   if (opts.confirmQuiesced !== true) throw quiescence();
-  if (Number(await engine.getConfig('version')) < 157) {
+  if (await upstreamSchemaVersionOf(engine) < 157) {
     throw opError('writer_upgrade_required', 'Apply the canonical writer guard, outbox, and source lifecycle migrations before activation.',
       'This brain\'s schema predates managed persistence. List the pending migrations, ask the user to approve applying them, then rerun gbrain sources writer activate --confirm-quiesced --dry-run.',
       { fix: { argv: ['gbrain', 'apply-migrations', '--dry-run', '--json'], consent: [], actor: 'agent', why: 'Lists the pending migrations without applying them.', requires_exclusive: false } });
@@ -146,7 +193,7 @@ export async function activatePersistence(engine: BrainEngine, opts: { confirmQu
       JOIN sources s ON s.id=b.source_id AND s.incarnation=b.source_incarnation WHERE NOT s.archived`);
     return { enabled: true, activated: false, filesystem_sources: count.count, native_lock: native, ...ALREADY_ENABLED };
   }
-  const hostId = opts.dryRun ? existingLocalHostId() : localHostId();
+  const hostId = opts.dryRun ? existingHostIdFor(engine) : hostIdFor(engine);
   const sources = await configuredSources(engine);
   const writeThrough = writeThroughConfigured(await engine.getConfig('sync.write_through'));
   const { bindings: initial, databaseOnly } = await validatedBindings(engine, sources, hostId, writeThrough);
@@ -197,9 +244,9 @@ export async function activatePersistence(engine: BrainEngine, opts: { confirmQu
       await tx.executeRaw('LOCK TABLE gbrain_cycle_locks IN SHARE ROW EXCLUSIVE MODE');
       const legacyLocks = await inspectLegacyWriterLocks(tx);
       if (legacyLocks.some(row => !opts.cleanupDeadLocalLocks || row.liveness !== 'dead_eligible')) throw quiescence();
-      if ((await tx.executeRaw(`SELECT id FROM persistence_requests WHERE state IN ('queued','running','recovering') OR recovery IS NOT NULL LIMIT 1`)).length
+      if ((await tx.executeRaw(`SELECT id FROM persistence_requests WHERE state IN ('queued','deferred','running','recovering') OR recovery IS NOT NULL LIMIT 1`)).length
         || (await tx.executeRaw('SELECT id FROM persistence_effects WHERE recovery IS NOT NULL LIMIT 1')).length) throw await notQuiescedError(tx, quiescence().message, { queuedEffects: false });
-      if (opts.dryRun) return { enabled: false, activated: false, filesystem_sources: bindings.length, native_lock: native, legacy_locks: legacyLocks, drift_audit: driftAudit, git_durability: gitDurabilityListing(bindings), ...databaseOnlyListing };
+      if (opts.dryRun) return { enabled: false, activated: false, filesystem_sources: bindings.length, native_lock: native, legacy_locks: legacyLocks, drift_audit: driftAudit, git_durability: gitDurabilityListing(bindings), ...await gitDurabilityWarnings(bindings), ...databaseOnlyListing };
       for (const row of legacyLocks) {
         if (!(await deleteLockRowExact(tx, row.id, row.holder_pid, row.acquisition_token)).deleted) throw quiescence();
       }
@@ -212,7 +259,7 @@ export async function activatePersistence(engine: BrainEngine, opts: { confirmQu
       // Any fsync/marker failure rolls back enabled=true. A conservative stale
       // refusal record after rollback is safe and cannot grant writer authority.
       await refreshManagedFilesystemRoots(tx, managedFilesystemDatastorePath(engine));
-      return { enabled: true, activated: true, filesystem_sources: bindings.length, native_lock: native, legacy_locks: legacyLocks, git_durability: gitDurabilityListing(bindings), ...databaseOnlyListing };
+      return { enabled: true, activated: true, filesystem_sources: bindings.length, native_lock: native, legacy_locks: legacyLocks, git_durability: gitDurabilityListing(bindings), ...await gitDurabilityWarnings(bindings), ...databaseOnlyListing };
     });
   } finally { for (const lock of locks.reverse()) await lock.release(); }
 }

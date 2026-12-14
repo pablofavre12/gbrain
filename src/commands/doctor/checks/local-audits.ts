@@ -10,9 +10,10 @@
 import { applyExtractAtomsNoPricing, readExtractAtomsNoPricing } from '../../../core/cycle/extract-atoms-cost-gate.ts';
 import { applyFactsReconcileBacklog, readFactsReconcileBacklog } from '../../../core/facts/reconcile-watermark.ts';
 import { managedPersistenceEnabled } from '../../../core/persistence/ownership.ts';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { gbrainPath } from '../../../core/config.ts';
 import { multiSourceDriftCheck, multiSourceDriftNotVerified } from '../schema-pack-checks.ts';
+import { checkPriority } from '../priority.ts';
 import { computeConversationFormatCoverageCheck } from './conversation-coverage.ts';
 import {
   computeExtractHealthCheck,
@@ -26,7 +27,10 @@ import {
   computeConversationParserProbeHealthCheck,
 } from './search-eval.ts';
 import type { Check } from '../../doctor.ts';
+import { checkError, withSkippedSegmented } from '../check-fix.ts';
 import type { DoctorContext, DoctorEntry } from '../context.ts';
+import { scanDeadline } from '../budget.ts';
+import { localProbe } from '../local-probe.ts';
 
 async function runStubGuard(ctx: DoctorContext): Promise<Check[]> {
   const { engine, orphanRatioSourceId } = ctx;
@@ -123,12 +127,15 @@ async function runStubGuard(ctx: DoctorContext): Promise<Check[]> {
 export const stubGuardEntry: DoctorEntry = {
   name: 'stub_guard_24h',
   emits: ['stub_guard_24h', 'sync_failures', 'managed_sync_backlog', 'slug_fallback_audit'],
+  engineChecks: ['sync_failures', 'managed_sync_backlog'],
+  tier: 'quick',
   run: runStubGuard,
 };
 
 async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
   const { engine } = ctx;
   const checks: Check[] = [];
+  const want = (name: string) => (!ctx.only || ctx.only.has(name)) && (!ctx.priority || ctx.priority === 'all' || checkPriority(name) === ctx.priority);
 
   // 3d.05 Malformed-path pages. DB pages whose backing FILENAME contains
   // bracket/control characters (markdown-link syntax as a literal filename).
@@ -137,7 +144,7 @@ async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
   // core/sync.ts: POISONED rows (`](`/control chars) reconcile away on a full
   // sync; bare-bracket rows are kept (deleting them while their file exists
   // would be data loss) and need a rename + re-sync.
-  if (engine) {
+  if (engine && want('malformed_path_pages')) {
     try {
       const { hasMalformedPathSegment, isPoisonedPath } = await import('../../../core/sync.ts');
       const candidates = await engine.executeRaw<{ slug: string; source_id: string; source_path: string }>(
@@ -174,7 +181,7 @@ async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
   // WARN on any FAIL / ERROR / BUDGET_EXCEEDED row in the window; OK when
   // all rows are PASS. The probe itself is wired into autopilot, NOT into
   // doctor — doctor just surfaces what the probe wrote.
-  try {
+  if (want('nightly_quality_probe_health')) try {
     const { readRecentQualityProbeEvents } = await import('../../../core/audit-quality-probe.ts');
     const { loadConfig } = await import('../../../core/config.ts');
     const { resolveProbeEnabled } = await import('../../../core/cycle/nightly-quality-probe.ts');
@@ -190,7 +197,8 @@ async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
       probeEnabled = resolveProbeEnabled(dbVal, (cfg as any)?.autopilot?.nightly_quality_probe?.enabled);
     } catch { /* config unavailable → treat as disabled */ }
     const events = readRecentQualityProbeEvents(7);
-    const check = computeNightlyQualityProbeHealthCheck(probeEnabled, events);
+    const { PROBE_QA_DIMENSIONS } = await import('../../../core/cycle/nightly-probe-adapters.ts');
+    const check = computeNightlyQualityProbeHealthCheck(probeEnabled, events, PROBE_QA_DIMENSIONS);
     checks.push(check);
   } catch {
     // Best-effort; audit-log read failure shouldn't stop doctor.
@@ -200,7 +208,7 @@ async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
   // for per-kind aggregates. Empty rollup → OK. High halt rate per kind
   // → WARN. Rollup write failures → WARN (audit JSONL is the SoT, but
   // operator should know the DB cache is degraded). See plan A5 + D-EXTRACT-32.
-  if (engine) {
+  if (engine && want('extract_health')) {
     try {
       // An explicit extract_atoms cap that refused an unpriced model is an
       // expected limit in the rollup, not a halt; the overlay names the fix.
@@ -208,10 +216,12 @@ async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
       applyExtractAtomsNoPricing(check, await readExtractAtomsNoPricing(engine).catch(() => []));
       // #5151: unmanaged brains reconcile fences in the cycle, so fence pages
       // behind their facts watermark are facts not indexed yet.
+      let skippedSegmented = 0;
       if (!await managedPersistenceEnabled(engine).catch(() => true)) {
         const backlog = await readFactsReconcileBacklog(engine).catch(() => null);
-        if (backlog) applyFactsReconcileBacklog(check, backlog);
+        if (backlog) { applyFactsReconcileBacklog(check, backlog); skippedSegmented = backlog.skipped_segmented ?? 0; }
       }
+      Object.assign(check, withSkippedSegmented(check, skippedSegmented));
       checks.push(check);
     } catch {
       // Best-effort; rollup-table missing on pre-v106 brains is normal
@@ -223,7 +233,7 @@ async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
   // SKIPPED-with-enable-hint when the cycle phase is disabled (opt-out
   // users don't get noise debt); OK at backlog=0; WARN at backlog>10
   // with a paste-ready fix command. Emits a Remediation when WARN.
-  if (engine) {
+  if (engine && want('conversation_facts_backlog')) {
     try {
       const check = await computeConversationFactsBacklogCheck(engine);
       // Wire a remediation step on WARN so `gbrain doctor --remediate`
@@ -259,12 +269,14 @@ async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
   // pack-gated-phase backlog: when the active pack doesn't run extract_atoms
   // but eligible pages pile up, WARN with the `--drain` command. OK when the
   // pack runs the phase (routine cycle drains it) or there's no backlog.
-  if (engine) {
+  if (engine && want('extract_atoms_backlog')) {
     try {
       checks.push(await computeExtractAtomsBacklogCheck(engine));
     } catch {
       // Best-effort; backlog query failure shouldn't stop doctor.
     }
+  }
+  if (engine && want('atom_provenance_drift')) {
     // The mirror of the backlog check: atoms whose source_hash no longer
     // resolves to any live page (#4566). Same best-effort posture.
     try {
@@ -278,7 +290,7 @@ async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
   // doctor/checks/conversation-coverage.ts (#4193) so it is unit-testable;
   // summary-only conversation pages report separately instead of counting
   // as parser misses. Error handling lives inside the compute function.
-  if (engine) {
+  if (engine && want('conversation_format_coverage')) {
     checks.push(await computeConversationFormatCoverageCheck(engine));
   }
 
@@ -286,13 +298,37 @@ async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
   // days of `~/.gbrain/audit/progressive-batch-YYYY-Www.jsonl` and
   // surfaces operations that aborted with `abort_*` verdicts so
   // operators see what went wrong without grep'ing the JSONL by hand.
-  try {
-    const { readRecentProgressiveBatchEvents } = await import(
+  if (want('progressive_batch_audit_health')) try {
+    const { readRecentProgressiveBatchEventsChecked } = await import(
       '../../../core/progressive-batch/audit.ts'
     );
-    const events = readRecentProgressiveBatchEvents(7);
+    const { events, unreadable } = readRecentProgressiveBatchEventsChecked(7);
     const aborts = events.filter((e) => e.verdict !== 'proceed');
-    if (aborts.length === 0) {
+    const reasonsCounted: Record<string, number> = {};
+    for (const e of aborts) {
+      const key = e.abort_reason ?? e.verdict;
+      reasonsCounted[key] = (reasonsCounted[key] ?? 0) + 1;
+    }
+    const breakdown = Object.entries(reasonsCounted)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(', ');
+    if (unreadable.length > 0) {
+      checks.push(checkError(
+        'progressive_batch_audit_health',
+        'read the progressive-batch audit',
+        new Error(unreadable.join('; ')),
+        {
+          details: {
+            health: 'unknown',
+            exact: false,
+            unreadable,
+            events_read: events.length,
+            aborts_read: aborts.length,
+            ...(aborts.length > 0 ? { abort_breakdown: breakdown } : {}),
+          },
+        },
+      ));
+    } else if (aborts.length === 0) {
       checks.push({
         name: 'progressive_batch_audit_health',
         status: 'ok',
@@ -302,14 +338,6 @@ async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
             : `${events.length} progressive-batch events; 0 aborts`,
       });
     } else {
-      const reasonsCounted: Record<string, number> = {};
-      for (const e of aborts) {
-        const key = e.abort_reason ?? e.verdict;
-        reasonsCounted[key] = (reasonsCounted[key] ?? 0) + 1;
-      }
-      const breakdown = Object.entries(reasonsCounted)
-        .map(([k, v]) => `${k}=${v}`)
-        .join(', ');
       checks.push({
         name: 'progressive_batch_audit_health',
         status: 'warn',
@@ -320,11 +348,9 @@ async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
       });
     }
   } catch (err) {
-    checks.push({
-      name: 'progressive_batch_audit_health',
-      status: 'ok',
-      message: `Skipped (audit file unreachable): ${(err as Error)?.message ?? String(err)}`,
-    });
+    checks.push(checkError('progressive_batch_audit_health', 'read the progressive-batch audit', err, {
+      details: { health: 'unknown', exact: false },
+    }));
   }
 
   // 3d.5 v0.41.13.0 — conversation_parser_probe_health. Mode-gated
@@ -332,7 +358,7 @@ async function runExtractionBacklogs(ctx: DoctorContext): Promise<Check[]> {
   // Surfaces the last 7 days of nightly-probe audit events; warn on any
   // non-pass outcome (fail / budget_exceeded / adversarial_false_positive).
   // (Until the autopilot wire-up this was a hardcoded "Skipped" stub.)
-  try {
+  if (want('conversation_parser_probe_health')) try {
     const { readRecentParserProbeEvents } = await import('../../../core/audit-parser-probe.ts');
     let parserProbeEnabled = false;
     try {
@@ -374,6 +400,7 @@ export const extractionBacklogsEntry: DoctorEntry = {
 
 async function runHomeDirInWorktree(ctx: DoctorContext): Promise<Check[]> {
   const checks: Check[] = [];
+  const { entryDeadlineAt } = ctx;
 
   // 3e. home_dir_in_worktree (v0.35.8.0; peeled to doctor/checks/home-worktree.ts).
   // Walks up from `gbrainPath()` toward $HOME looking for a VALIDATED `.git`
@@ -395,30 +422,35 @@ async function runHomeDirInWorktree(ctx: DoctorContext): Promise<Check[]> {
   // unrelated that can shadow the real binary on PATH. Classify every
   // `gbrain` that `which -a` finds (pure helpers in
   // src/core/npm-squat-check.ts) and warn when an unrelated install wins on
-  // PATH or the entry is broken. Skips silently when gbrain isn't on PATH
-  // at all (e.g. running via `bun src/cli.ts`).
+  // PATH or the entry is broken. The `gbrain` packages under `npm root -g`
+  // and Bun's global dir are classified too, so an unrelated global install
+  // whose bin is not on PATH still warns when no real gbrain is. Skips
+  // silently when neither finds anything (e.g. running via `bun src/cli.ts`).
   try {
-    const { execSync } = await import('node:child_process');
-    let candidates: string[] = [];
-    try {
-      candidates = execSync('which -a gbrain', {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      })
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean);
-    } catch {
-      // `which` exits non-zero when gbrain isn't on PATH (or is missing
-      // entirely on this platform) — nothing to check.
-    }
+    const { homedir } = await import('node:os');
+    const bunGlobalRoot = join(process.env.BUN_INSTALL || join(homedir(), '.bun'), 'install', 'global');
+    const globalPackages = [join(bunGlobalRoot, 'node_modules', 'gbrain')];
+    // No npm (or it failed): only Bun's global dir is checked.
+    const npmRoot = (await localProbe(entryDeadlineAt, 'npm', ['root', '-g']))?.trim() || undefined;
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- npmRoot is the local operator's own `npm root -g` output, joined only to look for an installed gbrain package; trusted local CLI only
+    if (npmRoot) globalPackages.push(join(npmRoot, 'gbrain'));
+    // `which` exits non-zero when gbrain isn't on PATH (or is missing
+    // entirely on this platform) — nothing to check.
+    const candidates = ((await localProbe(entryDeadlineAt, 'which', ['-a', 'gbrain'])) ?? '')
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
     const { assessGbrainBinaries } = await import('../../../core/npm-squat-check.ts');
-    const assessment = assessGbrainBinaries(candidates);
+    const { fileURLToPath } = await import('node:url');
+    const assessment = assessGbrainBinaries(candidates, {
+      globalPackages, bunGlobalRoot, npmRoot, selfDir: dirname(fileURLToPath(import.meta.url)),
+    });
     if (assessment.status !== 'skip') {
       checks.push({
         name: 'npm_squat',
         status: assessment.status,
         message: assessment.message,
+        ...(assessment.fix ? { fix: assessment.fix } : {}),
       });
     }
   } catch {
@@ -457,10 +489,21 @@ async function runHomeDirInWorktree(ctx: DoctorContext): Promise<Check[]> {
     );
     if (leftovers.status !== 'skip') {
       const copy = leftovers.retained?.[0];
+      const store = leftovers.leftovers[0];
       checks.push({
         name: 'pglite_leftovers',
         status: leftovers.status,
         message: leftovers.message,
+        // #7145: the legacy copier's old store gets the same consent-gated delete as a graduation copy, after a size preview.
+        ...(!copy && store ? {
+          details: { leftovers: leftovers.leftovers, preview: ['du', '-sh', store.path] },
+          fix: {
+            argv: ['rm', '-rf', store.path], consent: ['destructive'], actor: 'agent', requires_exclusive: false,
+            verify: { argv: ['gbrain', 'doctor', '--only', 'pglite_leftovers', '--json'] }, docs: 'docs/guides/move-to-postgres.md#after-the-move',
+            why: `${store.path} is the PGLite store the engine migration left behind; the brain reads Postgres (config.json engine), so nothing uses it. Preview its size with du -sh ${store.path}; deleting it frees that disk and cannot be undone.`,
+            user_message: `Your brain moved to Postgres, but the old local PGLite copy is still at ${store.path}. Once you have a recent Postgres backup, should I delete it? It cannot be undone.`,
+          },
+        } : {}),
         ...(copy ? {
           details: { retained: leftovers.retained },
           fix: {
@@ -476,6 +519,15 @@ async function runHomeDirInWorktree(ctx: DoctorContext): Promise<Check[]> {
     // Best-effort filesystem-hygiene check; never block doctor (a missing/
     // unparseable config.json lands here and skips, same fail-open posture).
   }
+  // GBRA-108: cron lines (and scripts they run) that call gbrain without GBRAIN_HOME (doctor/checks/cron-gbrain-home.ts).
+  // No environment gate: a container can run cron too; without a crontab the check emits nothing.
+  try {
+    const { cronGbrainHomeCheck } = await import('./cron-gbrain-home.ts');
+    const cron = cronGbrainHomeCheck(await localProbe(entryDeadlineAt, 'crontab', ['-l']), process.env.GBRAIN_HOME || undefined);
+    if (cron) checks.push(cron);
+  } catch {
+    // Best-effort: an unreadable crontab never blocks doctor.
+  }
   // Engine graduation state (filesystem only; src/commands/doctor/checks/engine-graduation.ts).
   try {
     const { graduationStateCheck } = await import('./engine-graduation.ts');
@@ -489,7 +541,7 @@ async function runHomeDirInWorktree(ctx: DoctorContext): Promise<Check[]> {
 
 export const homeDirInWorktreeEntry: DoctorEntry = {
   name: 'home_dir_in_worktree',
-  emits: ['home_dir_in_worktree', 'npm_squat', 'pglite_leftovers', 'graduation_interrupted'],
+  emits: ['home_dir_in_worktree', 'npm_squat', 'pglite_leftovers', 'cron_gbrain_home', 'graduation_interrupted'],
   run: runHomeDirInWorktree,
 };
 
@@ -501,7 +553,9 @@ async function runDefaultSourcePath(ctx: DoctorContext): Promise<Check[]> {
   // default.local_path is the DESIGNED fallback topology (pages nest under
   // sync.repo_path), so this only warns when that fallback demonstrably
   // fails: file-backed default pages with no resolvable root, or a
-  // sync.repo_path the #2018 leak guard silently skips. Logic lives in
+  // sync.repo_path the #2018 leak guard silently skips. #7630: it also warns
+  // on any relative stored path (default local_path, sync.repo_path, or another
+  // source's local_path). Logic lives in
   // doctor/checks/default-source-path.ts (module-dir rule).
   if (engine !== null) try {
     const { defaultSourceLocalPathCheck } = await import('./default-source-path.ts');
@@ -531,10 +585,8 @@ async function runDefaultSourcePath(ctx: DoctorContext): Promise<Check[]> {
   // Engine is nullable in runDoctor (--fast / DB-down skip the DB phase);
   // bail silently here when engine is null since the check needs DB access.
   if (engine !== null) try {
-    const { findMisroutedPages } = await import('../../../core/multi-source-drift.ts');
-    const sources = await engine!.executeRaw<{ id: string; local_path: string | null }>(
-      `SELECT id, local_path FROM sources`,
-    );
+    const { findMisroutedPages, loadMultiSourceDriftSources } = await import('../../../core/multi-source-drift.ts');
+    const sources = await loadMultiSourceDriftSources(engine!);
     const nonDefaultWithPath = sources.filter(s => s.id !== 'default' && s.local_path);
     if (sources.length > 1 && nonDefaultWithPath.length > 0) {
       const result = await findMisroutedPages(

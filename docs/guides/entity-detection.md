@@ -137,6 +137,9 @@ is_notable(entity):
 | Media referenced | `brain/media/{type}/{slug}.md` |
 | Article ABOUT the user | `brain/media/writings/{slug}.md` |
 
+On `gbrain-base-v2`, write `type: concept` with `subtype: original` for
+`originals/` and `subtype: idea` for `ideas/`.
+
 This table is the single home for the capture/filing taxonomy. Other guides
 ([idea-capture](idea-capture.md) especially) link here rather than carrying
 their own copy.
@@ -182,6 +185,31 @@ to Alice" only works if Alice's page links back to every mention.
 5. **Dedup before creating.** Always `gbrain search` before creating a page.
    Variant spellings, nicknames, and company abbreviations cause duplicates.
    "Alice Example" and "Alice" might be the same person.
+
+6. **Review near names, never auto-merge them.** A misheard name ("ACMX" for
+   "ACME") becomes a new page beside the real one. `gbrain extraction-pending
+   --include possible_duplicates` (MCP `extraction_pending` with `include:
+   ["possible_duplicates"]`) lists entity pages created in the last 30 days
+   whose name is one edit, or one acronym letter, away from another entity's
+   name or alias, whoever wrote them. It only flags: link the pair with
+   `entity-identity-link` (owner, manual), or add the name to the other
+   page's `aliases` frontmatter, which silences the pair. If they are
+   different entities, `gbrain extraction-review distinct --slugs <new>
+   --of <existing>` (owner, on the brain host) records it in the new page's
+   `distinct_from` frontmatter, committed to Git on a repository source, and
+   the pair is never flagged again. The list uses the page gate of search,
+   for local and remote callers alike. It leaves out deleted pages, pages
+   held for re-derivation, pages whose served text is not current (a page
+   drops out for a short time until its text projection is rebuilt),
+   quarantined pages, pinned-question pages, and pages in archived sources.
+   Hidden pages never appear as a name, slug or alias. Pages below the
+   reader's trust floor (the token's minimum trust tier, or the brain-wide
+   `trust.read_policy` filter mode) are left out the same way, as search
+   leaves them out. A remote caller also gets the remote read floor, so private pages it cannot read never
+   appear as a name, slug or alias. The
+   same command lists facts saved without an entity (`unattributed`); relink
+   one with `remember` plus `entity` and `replaces`, never by forgetting it
+   first.
 
 ## How to Verify
 

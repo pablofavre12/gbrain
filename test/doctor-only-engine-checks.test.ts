@@ -37,10 +37,15 @@ const postGate = new Set(DOCTOR_CHECK_REGISTRY.slice(gate + 1).flatMap((e) => e.
 
 describe('doctor --only engine need (#6303)', () => {
   test('engine-reading pre-gate checks need the engine', () => {
-    for (const name of ['dream_paid_loop', 'connectors', 'extract_atoms_backlog', 'default_source_local_path', 'volunteer_channels']) {
+    for (const name of ['dream_paid_loop', 'connectors', 'extract_atoms_backlog', 'default_source_local_path', 'volunteer_channels', 'sync_failures', 'managed_sync_backlog']) {
       expect(`${name}:${onlyNeedsEngine(new Set([name]))}`).toBe(`${name}:true`);
     }
     expect(onlyNeedsEngine(new Set(['pglite_data_dir', 'supervisor', 'harness_wiring']))).toBe(false);
+  });
+
+  test('#9513: --only memory_writeback connects the engine; the relay check beside it stays engine-free', () => {
+    expect(onlyNeedsEngine(new Set(['memory_writeback']))).toBe(true);
+    expect(onlyNeedsEngine(new Set(['memorable_relay_health']))).toBe(false);
   });
 
   test('declared engine checks are names the entry emits', () => {

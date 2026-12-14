@@ -98,7 +98,7 @@ describe('nightly E2E scheduling', () => {
     const job = workflow.jobs['coverage-full-e2e'];
     expect(job.if).toBe(fullProfile);
     expect(job.strategy).toEqual({ 'fail-fast': false, matrix: { shard: [1, 2, 3, 4] } });
-    expect(job.services.postgres.image).toBe('pgvector/pgvector:pg16');
+    expect(job.services.postgres.image).toBe('pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f');
     const run = job.steps.find((step: any) => step.run === 'bash scripts/run-e2e.sh');
     expect(run.env.SHARD).toBe('${{ matrix.shard }}/4');
     expect(run.env.DATABASE_URL).toContain('/gbrain_test');
@@ -151,7 +151,7 @@ describe('nightly E2E scheduling', () => {
     expect(CLASSIFY_DOCS).toBe('docs/operations/verify-and-nightly-e2e.md#full-corpus-report-states');
     expect(readFileSync(join(repo, 'docs/operations/verify-and-nightly-e2e.md'), 'utf8')).toMatch(/^## Full-corpus report states$/m);
     const status = workflow.jobs['e2e-status'];
-    expect(status.if).toBe('always()');
+    expect(status.if).toBe("${{ needs.prepare-e2e.outputs.reuse != 'true' && always() }}");
     expect(status.needs).toContain('coverage-full-e2e');
     expect(status.needs).not.toContain('coverage-full-report');
     const validate = status.steps.find((step: any) => step.name === 'Verify complete nightly execution');
@@ -162,12 +162,15 @@ describe('nightly E2E scheduling', () => {
     const workflow = load(readFileSync(join(repo, '.github/workflows/e2e.yml'), 'utf8')) as any;
     expect(workflow.on.workflow_dispatch.inputs.full_corpus).toMatchObject({ type: 'boolean', default: false });
     for (const name of ['coverage-full-unit', 'coverage-full-serial', 'coverage-full-slow', 'coverage-full-e2e']) expect(workflow.jobs[name].if).toBe(fullProfile);
-    for (const step of workflow.jobs['e2e-status'].steps.slice(1)) expect(step.if).toBe(fullProfile);
+    const [, firstCheckout, retryCheckout, ...rest] = workflow.jobs['e2e-status'].steps;
+    expect(firstCheckout.if).toBe(fullProfile);
+    expect(retryCheckout.if).toBe(`steps.${firstCheckout.id}.outcome == 'failure'`);
+    for (const step of rest) expect(step.if).toBe(fullProfile);
     const selection = workflow.jobs['prepare-e2e'].steps.find((step: any) => step.id === 'select');
     const select = selection.run;
     expect(selection.env.FULL_CORPUS).toBe('${{ ' + fullProfile + ' }}');
     const group = workflow.concurrency.group;
-    expect(group).toBe("${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'workflow_dispatch' && inputs.full_corpus && '-full-corpus' || '' }}${{ github.event_name == 'schedule' && '-nightly' || '' }}");
+    expect(group).toBe("${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}${{ github.event_name == 'workflow_dispatch' && inputs.full_corpus && '-full-corpus' || '' }}${{ github.event_name == 'schedule' && '-nightly' || '' }}");
     for (const [event, enabled, expected] of [
       ['pull_request', false, false], ['pull_request', true, false], ['push', true, false],
       ['workflow_dispatch', false, false], ['workflow_dispatch', true, true], ['schedule', false, true],

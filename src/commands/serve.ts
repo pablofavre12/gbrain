@@ -1,19 +1,31 @@
-import { spawnSync } from 'node:child_process';
 import { PoolStallWatch } from '../core/postgres-engine/pool-stall-watch.ts';
 import { installRestartRequiredExit, recordServeTransport, resolveRestartRequiredExitSeconds, SERVE_RESTART_REQUIRED_EXIT_ENV } from './serve-health.ts';
 import { SERVE_UNHEALTHY_EXIT_CODE } from '../core/exit-codes.ts';
 import type { BrainEngine } from '../core/engine.ts';
+import type { IdleUpkeep } from '../core/maintenance/idle.ts';
 // C10: `--fail-fast` / GBRAIN_SERVE_FAIL_FAST=1 — exit with the classified envelope instead of status-only/degraded mode (decided in src/cli.ts's connect path; F4's status mode consults it too).
 export { serveFailFastRequested, writeServeFailFastEnvelope } from '../core/serve-fail-fast.ts';
 import { isEngineDegraded as isEngineDegradedForServe } from '../core/degraded-marker.ts';
-import { startMcpServer, stdioRpcsInFlightCount, resolveMcpStdioSourceScope } from '../mcp/server.ts';
+import { startMcpServer, stdioRpcsInFlightCount, resolveMcpStdioSourceScope, type StdioMcpLifecycle } from '../mcp/server.ts';
+import { exitAfterStdoutDrains, installStdioShutdownTriggers, probeWatchdogAvailable, readLiveParentPid, resolveEofDrainMs, type StdioLifecycleDeps } from '../mcp/stdio-lifecycle.ts';
+import { markPgliteClosing } from '../core/pglite-lifecycle.ts';
+import { drainRegisteredCleanups, registerSignalOwner } from '../core/process-cleanup.ts';
+import { PROCESS_LAUNCH_PPID } from '../core/serve-invocation.ts';
+// The parent-liveness readers moved to the engine-free stdio lifecycle the thin-client bridge shares.
+export { isPidAlive, probeWatchdogAvailable, readLiveParentPid } from '../mcp/stdio-lifecycle.ts';
 import { VERB_NAMES } from '../core/verbs.ts';
+import { parseStdioMemberFlag } from '../core/stdio-member-flag.ts';
 import { RESIDENT_POOL_FLOOR } from '../core/pg-access-classify.ts';
 import { redirectStdoutLoggingToStderr } from '../core/console-prefix.ts';
 import { startFactsDrainScheduler, type FactsDrainScheduler, type FactsDrainSchedulerOpts } from '../core/facts/drain-scheduler.ts';
 import { startMovementWatch, type MovementWatch } from '../core/persistence/sync-movement.ts';
+import { startServeHeadWatcher } from '../core/serve-head-watcher.ts';
+import { startMcpLogPruneTicker, type McpLogPruneTicker, type McpLogPruneTickerOpts } from '../core/mcp-request-log-retention.ts';
+import { isReadOnlyServeArgs, readOnlyServeSkipsResidentDuties } from '../core/direct-pool-profile.ts';
 import { onForwardProgress } from '../core/forward-progress.ts';
+import { foregroundWindow, onForegroundRequest } from '../core/foreground-activity.ts';
 import { graduationHandoffRequested, writeServeGraduationEnvelope } from '../core/persistence/graduation-serve-guard.ts';
+import { withLocalScope } from '../core/engine-scope-store.ts';
 import {
   installLoopStallWatchdog,
   resolveServeStallWatchdogMs,
@@ -52,15 +64,6 @@ const CLEANUP_DEADLINE_MS = 5_000;
 // one window. Env-tunable via GBRAIN_SERVE_BOOT_TIMEOUT_SECONDS; 0 disables.
 const DEFAULT_BOOT_TIMEOUT_SECONDS = 60;
 
-// How often the parent-process watchdog polls the live kernel parent PID
-// (via `readLiveParentPid`, NOT the cached `process.ppid` — see that
-// helper's comment). We don't receive a signal when our parent dies (the
-// kernel just re-parents us to init / launchd / a subreaper-PID), so
-// polling is the only reliable way to detect "parent went away without
-// closing stdin". 5s matches the cadence in the concurrent #591 PR;
-// faster polling has no benefit, slower would extend the lock-leak window.
-const PARENT_WATCHDOG_INTERVAL_MS = 5_000;
-
 // Idle maintenance sweep [ENG-5]: cadence of the stdin-inactivity check.
 // Each tick that saw NO stdin data since the previous tick runs a bounded
 // sweep (fence reconcile / link+timeline extraction / corpus ingest — see
@@ -68,6 +71,57 @@ const PARENT_WATCHDOG_INTERVAL_MS = 5_000;
 // sweep fires after 10–20 min of true inactivity — the armIdle re-arm
 // semantics expressed through the injectable deps.setInterval seam.
 const IDLE_SWEEP_INTERVAL_MS = 10 * 60_000;
+/** GBRA-156: GBRAIN_SWEEP_IDLE_INTERVAL_MS shortens the cadence for benchmarks that force a sweep beside searches (scripts/bench/production-soak/socket-probe.ts); at least 1 s. */
+function idleSweepIntervalMs(): number {
+  const n = Number(process.env.GBRAIN_SWEEP_IDLE_INTERVAL_MS);
+  return Number.isFinite(n) && n >= 1_000 ? Math.floor(n) : IDLE_SWEEP_INTERVAL_MS;
+}
+
+/** GBRA-438: idle upkeep, skipped while a delegated sync owns the event loop (the sweep's rule); loaded lazily, off the boot path. */
+function defaultIdleUpkeep(log: (line: string) => void): IdleUpkeep {
+  return async (engine, signal, retryParked) => {
+    if ((await loadSyncRunner()).isDelegatedSyncRunning()) return;
+    const { runIdleUpkeep } = await import('../core/maintenance/idle.ts');
+    await runIdleUpkeep(engine, { runner: 'serve', signal, retryParked, log });
+  };
+}
+
+/**
+ * GBRA-438: the stdio serve's idle upkeep, one run at a time. abort() (stdin data), a foreground request or stop()
+ * (shutdown) aborts the run in flight. run() never throws.
+ */
+function idleUpkeepSlot(upkeep: IdleUpkeep): { run(engine: BrainEngine): Promise<void>; abort(): void; stop(): Promise<void> } {
+  let running: AbortController | null = null;
+  let inflight: Promise<void> | null = null;
+  let first = true;
+  const abort = (): void => { running?.abort(); };
+  const unsubscribe = onForegroundRequest(abort);
+  return {
+    async run(engine) {
+      if (running) return;
+      const controller = new AbortController();
+      running = controller;
+      const retryParked = first;
+      first = false;
+      let p: Promise<void> | null = null;
+      p = (async () => {
+        try { await upkeep(engine, controller.signal, retryParked); } catch { /* idle upkeep is best-effort; never kill serve */ }
+        finally { running = null; if (inflight === p) inflight = null; }
+      })();
+      inflight = p;
+      await p;
+    },
+    abort,
+    stop() { unsubscribe(); abort(); return inflight ?? Promise.resolve(); },
+  };
+}
+
+/** GBRA-156: each idle sweep names its start and its duration on stderr, so slow requests can be lined up with it. */
+async function loggedIdleSweep(log: (line: string) => void, run: () => Promise<unknown>): Promise<void> {
+  const startedAt = Date.now();
+  log('[gbrain serve] idle sweep: started');
+  try { await run(); } finally { log(`[gbrain serve] idle sweep: finished in ${Date.now() - startedAt} ms`); }
+}
 
 // Small per-run budget for idle sweeps: the serve must snap back to
 // serving tool calls the moment the client wakes up.
@@ -85,6 +139,10 @@ export interface ServeOptions {
   stdin?: NodeJS.ReadableStream & { isTTY?: boolean };
   signals?: Pick<NodeJS.Process, 'on'>;
   exit?: (code?: number) => void;
+  /** Immediate exit used when cleanup deadline fires or disconnect fails (never waits for stdout drain while lock is held). */
+  forceExit?: (code?: number) => void;
+  /** Test seam for CLEANUP_DEADLINE_MS (defaults to 5_000). */
+  cleanupDeadlineMs?: number;
   log?: (msg: string) => void;
   /** Receives the stdio lifecycle's drain-then-shutdown (the graduation hand-off uses it). */
   onShutdownReady?: (shutdown: (reason: string) => void) => void;
@@ -92,7 +150,7 @@ export interface ServeOptions {
   // (which unconditionally attaches a 'data' listener to real
   // process.stdin and would pollute the test runner's stdin handle).
   // Defaults to the real implementation when omitted.
-  startMcpServer?: (engine: BrainEngine, opts?: { surface?: 'verbs' | 'starter' | 'full'; surfaceSource?: 'env' | 'flag' | 'config' | 'default'; invalidSurfaceEnv?: string; sourceGuard?: boolean; onBootPhase?: (phase: string) => void; access?: 'full' | 'read-only' }) => Promise<void>;
+  startMcpServer?: (engine: BrainEngine, opts?: { surface?: 'verbs' | 'core' | 'starter' | 'full'; surfaceSource?: 'env' | 'flag' | 'config' | 'default'; invalidSurfaceEnv?: string; sourceGuard?: boolean; onBootPhase?: (phase: string) => void; access?: 'full' | 'read-only'; advertise?: 'verbs' | 'core' | 'starter' | 'full'; lifecycle?: StdioMcpLifecycle }) => Promise<void>;
   // Test seam for the parent-process watchdog. The default
   // (`readLiveParentPid`) reads the live kernel PPID via `ps` on POSIX
   // because `process.ppid` is captured at process creation and does not
@@ -130,11 +188,19 @@ export interface ServeOptions {
   // Defaults to GBRAIN_SERVE_BOOT_TIMEOUT_SECONDS (seconds; 60 when
   // unset, 0 disables) when omitted.
   bootTimeoutMs?: number;
+  // Test seam for the boot-readiness deadline's clock and timers, so tests
+  // drive the no-progress window without real time. Defaults to Date.now and
+  // unref'd global timers.
+  bootClock?: { now: () => number; setTimeout: (fn: () => void, ms: number) => unknown; clearTimeout: (handle: unknown) => void };
   // Test seam for the idle maintenance sweep [ENG-5]. Replaces the sweep
   // body so unit tests can assert timer wiring without importing the real
   // sweep core (which opens engine work). Defaults to a lazy-imported
   // runMaintenanceSweep with a small budget.
   sweep?: (engine: BrainEngine) => Promise<unknown>;
+  // Test seam for idle upkeep (GBRA-438): one run with the abort signal stdin
+  // data or a foreground request trips. Defaults to runIdleUpkeep as runner
+  // 'serve' (on and due only, small budget, never at boot); retryParked is true on the process's first run.
+  upkeep?: IdleUpkeep;
   // Kill switch seam for the idle sweep. Defaults to
   // `process.env.GBRAIN_SWEEP !== '0'` when omitted.
   sweepEnabled?: boolean;
@@ -163,6 +229,8 @@ export interface ServeOptions {
   // Test seam for the automatic facts drain (src/core/facts/drain-scheduler.ts):
   // false disables it; an object overrides its timer and run body.
   factsDrain?: false | Pick<FactsDrainSchedulerOpts, 'run' | 'tickMs' | 'maxGapMs' | 'now'>;
+  // Test seam for the request-log retention ticker (src/core/mcp-request-log-retention.ts): false disables it; an object overrides its timer.
+  mcpLogPrune?: false | Pick<McpLogPruneTickerOpts, 'setInterval' | 'clearInterval' | 'tickMs'>;
 }
 
 /**
@@ -218,10 +286,15 @@ export async function finishHttpServe(
   exitOnce(0);
 }
 
-export async function runServe(
+/** gbrain serve (stdio and --http) runs in a local scope, so its own AI calls use the process gateway (engine-scope.ts). */
+export function runServe(engine: BrainEngine, args: string[] = [], opts: ServeOptions = {}) {
+  return withLocalScope(() => serveBrain(engine, args, opts));
+}
+
+async function serveBrain(
   engine: BrainEngine,
-  args: string[] = [],
-  opts: ServeOptions = {},
+  args: string[],
+  opts: ServeOptions,
 ) {
   // v0.26+: --http dispatches to the full OAuth 2.1 server (serve-http.ts)
   // with admin dashboard, scope enforcement, SSE feed, and the requireBearerAuth
@@ -230,25 +303,35 @@ export async function runServe(
   // verifyAccessToken with legacy access_tokens fallback (so v0.22.7 callers
   // that used `gbrain auth create` keep working unchanged).
   const isHttp = args.includes('--http');
+  // Wakeshift (docs/guides/wakeshift.md): the 5 s wake drainer for stdio and HTTP alike; a no-op tick while reporting back is off.
+  const wakeDrain = (await import('../core/wakeshift/drain.ts')).startWakeDrain(engine);
+  // #7082: a keyword statement that timed out is re-run in the background so its skip ends once the cache is warm.
+  (await import('../core/postgres-engine/keyword-timeout-cache.ts')).setKeywordTimeoutReruns(true);
 
   // MEMORY_VERBS v1: tool-surface mode. stdio: GBRAIN_SURFACE > --surface >
   // config `mcp_surface` > 'full'; --http ignores GBRAIN_SURFACE (an HTTP
   // ceiling never widens without an explicit --surface restart).
   // 'verbs' exposes exactly the seven protocol verbs (the quickstart surface);
   // 'starter' the ~20-op daily-driver set; 'full' keeps every operation.
-  const { parseSurfaceFlag, resolveSurfaceWithSource, resolveStdioSurface, parseAccessFlag, SURFACE_SOURCE_LABEL } = await import('../mcp/surface.ts');
-  const { loadConfig } = await import('../core/config.ts');
+  const { CORE_OPS, defaultFullSurfaceWarning, parseSurfaceFlag, parseAdvertiseFlag, resolveSurfaceWithSource, resolveStdioSurface, parseAccessFlag, SURFACE_SOURCE_LABEL } = await import('../mcp/surface.ts');
+  const { loadConfig, MERGED_CONFIG_BY_ENGINE } = await import('../core/config.ts');
   const surfaceFlag = parseSurfaceFlag(args);
+  const advertise = parseAdvertiseFlag(args);
   const resolved = isHttp ? resolveSurfaceWithSource(surfaceFlag, loadConfig()) : resolveStdioSurface(surfaceFlag, loadConfig());
   const surface = resolved.surface;
   if (isHttp && process.env.GBRAIN_SURFACE) {
     console.error('[gbrain serve] GBRAIN_SURFACE is ignored with --http: the HTTP surface ceiling is set by --surface (or config mcp_surface); GBRAIN_MCP_FORCE_SURFACE narrows it.');
   }
   if (resolved.invalidEnv !== undefined) {
-    console.error(`[gbrain serve] ignoring GBRAIN_SURFACE="${resolved.invalidEnv}" (use verbs | starter | full)`);
+    console.error(`[gbrain serve] ignoring GBRAIN_SURFACE="${resolved.invalidEnv}" (use verbs | core | starter | full)`);
   }
-  console.error(`[gbrain serve] surface=${surface} (source: ${SURFACE_SOURCE_LABEL[resolved.source]})`);
+  console.error(`[gbrain serve] surface=${surface} (source: ${SURFACE_SOURCE_LABEL[resolved.source]})${advertise ? ` advertise=${advertise}` : ''}`);
+  if (resolved.source === 'default' && surface === 'full') {
+    console.error(defaultFullSurfaceWarning({ isHttp, advertise }));
+  }
   void (await import('../core/serve-behavior-notice.ts')).logServeBehaviorNotice(engine, loadConfig());
+  // brain_ref for `gbrain engine status --probe`, which cannot open a PGLite brain this serve holds (serve-brain-ref.ts).
+  void import('./serve-brain-ref.ts').then(m => m.recordServeBrainRefAtStart(engine)).catch(() => undefined);
   // #6543 (A6): serve's stuck, desync and recovery events go to the pool-recovery audit `doctor --only pool_reap_health` reads.
   if (engine.kind === 'postgres') {
     const { logPoolRecovery } = await import('../core/audit/pool-recovery-audit.ts');
@@ -270,6 +353,16 @@ export async function runServe(
     throw new Error('--access read-only applies to stdio serve only; for HTTP narrow each token with ' +
       'gbrain auth rescope-token <name> --operations <op,...> (see docs/mcp/ADMIN.md#read-only-stdio-serve)');
   }
+  // GST-363: --stdio-member binds this one stdio server (the harness entry that starts it) to one member.
+  const stdioMember = parseStdioMemberFlag(args);
+  if (stdioMember !== undefined && isHttp) {
+    throw new Error('--stdio-member binds a stdio serve only; over HTTP bind each key to its person with ' +
+      'gbrain auth create <name> --member <id> (or gbrain auth rescope --token <name> --member <id>)');
+  }
+  const sharedHarness = stdioMember !== undefined ? (await import('./setup-serves.ts')).sharedStdioHarness() : null;
+  if (sharedHarness) {
+    throw new Error(`--stdio-member refused: ${sharedHarness} is installed on this host, and its sessions serve several people, so serve does not start a stdio server bound to one member here; remove the flag from this harness entry (gbrain setup claude-code|codex --no-stdio-member) and give each person their own key over HTTP (gbrain serve --http with gbrain auth create <name> --member <id>)`);
+  }
 
   // --source-guard (plugin lanes, EV1): fail-closed write routing for
   // user-global serves whose cwd is meaningless (plugin snapshots). Write/
@@ -277,6 +370,14 @@ export async function runServe(
   // binding is deliberate or unambiguous — sole-source brains are a pure
   // no-op. Stdio-only: the OAuth HTTP path scopes writes per token instead.
   const sourceGuard = args.includes('--source-guard');
+  // Opt-in warm CLI socket (core/cli-socket/server.ts): off, the serve loads nothing and reads nothing for it.
+  const cliSocketOn = args.includes('--cli-socket') || MERGED_CONFIG_BY_ENGINE.get(engine)?.serve_cli_socket === true;
+  // Opt-in Google token socket (core/google-socket/server.ts, file-plane google.mint_socket): off, the serve loads none of it.
+  const googleSocketOn = (await import('../core/config.ts')).loadConfigFileOnly()?.google?.mint_socket === true;
+  // Opt-in vector index prewarm (core/vector-prewarm.ts): off, the serve loads nothing and reads nothing for it.
+  if (MERGED_CONFIG_BY_ENGINE.get(engine)?.serve_vector_prewarm === true) {
+    void import('../core/vector-prewarm.ts').then(m => m.prewarmAtServeStart(engine, opts.log ?? ((msg: string) => console.error(msg))));
+  }
   if (sourceGuard && isHttp) {
     // Loud posture warning (the --log-full-params precedent): the guard is a
     // stdio-lane mechanism; HTTP writes are scoped per token instead. An
@@ -289,13 +390,11 @@ export async function runServe(
   }
 
   if (isHttp) {
-    const portIdx = args.indexOf('--port');
-    const port = portIdx >= 0 ? parseInt(args[portIdx + 1]) || 3131 : 3131;
-
     const ttlIdx = args.indexOf('--token-ttl');
     // auth.ts reaches the whole operations graph; only --http needs it.
     const { parseTokenTtl } = await import('./auth.ts');
     const tokenTtl = ttlIdx >= 0 ? parseTokenTtl(args[ttlIdx + 1] ?? '', 'Omit the flag for the 3600-second default.') : 3600;
+    const port = (await import('./serve-http-listen.ts')).parseServePort(args);
 
     // #1353: --enable-dcr-insecure opts into the consent-bypassing
     // client_credentials grant on the DCR path. It implies --enable-dcr (you
@@ -366,12 +465,28 @@ export async function runServe(
     // waited for a hand-run sweep and then for retention GC.
     const { armCorpusDrain } = await import('../core/sweep.ts');
     const corpusDrain = (opts.armCorpusDrain ?? armCorpusDrain)(engine, { sourceId: process.env.GBRAIN_SOURCE || undefined });
+    // GBRA-438: the HTTP serve's idle tick (it had none): free upkeep when due, keyed on /mcp request activity.
+    // Same kill switch as the stdio serve's idle tick (GBRAIN_SWEEP=0); HTTP refuses --access read-only, so it is never lean.
+    const idleUpkeep = (opts.sweepEnabled ?? (process.env.GBRAIN_SWEEP !== '0')) ? (await import('../core/maintenance/idle.ts')).armIdleUpkeep(engine, {
+      intervalMs: idleSweepIntervalMs(),
+      setInterval: opts.setInterval ?? ((fn, ms) => setInterval(fn, ms)),
+      clearInterval: opts.clearInterval ?? ((h) => clearInterval(h as ReturnType<typeof setInterval>)),
+      upkeep: opts.upkeep ?? defaultIdleUpkeep(httpLog),
+    }) : null;
+    const mcpLogPrune = installMcpLogPrune(engine, opts, httpLog, () => false);
 
+    const cliSocket = cliSocketOn ? await (await import('../core/cli-socket/server.ts')).startCliSocket(engine, httpLog) : null;
+    const googleSocket = googleSocketOn ? await (await import('../core/google-socket/server.ts')).startGoogleSocketForServe(httpLog) : null;
     try {
-      await runHttp(engine, { port, tokenTtl, enableDcr, enableDcrInsecure, publicUrl, logFullParams, bind, suppressBootstrapToken, printAdminToken, surface, adoptServer: opts.adoptServer });
+      await runHttp(engine, { port, tokenTtl, enableDcr, enableDcrInsecure, publicUrl, logFullParams, bind, suppressBootstrapToken, printAdminToken, surface, ...(advertise ? { advertise } : {}), adoptServer: opts.adoptServer });
     } finally {
       stallWatchdog?.dispose();
       corpusDrain?.cancel();
+      idleUpkeep?.stop();
+      mcpLogPrune?.stop();
+      wakeDrain.stop();
+      cliSocket?.close();
+      googleSocket?.close();
     }
 
     await finishHttpServe(engine, opts);
@@ -388,7 +503,9 @@ export async function runServe(
       // v0.45.7: count derives from VERB_NAMES (7 with context_pack + delta)
       // so the banner can't drift from the frozen set again.
       ? `Starting GBrain MCP server (stdio) — serving ${VERB_NAMES.length} memory verbs (MEMORY_VERBS v1)...`
-      : `Starting GBrain MCP server (stdio${access === 'read-only' ? ', read-only' : ''})...`,
+      : surface === 'core'
+        ? `Starting GBrain MCP server (stdio${access === 'read-only' ? ', read-only' : ''}) — serving ${CORE_OPS.size} core memory tools...`
+        : `Starting GBrain MCP server (stdio${access === 'read-only' ? ', read-only' : ''})...`,
   );
 
   // stdout is reserved for JSON-RPC frames from here on. Ops that run
@@ -397,8 +514,8 @@ export async function runServe(
   // the MCP client log "Failed to parse JSONRPC message" for every line.
   redirectStdoutLoggingToStderr();
 
-  const activateStdioIdleActivityTracking = installStdioLifecycle(engine, args, installGraduationHandoff(engine, opts));
-
+  const stdioLifecycle = installStdioLifecycle(engine, args, installGraduationHandoff(engine, opts), wakeDrain);
+  if (stdioLifecycle.lifecycle.isShuttingDown()) return stdioLifecycle.waitForShutdown();
   const start = opts.startMcpServer ?? startMcpServer;
 
   // Boot-readiness deadline (#3273): never sit on the PGLite write lock
@@ -408,16 +525,21 @@ export async function runServe(
   // same as the graceful-shutdown path, so a wedged WASM close can't trap
   // us either.
   const bootTimeoutMs = opts.bootTimeoutMs ?? resolveBootTimeoutMs();
-  let bootDeadline: ReturnType<typeof setTimeout> | null = null;
+  const clock = opts.bootClock ?? {
+    now: () => Date.now(),
+    setTimeout: (fn: () => void, ms: number) => { const t = setTimeout(fn, ms); t.unref?.(); return t; },
+    clearTimeout: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>),
+  };
+  let bootDeadline: unknown = null;
   let bootPhase = 'starting';
-  let bootProgressAt = Date.now();
+  let bootProgressAt = clock.now();
   const bootStartedAt = bootProgressAt;
-  const stopProgressWatch = bootTimeoutMs > 0 ? onForwardProgress(() => { bootProgressAt = Date.now(); }) : () => {};
+  const stopProgressWatch = bootTimeoutMs > 0 ? onForwardProgress(() => { bootProgressAt = clock.now(); }) : () => {};
   if (bootTimeoutMs > 0) {
     const log = opts.log ?? ((msg: string) => console.error(msg));
     const exit = opts.exit ?? ((code?: number) => { process.exit(code); });
     const fire = () => {
-      log(formatBootTimeout(bootTimeoutMs, bootPhase, engine, Date.now() - bootStartedAt));
+      log(formatBootTimeout(bootTimeoutMs, bootPhase, engine, clock.now() - bootStartedAt));
       const cleanup = setTimeout(() => { exit(1); }, CLEANUP_DEADLINE_MS);
       cleanup.unref?.();
       Promise.resolve()
@@ -435,25 +557,32 @@ export async function runServe(
     // whatever remains of the window since the last phase change or
     // progress note, and fires only once a full window passed without one.
     const check = () => {
-      const idle = Date.now() - bootProgressAt;
+      const idle = clock.now() - bootProgressAt;
       if (idle >= bootTimeoutMs) { fire(); return; }
-      bootDeadline = setTimeout(check, bootTimeoutMs - idle);
-      bootDeadline.unref?.();
+      bootDeadline = clock.setTimeout(check, bootTimeoutMs - idle);
     };
-    bootDeadline = setTimeout(check, bootTimeoutMs);
-    bootDeadline.unref?.();
+    bootDeadline = clock.setTimeout(check, bootTimeoutMs);
   }
 
   try {
-    await start(engine, { surface, surfaceSource: resolved.source, ...(resolved.invalidEnv !== undefined ? { invalidSurfaceEnv: resolved.invalidEnv } : {}), ...(sourceGuard ? { sourceGuard } : {}), onBootPhase: phase => { bootPhase = phase; bootProgressAt = Date.now(); }, ...(access === 'read-only' ? { access } : {}) });
+    await start(engine, { surface, surfaceSource: resolved.source, ...(resolved.invalidEnv !== undefined ? { invalidSurfaceEnv: resolved.invalidEnv } : {}), ...(sourceGuard ? { sourceGuard } : {}), onBootPhase: phase => { bootPhase = phase; bootProgressAt = clock.now(); }, ...(access === 'read-only' ? { access } : {}), ...(advertise ? { advertise } : {}), ...(stdioMember !== undefined ? { stdioMember } : {}), lifecycle: stdioLifecycle.lifecycle });
     // `--stdio-idle-timeout` arms its timer during lifecycle installation,
     // but its stdin activity listener must wait until startMcpServer has
     // attached the MCP SDK transport listener. Attaching any `data` listener
     // earlier flips stdin into flowing mode and can consume a fast client's
     // initialize frame before the SDK sees it.
-    activateStdioIdleActivityTracking();
+    stdioLifecycle.activateIdleActivityTracking();
+    // Opt-in warm CLI socket; bound after the stdout redirect so a request's captured console output keeps its stream.
+    if (cliSocketOn) void import('../core/cli-socket/server.ts')
+      .then(m => m.startCliSocket(engine, opts.log ?? ((msg: string) => console.error(msg))))
+      .then(sock => { if (sock) stdioLifecycle.setCliSocket(sock); });
+  } catch (err) {
+    if (stdioLifecycle.lifecycle.isShuttingDown()) return stdioLifecycle.waitForShutdown();
+    stdioLifecycle.disposeOnBootFailure();
+    wakeDrain.stop();
+    throw err;
   } finally {
-    if (bootDeadline) clearTimeout(bootDeadline);
+    if (bootDeadline) clock.clearTimeout(bootDeadline);
     stopProgressWatch();
   }
   // startMcpServer returns after the SDK has wired up its stdin 'data'
@@ -461,27 +590,6 @@ export async function runServe(
   // the event loop alive. We deliberately do NOT add `await new Promise(()
   // => {})` here — it would block this async frame and stop the lifecycle
   // hooks from being able to call process.exit() cleanly.
-}
-
-// #4409: stdin-EOF drain bound. Long enough for a real tool call (a query
-// with embedding + LLM expansion) to finish; short enough that a genuinely
-// wedged handler can't pin the PGLite lock forever after the parent left.
-const DEFAULT_EOF_DRAIN_MS = 30_000;
-
-// Env resolution for the stdin-EOF drain bound. Lenient like
-// resolveBootTimeoutMs: a typo'd env var must not turn the data-loss fix
-// into a shutdown failure. 0 disables the drain (immediate exit).
-function resolveEofDrainMs(): number {
-  const raw = process.env.GBRAIN_SERVE_EOF_DRAIN_MS;
-  if (raw === undefined || raw.trim() === '') return DEFAULT_EOF_DRAIN_MS;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) {
-    console.error(
-      `[gbrain serve] ignoring invalid GBRAIN_SERVE_EOF_DRAIN_MS=${JSON.stringify(raw)} — using default ${DEFAULT_EOF_DRAIN_MS}ms`,
-    );
-    return DEFAULT_EOF_DRAIN_MS;
-  }
-  return Math.floor(n);
 }
 
 /**
@@ -530,7 +638,8 @@ function resolveBootTimeoutMs(): number {
  */
 function installGraduationHandoff(engine: BrainEngine, opts: ServeOptions): ServeOptions {
   if (engine.kind !== 'pglite') return opts;
-  const exit = opts.exit ?? ((code?: number) => { process.exit(code); });
+  const exit = opts.exit ?? exitAfterStdoutDrains();
+  const rawForceExit = opts.forceExit ?? opts.exit ?? ((code?: number) => { process.exit(code); });
   const log = opts.log ?? ((msg: string) => console.error(msg));
   let handoffExit: number | null = null;
   let shutdown: ((reason: string) => void) | null = null;
@@ -547,19 +656,9 @@ function installGraduationHandoff(engine: BrainEngine, opts: ServeOptions): Serv
   return {
     ...opts,
     exit: (code?: number) => exit(handoffExit ?? code),
+    forceExit: (code?: number) => rawForceExit(handoffExit ?? code),
     onShutdownReady: (fn) => { shutdown = fn; opts.onShutdownReady?.(fn); },
   };
-}
-
-interface StdioLifecycleDeps {
-  stdin: NodeJS.ReadableStream & { isTTY?: boolean };
-  signals: Pick<NodeJS.Process, 'on'>;
-  exit: (code?: number) => void;
-  log: (msg: string) => void;
-  getParentPid: () => number;
-  setInterval: (fn: () => void, ms: number) => unknown;
-  clearInterval: (handle: unknown) => void;
-  probeWatchdog: () => boolean;
 }
 
 /**
@@ -593,240 +692,212 @@ function installFactsDrain(engine: BrainEngine, opts: ServeOptions, deps: StdioL
 /**
  * #6317 (B4): the facts drain plus the movement watch (one `[gbrain notice]`
  * when a managed source's sync data stops moving; reader in
- * persistence/sync-movement.ts), stopped together at shutdown.
+ * persistence/sync-movement.ts), stopped together at shutdown. #6858 ask 6:
+ * the on-commit HEAD watcher (`sync.on_commit`, core/serve-head-watcher.ts)
+ * stops with them, before shutdownDelegatedSync aborts the sync it started.
  */
+/** #6770: the PGLite lock owner's request-log retention prune, hourly (a no-op on Postgres or while retention is off). */
+function installMcpLogPrune(engine: BrainEngine, opts: ServeOptions, log: (line: string) => void, shuttingDown: () => boolean): McpLogPruneTicker | null {
+  if (opts.mcpLogPrune === false) return null;
+  return startMcpLogPruneTicker(engine, { log, ...(opts.mcpLogPrune ?? {}),
+    canRun: async () => !shuttingDown() && !isEngineDegradedForServe(engine) && !(await loadSyncRunner()).isDelegatedSyncRunning() });
+}
+
 function installResidentTickers(engine: BrainEngine, opts: ServeOptions, deps: StdioLifecycleDeps, shuttingDown: () => boolean): { stop(): Promise<void> } {
   const factsDrain = installFactsDrain(engine, opts, deps, shuttingDown);
+  const mcpLogPrune = installMcpLogPrune(engine, opts, deps.log, shuttingDown);
   // The watch keeps its own unref'd timer: the injected lifecycle timers are the parent watchdog's and the idle sweep's, which tests count.
   const movementWatch: MovementWatch = startMovementWatch(engine, { log: deps.log });
-  return { stop: async () => { movementWatch.stop(); await factsDrain?.stop(); } };
+  const headWatcher = startServeHeadWatcher(engine, { log: deps.log });
+  return { stop: async () => { const settledHead = headWatcher.stop(); const settledFacts = factsDrain?.stop(); movementWatch.stop(); mcpLogPrune?.stop(); await Promise.allSettled([settledHead, settledFacts]); } };
 }
 
 function installStdioLifecycle(
   engine: BrainEngine,
   args: string[],
   opts: ServeOptions,
-): () => void {
+  wakeDrain: { stop(): void },
+): {
+  activateIdleActivityTracking: () => void;
+  lifecycle: StdioMcpLifecycle;
+  setCliSocket: (sock: { close(): void }) => void;
+  disposeOnBootFailure: () => void;
+  waitForShutdown: () => Promise<void>;
+} {
   const deps: StdioLifecycleDeps = {
     stdin: opts.stdin ?? process.stdin,
     signals: opts.signals ?? process,
-    exit: opts.exit ?? ((code?: number) => { process.exit(code); }),
+    exit: opts.exit ?? exitAfterStdoutDrains(),
     log: opts.log ?? ((msg: string) => console.error(msg)),
     getParentPid: opts.getParentPid ?? readLiveParentPid,
     setInterval: opts.setInterval ?? ((fn, ms) => setInterval(fn, ms)),
     clearInterval: opts.clearInterval ?? ((h) => clearInterval(h as ReturnType<typeof setInterval>)),
     probeWatchdog: opts.probeWatchdog ?? probeWatchdogAvailable,
   };
+  const forceExit = opts.forceExit ?? opts.exit ?? ((code?: number) => { process.exit(code); });
+  const cleanupDeadlineMs = opts.cleanupDeadlineMs ?? CLEANUP_DEADLINE_MS;
 
   let shuttingDown = false;
-  let parentWatchdog: unknown = null;
+  let sawSigpipe = false;
+  let gracefulExitStarted = false;
+  let forceExited = false;
+  const runForceExit = (code: number): void => {
+    if (forceExited) return;
+    forceExited = true;
+    forceExit(code);
+  };
+  const runGracefulExit = (code: number): void => {
+    if (forceExited || gracefulExitStarted) return;
+    gracefulExitStarted = true;
+    deps.exit(code);
+  };
+  let stopWatchdog = (): void => {};
   let idleSweepTimer: unknown = null;
+  let idleSweepAbort: AbortController | null = null;
+  let idleTimer: (() => void) | null = null;
+  const idleUpkeep = idleUpkeepSlot(opts.upkeep ?? defaultIdleUpkeep(deps.log)); // GBRA-438
   let activateIdleActivityTracking = (): void => {};
   let factsDrain: { stop(): Promise<void> } | null = null;
+  let stdioCliSocket: { close(): void } | null = null;
+  const mcpCleanups: Array<() => Promise<void> | void> = [];
+  let releaseSignalOwner: (() => void) | null = null;
+  let disconnectDone = false;
+  let shutdownPromise: Promise<void> = Promise.resolve();
+  let resolveShutdownDone!: () => void;
+  const shutdownDone = new Promise<void>((r) => { resolveShutdownDone = r; });
+
   const beginShutdown = (reason: string): void => {
-    if (shuttingDown) return;
+    if (shuttingDown) {
+      if (reason === 'SIGPIPE') {
+        sawSigpipe = true;
+        if (disconnectDone) runForceExit(0);
+      }
+      return;
+    }
     shuttingDown = true;
+    if (reason === 'SIGPIPE') sawSigpipe = true;
+    markPgliteClosing(engine);
+    void import('../core/postgres-engine/keyword-timeout-cache.ts').then(m => m.setKeywordTimeoutReruns(false));
 
     // Stop the parent-watchdog interval as soon as a shutdown begins so
     // it cannot fire a redundant 'parent-died' shutdown while the first
     // one is still draining the cleanup chain.
-    if (parentWatchdog !== null) {
-      deps.clearInterval(parentWatchdog);
-      parentWatchdog = null;
-    }
+    stopWatchdog();
 
-    // Stop the idle-sweep interval too [ENG-5] — a sweep must never start
-    // while the engine is being disconnected underneath it.
+    // Stop the idle-sweep and idle-timeout timers too [ENG-5] — a sweep must
+    // never start while the engine is being disconnected underneath it.
     if (idleSweepTimer !== null) {
       deps.clearInterval(idleSweepTimer);
       idleSweepTimer = null;
     }
+    idleTimer?.(); idleTimer = null;
+    idleSweepAbort?.abort();
+    const settledUpkeep = idleUpkeep.stop();
+    wakeDrain.stop();
+    stdioCliSocket?.close();
+    stdioCliSocket = null;
 
     deps.log(`GBrain MCP server: graceful exit (${reason})`);
 
     // Race the cleanup against a deadline. engine.disconnect() does a
-    // PGLite WASM close + a synchronous rmSync on the lock dir; both
-    // should be sub-second, but a wedged WASM runtime shouldn't be able
-    // to trap us forever. If we hit the deadline we still exit; the
-    // lock dir is advisory and the next process's stale-lock check
-    // (process.kill(pid, 0) → ESRCH) will reclaim it.
-    // A running delegated sync extends the deadline by exactly its settle
-    // bound: shutdownDelegatedSync must finish its abort+settle against the
-    // live engine BEFORE disconnect, and a fixed 5s would force-exit mid-
-    // settle (second-outside-voice finding EV1). #4409: the runner loads
-    // lazily inside the chain (module-cache hit when a sync ever ran; a
-    // fresh load trivially reports no sync running), so the deadline arms
-    // at the base bound first and re-arms with the settle extension once
-    // the runner state is known.
+    // PGLite WASM close + lock release; if the deadline expires we force-exit
+    // directly (bypassing stdout drain) so the OS kernel releases the flock
+    // immediately rather than stacking an extra 5s stdout-drain window.
+    // Keep the signal owner registered until process exit finishes so a late
+    // SIGTERM/SIGHUP/SIGPIPE during stdout drain never falls through to
+    // process-cleanup's exit(143/141).
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const armDeadline = (ms: number): void => {
       deadline = setTimeout(() => {
         deps.log(
           `GBrain MCP server: cleanup deadline (${ms}ms) exceeded — forcing exit`,
         );
-        deps.exit(0);
+        runForceExit(0);
       }, ms);
       deadline.unref?.();
     };
-    armDeadline(CLEANUP_DEADLINE_MS);
+    armDeadline(cleanupDeadlineMs);
 
-    Promise.resolve()
-      // The facts drain aborts its in-flight job (left queued, no attempt
-      // counted) before the engine goes away.
-      .then(() => factsDrain?.stop())
-      // Idempotent shared promise — mcp/server.ts's shutdown races here on
-      // the same signals; whichever runs first does the abort+settle, the
-      // other awaits it. Must precede disconnect (settle writes need the
-      // live engine; the disconnect-mode drain is allowAbort:false).
+    let disconnectOk = false;
+    const preDisconnectBudgetMs = Math.max(50, Math.min(2_000, Math.floor(cleanupDeadlineMs / 2)));
+    shutdownPromise = Promise.resolve()
+      // Run resident ticker stop (headWatcher + factsDrain) and MCP cleanup
+      // (startupSweep cancel + IPC close + checkpoint-harvest abort) together
+      // under a sub-budget so a hung harvest transport cannot starve engine.disconnect().
+      .then(() => {
+        let subTimer: ReturnType<typeof setTimeout> | undefined;
+        const all = Promise.allSettled([
+          factsDrain?.stop(),
+          settledUpkeep,
+          ...mcpCleanups.splice(0).map((fn) => Promise.resolve().then(fn)),
+        ]).finally(() => { if (subTimer) clearTimeout(subTimer); });
+        return Promise.race([
+          all,
+          new Promise<void>((resolve) => {
+            subTimer = setTimeout(resolve, preDisconnectBudgetMs);
+            subTimer.unref?.();
+          }),
+        ]);
+      })
       .then(() => loadSyncRunner())
       .then((runner) => {
         if (runner.isDelegatedSyncRunning()) {
           if (deadline) clearTimeout(deadline);
-          armDeadline(CLEANUP_DEADLINE_MS + runner.delegatedSyncSettleMs());
+          armDeadline(cleanupDeadlineMs + runner.delegatedSyncSettleMs());
+          markPgliteClosing(engine);
         }
         return runner.shutdownDelegatedSync();
       })
-      .then(() => engine.disconnect())
+      .then(() => drainRegisteredCleanups())
+      .then(async () => {
+        await engine.disconnect();
+        disconnectOk = true;
+      })
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         deps.log(`GBrain MCP server: cleanup error: ${msg}`);
       })
       .finally(() => {
         if (deadline) clearTimeout(deadline);
-        deps.exit(0);
+        disconnectDone = true;
+        resolveShutdownDone();
+        if (forceExited) return;
+        // Once disconnect succeeded the PGLite kernel lock is already released,
+        // so stdout can drain cleanly (GST-2760). If disconnect failed (lock
+        // still held) or stdout is broken (SIGPIPE), force-exit immediately.
+        if (disconnectOk && !sawSigpipe) runGracefulExit(0);
+        else runForceExit(0);
       });
   };
 
-  // Signal-based termination. SIGTERM: daemon ask. SIGINT: user Ctrl-C.
-  // SIGHUP: terminal disconnect / daemon-style "reload" channels — Aragorn
-  // observed real-world hosts (Claude Desktop on macOS, hermes-agent
-  // restart) send these instead of closing stdin. All three get the same
-  // graceful path; the idempotency guard absorbs duplicate signals.
-  deps.signals.on('SIGTERM', () => beginShutdown('SIGTERM'));
-  deps.signals.on('SIGINT', () => beginShutdown('SIGINT'));
-  deps.signals.on('SIGHUP', () => beginShutdown('SIGHUP'));
-
-  // Stdin EOF — the parent closes the pipe but the MCP SDK's
-  // StdioServerTransport only listens for 'data'/'error', not 'end' or
-  // 'close', so without these hooks the process keeps the engine (and its
-  // PGLite write lock) live indefinitely after the parent disconnects.
-  // 'end' fires on a clean EOF; 'close' fires when the underlying handle
-  // is destroyed (e.g. parent SIGKILL'd while pipe still open). Both
-  // converge on the same idempotent shutdown.
-  // Skip when stdin is a TTY: interactive `gbrain serve` use shouldn't
-  // terminate just because the user hasn't typed anything. Signal /
-  // watchdog paths still cover that case if needed.
-  // v0.34.1 (#870): when MCP_STDIO=1, the wrapping gateway pipes the
-  // JSON-RPC handshake then closes its stdin half. Treating that as a
-  // permanent disconnect kills the server before the first tool call.
-  // Signal handlers (SIGTERM/SIGINT/SIGHUP), transport.onclose, and the
-  // parent-process watchdog below still cover legitimate shutdown paths.
-  // `mcpStdio` is the injectable form; default reads the env once at
-  // install time so tests stay isolated (no process.env mutation).
-  const mcpStdioMode = opts.mcpStdio ?? (process.env.MCP_STDIO === '1');
-  // #4409: a one-shot MCP client writes its frames and closes stdin
-  // immediately. Node delivers 'end' AFTER all 'data' events, and the SDK
-  // parses every received frame synchronously during 'data' (handler start
-  // is queued as a microtask) — so at EOF time requests can be in flight
-  // with no response written yet. Treating EOF as an immediate shutdown
-  // silently dropped those responses (the codex-plugin door went red on
-  // exactly this shape). Drain in-flight RPCs — bounded — before the
-  // graceful exit; idle servers still exit promptly (one timer tick).
-  // GBRAIN_SERVE_EOF_DRAIN_MS tunes the bound; 0 restores immediate exit.
-  const pendingRpcs = opts.pendingRpcs ?? stdioRpcsInFlightCount;
-  const eofDrainMs = opts.eofDrainMs ?? resolveEofDrainMs();
-  let eofDrainStarted = false;
-  const drainThenShutdown = (reason: string): void => {
-    if (shuttingDown || eofDrainStarted) return;
-    eofDrainStarted = true;
-    void (async () => {
-      if (eofDrainMs > 0) {
-        // One macrotask so already-parsed requests' handlers (microtasks)
-        // start and increment the counter before the first check.
-        await new Promise<void>((r) => setTimeout(r, 0));
-        if (pendingRpcs() > 0) {
-          deps.log(
-            `GBrain MCP server: stdin EOF with ${pendingRpcs()} in-flight request(s) — draining before exit (bound ${eofDrainMs}ms; GBRAIN_SERVE_EOF_DRAIN_MS)`,
-          );
-          const deadlineAt = Date.now() + eofDrainMs;
-          while (pendingRpcs() > 0 && Date.now() < deadlineAt && !shuttingDown) {
-            await new Promise<void>((r) => setTimeout(r, 25));
-          }
-        }
-        // One extra macrotask: the SDK sends the response in a .then AFTER
-        // the handler resolves — let that stdout write get issued before
-        // the cleanup chain starts.
-        await new Promise<void>((r) => setTimeout(r, 0));
-      }
-      beginShutdown(reason);
-    })();
-  };
-  opts.onShutdownReady?.(drainThenShutdown);
-  if (!deps.stdin.isTTY && !mcpStdioMode) {
-    deps.stdin.once('end', () => drainThenShutdown('stdin-end'));
-    deps.stdin.once('close', () => drainThenShutdown('stdin-close'));
+  // Claim SIGTERM/SIGHUP/SIGPIPE from process-cleanup.ts on real processes so
+  // termination signals run graceful checkpoint + disconnect + lock release
+  // instead of process-cleanup exiting 143 mid-disconnect.
+  if (!opts.signals) {
+    releaseSignalOwner = registerSignalOwner('serve-stdio', (signal) => beginShutdown(signal), ['SIGTERM', 'SIGHUP', 'SIGPIPE']);
   }
 
-  // Parent-process watchdog. Some hosts (launchd, cron, certain MCP
-  // gateways) terminate without closing stdin and without sending a
-  // signal — the kernel just re-parents us to whichever ancestor is
-  // still alive (PID 1, or any closer subreaper such as launchd, systemd,
-  // tmux, or a parent shell with PR_SET_CHILD_SUBREAPER). Polling is the
-  // only portable way to notice; see `readLiveParentPid` for why we
-  // cannot rely on `process.ppid` (cached at process creation and never
-  // refreshed on re-parent in Node or Bun). On Windows the same class of
-  // orphan is WORSE in practice: MCP hosts typically launch the server
-  // through a `cmd.exe` wrapper (.bat/.cmd), and killing the wrapper
-  // does not kill the child — so without a watchdog the orphan holds the
-  // PGLite write lock until the machine reboots. `readLiveParentPid`
-  // handles the platform split internally (PPID-change on POSIX,
-  // parent-liveness on Windows); the comparison below works for both.
-  //
-  // We capture the initial parent PID once at install time and fire on
-  // ANY change, not just reparent-to-PID-1. The PR-#676 author's original
-  // `=== 1` check missed reparent-to-subreaper-PID-N, which is the actual
-  // observed behavior under launchd / systemd subreapers (codex review
-  // finding #3). A process legitimately started under PID 1 (e.g. a
-  // systemd service) skips the watchdog: there's no parent-death event
-  // to detect, and any reparent FROM 1 doesn't happen. `unref()` keeps
-  // the interval from blocking other exit paths.
-  //
-  // A one-shot startup probe (D2-revisited per codex finding #4) verifies
-  // that the underlying mechanism (`spawnSync('ps')`) actually works on
-  // this host. Stripped containers / busybox-without-procps environments
-  // would silently fall back to the cached `process.ppid` on every tick
-  // — the watchdog claims to be installed but never fires. When the probe
-  // fails, we skip installing the interval entirely and log loudly so the
-  // operator sees the degraded mode instead of a phantom watchdog.
-  // `> 1` (was `!== 1`): PID 1 is the documented legitimate-init-child
-  // skip; PID 0 is the new "parent already gone at install time" report
-  // from the Windows liveness reader — installing an interval that
-  // compares 0 to 0 forever would be a phantom watchdog, and stdin
-  // 'close' already covers a parent that died before we booted.
-  const initialParentPid = deps.getParentPid();
-  if (initialParentPid > 1) {
-    if (!deps.probeWatchdog()) {
-      deps.log(
-        '[gbrain serve] watchdog disabled: no parent-liveness mechanism (ps / signal-0 probe failed) — child will rely on stdin EOF / signals only',
-      );
-    } else {
-      parentWatchdog = deps.setInterval(() => {
-        if (deps.getParentPid() !== initialParentPid) {
-          beginShutdown('parent-died');
-        }
-      }, PARENT_WATCHDOG_INTERVAL_MS);
-      (parentWatchdog as { unref?: () => void } | null)?.unref?.();
-    }
-  }
+  // Signals, the bounded stdin-EOF drain (#4409; skipped under MCP_STDIO=1, #870, and on a TTY) and the parent-pid
+  // watchdog: the engine-free triggers in src/mcp/stdio-lifecycle.ts, shared with the thin-client bridge.
+  const triggers = installStdioShutdownTriggers(deps, {
+    beginShutdown, isShuttingDown: () => shuttingDown,
+    pendingRpcs: opts.pendingRpcs ?? stdioRpcsInFlightCount,
+    eofDrainMs: opts.eofDrainMs ?? resolveEofDrainMs(),
+    mcpStdio: opts.mcpStdio ?? (process.env.MCP_STDIO === '1'),
+    ...(opts.getParentPid ? {} : { launchParentPid: PROCESS_LAUNCH_PPID }),
+  });
+  stopWatchdog = triggers.stopWatchdog;
+  opts.onShutdownReady?.(triggers.drainThenShutdown);
 
   // Idle maintenance sweep [ENG-5]: every IDLE_SWEEP_INTERVAL_MS tick that
   // saw no stdin data since the previous tick runs one bounded sweep (small
   // budget). SEPARATE timer from the parent watchdog, through the same
   // injectable deps.setInterval seam, unref'd per the serve convention so
   // it can never hold the process open. Cleared in beginShutdown. Kill
-  // switch: GBRAIN_SWEEP=0 (seam: opts.sweepEnabled). Chunk-level stdin
-  // 'data' granularity is sufficient — same rationale as armIdle below.
-  const sweepEnabled = opts.sweepEnabled ?? (process.env.GBRAIN_SWEEP !== '0');
+  // switch: GBRAIN_SWEEP=0 (seam: opts.sweepEnabled). Chunk-level stdin 'data' granularity is sufficient (see armIdle).
+  const isClosing = (): boolean => shuttingDown || triggers.alreadyClosing;
+  const lean = readOnlyServeSkipsResidentDuties(isReadOnlyServeArgs(args), engine.kind); // #7599: a read-only Postgres serve
+  const sweepEnabled = !isClosing() && !lean && (opts.sweepEnabled ?? (process.env.GBRAIN_SWEEP !== '0')); // runs no sweep
   if (sweepEnabled) {
     const runIdleSweep = opts.sweep ?? (async (e: BrainEngine) => {
       // #4409: the runner loads lazily here too — the sweep fires after
@@ -843,17 +914,28 @@ function installStdioLifecycle(
       // dotfile/local_path-scoped serves, so in-session MCP writes never got
       // their links reconciled until a restart. Never throws (falls back to
       // 'default'); degraded engines short-circuit without a DB touch.
+      if (shuttingDown) return;
       const { sourceId } = await resolveMcpStdioSourceScope(e);
-      await runMaintenanceSweep(e, {
-        sourceId,
-        budgetMs: IDLE_SWEEP_BUDGET_MS,
-      });
+      if (shuttingDown) return;
+      const sweepAbort = new AbortController();
+      idleSweepAbort = sweepAbort;
+      try {
+        await runMaintenanceSweep(e, {
+          sourceId,
+          budgetMs: IDLE_SWEEP_BUDGET_MS,
+          signal: sweepAbort.signal,
+        });
+      } finally {
+        if (idleSweepAbort === sweepAbort) idleSweepAbort = null;
+      }
+      if (shuttingDown) return;
       // Deferred-embed drain: delegated syncs always run noEmbed (the #2139
       // cost gate lives in runSync); the lock owner closes that loop here.
       await runner.maybeDrainDeferredEmbeds(e);
     });
     let stdinSawData = false;
     let sweepInFlight = false;
+    const sawForeground = foregroundWindow();
     let dataListenerAttached = false;
     idleSweepTimer = deps.setInterval(() => {
       if (shuttingDown) return;
@@ -865,171 +947,95 @@ function installStdioLifecycle(
         // unlike the opt-in --stdio-idle-timeout listener below). By the
         // first tick the transport is long live. No activity signal exists
         // for this first window yet, so treat it as active and re-arm.
-        deps.stdin.on('data', () => { stdinSawData = true; });
+        deps.stdin.on('data', () => { stdinSawData = true; idleUpkeep.abort(); });
         dataListenerAttached = true;
         return;
       }
-      if (stdinSawData) { stdinSawData = false; return; } // active — re-arm
-      if (sweepInFlight) return; // never overlap sweeps
-      // Degraded mode (db-availability 4c): background sweeps must not burn
+      if (sawForeground() || stdinSawData) { stdinSawData = false; return; } // active (stdin, or a warm CLI socket request: GBRA-156) — re-arm
+      // Never overlap sweeps. Degraded mode (db-availability 4c): background sweeps must not burn
       // the min-interval reconnect budget — tool calls own recovery.
-      if (isEngineDegradedForServe(engine)) return;
+      if (sweepInFlight || isEngineDegradedForServe(engine)) return;
       sweepInFlight = true;
       Promise.resolve()
-        .then(() => runIdleSweep(engine))
+        .then(() => loggedIdleSweep(deps.log, () => runIdleSweep(engine)))
         .catch(() => { /* idle sweep is best-effort; never kill serve */ })
+        .then(() => shuttingDown || stdinSawData || sawForeground() ? undefined : idleUpkeep.run(engine)) // GBRA-438: after the sweep, never beside it
         .finally(() => { sweepInFlight = false; });
-    }, IDLE_SWEEP_INTERVAL_MS);
+    }, idleSweepIntervalMs());
     (idleSweepTimer as { unref?: () => void } | null)?.unref?.();
   }
 
   // Automatic facts drain (Lane D) and the #6317 movement watch: see installResidentTickers.
-  factsDrain = installResidentTickers(engine, opts, deps, () => shuttingDown);
+  factsDrain = isClosing() || lean ? null : installResidentTickers(engine, opts, deps, isClosing); // #7599: nor its resident tickers
 
-  // Optional idle-timeout safety net. Default OFF; opt-in via
-  // `--stdio-idle-timeout <seconds>`. The flag is for the rare case where
-  // the parent leaks the stdin pipe but never closes it (so 'end' never
-  // fires) and never sends another message — we'd otherwise sit on the
-  // PGLite lock forever. Off by default because most parents close
-  // properly and an over-eager idle timeout would surprise long-poll
-  // workloads.
+  if (!isClosing()) {
+    const idleWatch = installStdioIdleTimeoutWatch(args, deps, isClosing, beginShutdown);
+    activateIdleActivityTracking = idleWatch.activate;
+    idleTimer = idleWatch.clear;
+  }
+
+  return {
+    activateIdleActivityTracking,
+    lifecycle: {
+      onShutdown: (cleanup) => {
+        if (isClosing()) { void Promise.resolve().then(cleanup); return; }
+        mcpCleanups.push(cleanup);
+      },
+      triggerShutdown: (reason) => triggers.drainThenShutdown(reason),
+      isShuttingDown: isClosing,
+    },
+    setCliSocket: (sock) => {
+      if (isClosing()) { sock.close(); return; }
+      stdioCliSocket = sock;
+    },
+    disposeOnBootFailure: () => {
+      shuttingDown = true;
+      resolveShutdownDone();
+      void import('../core/postgres-engine/keyword-timeout-cache.ts').then(m => m.setKeywordTimeoutReruns(false));
+      releaseSignalOwner?.();
+      releaseSignalOwner = null;
+      stopWatchdog();
+      if (idleSweepTimer !== null) { deps.clearInterval(idleSweepTimer); idleSweepTimer = null; }
+      idleTimer?.(); idleTimer = null;
+      idleSweepAbort?.abort();
+      void idleUpkeep.stop();
+      void factsDrain?.stop();
+      for (const fn of mcpCleanups.splice(0)) void Promise.resolve().then(fn);
+      stdioCliSocket?.close();
+      stdioCliSocket = null;
+    },
+    waitForShutdown: () => (shuttingDown ? shutdownPromise : triggers.alreadyClosing ? shutdownDone : shutdownPromise),
+  };
+}
+
+function installStdioIdleTimeoutWatch(
+  args: string[],
+  deps: Pick<StdioLifecycleDeps, 'stdin' | 'log'>,
+  isShuttingDown: () => boolean,
+  beginShutdown: (reason: string) => void,
+): { activate: () => void; clear: () => void } {
   const idleTimeoutSec = parseStdioIdleTimeout(args);
-  if (idleTimeoutSec > 0) {
-    let idleTimer: ReturnType<typeof setTimeout> | null = null;
-    let activityListenerAttached = false;
-    const armIdle = (): void => {
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(
-        () => beginShutdown(`stdio-idle-timeout (${idleTimeoutSec}s)`),
-        idleTimeoutSec * 1000,
-      );
-      idleTimer.unref?.();
-    };
-    armIdle();
-    activateIdleActivityTracking = (): void => {
-      if (activityListenerAttached || shuttingDown) return;
+  if (idleTimeoutSec <= 0) return { activate: () => {}, clear: () => {} };
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let activityListenerAttached = false;
+  const armIdle = (): void => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => beginShutdown(`stdio-idle-timeout (${idleTimeoutSec}s)`), idleTimeoutSec * 1000);
+    timer.unref?.();
+  };
+  armIdle();
+  deps.log(`GBrain MCP server: stdio idle timeout = ${idleTimeoutSec}s`);
+  return {
+    activate: () => {
+      if (activityListenerAttached || isShuttingDown()) return;
       activityListenerAttached = true;
-      // Reset on every chunk. We can't observe SDK-parsed messages from
-      // here, but every JSON-RPC frame causes a 'data' event on stdin, so
-      // chunk-level granularity is sufficient. This listener is activated
-      // only after startMcpServer returns: adding it during lifecycle install
-      // would put stdin in flowing mode before the SDK transport attaches and
-      // race away the initialize frame.
       deps.stdin.on('data', armIdle);
-      // Restart the countdown now that activity can actually be observed,
-      // so boot time no longer eats into the idle window.
       armIdle();
-    };
-    deps.log(`GBrain MCP server: stdio idle timeout = ${idleTimeoutSec}s`);
-  }
-
-  return activateIdleActivityTracking;
-}
-
-/**
- * Signal-0 process-liveness probe (`process.kill(pid, 0)` — existence
- * check only, no signal delivered; OpenProcess under the hood on
- * Windows). EPERM means the PID exists but we lack rights to signal it
- * — that is still "alive" for watchdog purposes. Exported for direct
- * unit testing of the Windows watchdog path.
- */
-export function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-/**
- * Resolve the live parent PID from the kernel (not the cached startup
- * value). Both Node and Bun expose `process.ppid` as a property captured
- * at process creation, so it does NOT update when the kernel re-parents
- * us to a new ancestor after the original parent dies — which is the
- * exact event the watchdog needs to detect. Empirical evidence on
- * macOS / Bun 1.3.12: `process.ppid` stays at the original parent ID
- * indefinitely while `ps -o ppid= -p $$` reports the new parent within
- * one tick.
- *
- * Windows has no `ps` — the original ps-only implementation made the
- * startup probe fail on every Windows host, so the watchdog was always
- * disabled and an orphaned serve (e.g. its cmd.exe .bat wrapper killed
- * by the MCP host without closing stdin) held the PGLite write lock
- * indefinitely. But Windows also never re-parents orphans, so the
- * cached `process.ppid` stays correct for the process's lifetime and
- * the question inverts from "did the live PPID change?" to "is the
- * original parent still alive?" — answered in-process via signal-0,
- * no external binary needed. Parent dead → report 0 (kernel PID 0 is
- * the System Idle Process, never our parent), which differs from
- * `initialParentPid` and fires the watchdog. Known degraded mode:
- * Windows recycles PIDs aggressively, so a reused parent PID can mask
- * a death — stdin EOF / signals remain the primary shutdown channels
- * and the watchdog stays the backstop, same posture as POSIX.
- *
- * Cost: ~10ms per ps spawn on POSIX, effectively free on Windows.
- * Called every 5s (PARENT_WATCHDOG_INTERVAL_MS), so amortized < 0.5%
- * CPU. Falls back to `process.ppid` if `ps` fails (best-effort safety
- * net for stripped-down containers, etc.); the startup probe at
- * watchdog-install time loud-logs and skips the interval entirely when
- * no mechanism is available, so a per-tick fallback is a redundant
- * safety net rather than a primary mechanism.
- *
- * `platform` is a test seam (defaults to the real platform) so CI on
- * any OS can exercise both branches — signal-0 works everywhere.
- */
-export function readLiveParentPid(platform: NodeJS.Platform = process.platform): number {
-  if (platform === 'win32') {
-    return isPidAlive(process.ppid) ? process.ppid : 0;
-  }
-  try {
-    const r = spawnSync('ps', ['-o', 'ppid=', '-p', String(process.pid)], {
-      encoding: 'utf8',
-      timeout: 1000,
-    });
-    if (r.status === 0 && typeof r.stdout === 'string') {
-      const n = parseInt(r.stdout.trim(), 10);
-      if (Number.isInteger(n) && n >= 0) return n;
-    }
-  } catch {
-    /* fall through */
-  }
-  return process.ppid;
-}
-
-/**
- * One-shot probe at watchdog-install time to confirm the platform's
- * parent-liveness mechanism actually works on this host. POSIX: true
- * iff `spawnSync('ps','-o','ppid=','-p',PID)` exits 0 with a parseable
- * integer. Windows: true iff signal-0 succeeds against our own PID
- * (always alive — verifies the mechanism, not the parent). When it
- * returns false, the caller skips installing the watchdog and emits a
- * loud stderr line — the operator sees "watchdog disabled" instead of
- * an installed-but-never-fires phantom.
- *
- * Why a separate probe rather than relying on the per-tick fallback in
- * `readLiveParentPid`: the per-tick fallback returns the cached
- * `process.ppid` silently, so the watchdog runs every 5s, compares
- * cached PPID to itself, never detects a change, and never fires —
- * while still claiming to be active. The probe surfaces the gap once
- * at install time and lets the caller short-circuit cleanly.
- */
-export function probeWatchdogAvailable(platform: NodeJS.Platform = process.platform): boolean {
-  if (platform === 'win32') {
-    return isPidAlive(process.pid);
-  }
-  try {
-    const r = spawnSync('ps', ['-o', 'ppid=', '-p', String(process.pid)], {
-      encoding: 'utf8',
-      timeout: 1000,
-    });
-    if (r.status !== 0 || typeof r.stdout !== 'string') return false;
-    const n = parseInt(r.stdout.trim(), 10);
-    return Number.isInteger(n) && n >= 0;
-  } catch {
-    return false;
-  }
+    },
+    clear: () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+    },
+  };
 }
 
 function parseStdioIdleTimeout(args: string[]): number {

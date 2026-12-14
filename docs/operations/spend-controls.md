@@ -83,9 +83,9 @@ worker enforces it:
 |---|---|---|---|
 | `book-mirror` | one `subagent` per chapter | `authorized`, one group | the approved total, shared by the chapters |
 | `enrich --background` (Postgres) | one `enrich` per source | `authorized`, one group | the approved total, shared by the sources |
-| `jobs submit enrich\|subagent` | one | `authorized` | the approved cap |
+| `jobs submit enrich\|subagent\|embed\|embed-backfill\|embed-catch-up` | one | `authorized` | the approved cap (embedding jobs record it only when you set the cap yourself, and stop at the first refusal; a backfill also keeps its own `embed.backfill_max_usd` cap, and the lower one stops it) |
 | jobs of those commands queued before submit-time authorization | as above | `legacy_default`, one group per job | `enrich`: the job's `--max-usd`, else $5; `subagent`: $5 |
-| everything else (`agent run`, MCP `submit_agent`/`submit_job`, `doctor --remediate`, autopilot and dream phases, `skillopt`, `import`, `reindex`, `sync`, embedding backfills) | various | none (`unrecorded`) | the producer's own budget: client daily budget, cycle budget, embedding caps, write-path embedding as configured, `--max-usd` for remediation |
+| everything else (`agent run`, MCP `submit_agent`/`submit_job`, `doctor --remediate`, autopilot and dream phases, `skillopt`, `import`, `reindex`, `sync`, automatically queued embedding backfills) | various | none (`unrecorded`) | the producer's own budget: client daily budget, cycle budget, embedding caps, write-path embedding as configured, `--max-usd` for remediation |
 
 Each provider attempt reserves its maximum cost against the group in the
 durable spend meter and settles its measured usage; an attempt that never
@@ -149,10 +149,13 @@ line naming the cap, its source and how to remove it, e.g.
 | `reindex --markdown` consent gate | — | — | TTY prompt / non-TTY exit 3; a queued job needs the approval stored at submit | `--dry-run`, `--no-embed` | derived cap |
 | `migrate embeddings` consent gate | — (plan + estimate before provider migration) | — | TTY y/N prompt / non-TTY refuse + exit 3 (`confirmation_required`) | `--yes` | estimate marked informational, but **still prompts** (guards a destructive schema rebuild, not just spend) |
 | `enrich` | `--max-usd` (per-call) | — | non-TTY without `--yes`/`--max-usd`: refuse + exit 3 (`confirmation_required`); `--yes` runs under the derived cap | `--max-usd off` | runs uncapped (still ledgered) |
+| Dream `enrich_thin` per-run caps | `cycle.enrich_thin.max_total_cost_usd` / `cycle.enrich_thin.max_cost_usd` / `cycle.enrich_thin.max_pages_per_tick` | `0.50` per run / `1.00` per source / `3` pages per source (about $0.01 a page). The phase runs only after `gbrain config set cycle.enrich_thin.enabled true` | stops the run at the cap | `gbrain config set cycle.enrich_thin.enabled false` | **not** consulted |
+| Dream `enrich_thin` daily caps | `cycle.enrich_thin.max_daily_cost_usd` / `cycle.enrich_thin.max_daily_pages` | unset (no daily cap) | stops the phase for the rest of the owner's day (`brain.timezone`, UTC when unset), counted across every run that day, on top of the per-tick caps (`max_cost_usd`, `max_total_cost_usd`, `max_pages_per_tick`) | `gbrain config set cycle.enrich_thin.enabled false` (`0` on a cap = no enrich that day; a value that is not a number skips the phase with `daily_cap_invalid` until fixed) | **not** consulted |
 | `onboard --auto` | `--max-usd` (per-call) | — | refuses without `--max-usd` (exit 2); manual-only steps (pack upgrade, takes bootstrap) never run, their commands are printed | `--max-usd off` | runs uncapped (still ledgered) |
 | Image-OCR per-run ceiling | `embedding_image_ocr_max_images` / `embedding_image_ocr_max_usd` | `200` images / `$1.00` (estimated) | skips OCR over-cap (import continues; skips counted in `ocr_skipped_budget`, surfaced by doctor `ocr_health`) | `0` disables that cap | **not** bypassed (per-run cap, not a tracker gate) |
-| Dream `extract_atoms` phase budget | `cycle.extract_atoms.budget_usd` | `0.30` | caps the phase's budget tracker (one tracker per drain attempt, across all its batches) | — | **not** consulted (phase budget enforces regardless) |
+| Dream `extract_atoms` phase budget | `cycle.extract_atoms.budget_usd` | `0.30` | caps the phase's budget tracker (one tracker per drain attempt, across all its batches) | `0` = spend nothing | **not** consulted (phase budget enforces regardless) |
 | Atom auto-drain daily cap | `autopilot.auto_drain.max_usd_per_day` | `2.00` | daily cap on drain **attempts** (`floor(max / 0.30)` = 6), not a dollar ledger | `gbrain config set autopilot.auto_drain.enabled false` | **not** consulted |
+| `extract_atoms` batch route | `cycle.extract_atoms.route` | `sync` | `batch` sends atom extraction through Anthropic Message Batches at half the per-token price, with answers within a day; holds count against the same phase budget at the batch rate ([batch route](../guides/batch-route.md)) | `sync` | **not** consulted |
 | Connector email/meeting atoms | `cycle.extract_atoms.connector_pages` | on (unset) | Gmail/Calendar `email`/`meeting` pages are extracted like other pages, under the auto-drain cap | `false` | **not** consulted |
 | Life Chronicle event extraction | `chronicle.job_budget_usd` (per page) / `chronicle.auto_daily_limit` (calls per rolling 24 h) | `0.25` / `200` | caps one extraction call; past the daily limit pending pages wait for a free slot | `gbrain config set auto_chronicle false` | **not** consulted |
 | [Fence model repair (Tier 3)](#fence-model-repair-tier-3) | `fences.repair.max_usd_per_page` / `fences.repair.max_usd_per_day` | `0.30` / `1.00` | refuses the call: a page whose estimate is over the per-page cap or over today's remainder in the durable USD ledger (`llm_repair`/`fences`, per UTC day across every process) waits as `budget_exhausted`, and `gbrain repair fences --apply` stops there with exit 1. `--max-usd <n>` lowers a run's cap, never raises it | `gbrain config set fences.repair.llm false` (`0` on a cap = no model spend) | **not** consulted |
@@ -317,12 +320,29 @@ gbrain config set autopilot.auto_drain.enabled false          # stop all automat
 What leaves the machine while it is on: the page text of each extracted email
 thread or calendar event (message bodies, subjects, participants as rendered on
 the page, up to `cycle.extract_atoms.max_input_chars`) is sent to the
-configured `extract_atoms` chat model (`models.dream.extract_atoms`, a
-utility-tier model by default), under the caps above. Atoms already extracted
+configured `extract_atoms` chat model (`models.dream.extract_atoms`, else
+`models.tier.utility`, else the built-in utility-tier default), under the caps above. Atoms already extracted
 stay; opting out only stops new extraction. A page longer than that cap is read
 once up to the cap: its head atoms are kept, the phase reports it under
 `input_truncated` with a stderr line, and the page is not marked complete; it
 is skipped (not re-spent) until you raise the cap or the page changes.
+
+To keep a whole source out of atom extraction (a retrieval-only mirror, or a
+source whose owner has not agreed to send its text to a model), turn it off
+per source. Its pages stay synced, indexed and searchable; nothing from it, page
+or transcript, is sent to the model for atoms; the routine cycle, `gbrain dream
+--drain` and the auto-drain skip it; and `gbrain doctor`'s
+`extract_atoms_backlog` counts its pages apart (`policy_excluded`) instead of
+asking you to drain them:
+
+```bash
+gbrain sources set-extract-atoms <id> off --dry-run   # preview; prints the apply command
+gbrain sources set-extract-atoms <id> off --expect on # apply
+gbrain sources set-extract-atoms <id> on              # include it again
+```
+
+Inside an included source, a single page stays out with `extract_atoms: false`
+in its frontmatter.
 
 ### Life Chronicle: automatic event extraction
 
@@ -401,8 +421,11 @@ gbrain config set dream.breaker.max_dead_submissions 5   # raise the limit; 0 di
   cancelled before any work does not. A completed run resets the count, so only
   deaths in a row trip it; reset a tripped source with
   `gbrain dream reset-key 'dream:patterns:source:<source id>'`.
-- Not covered: a transcript that keeps growing gets a new content-hashed key each
-  cycle, and patterns runs outside maintenance carry no key.
+- A transcript that keeps growing gets a new content-hashed key each cycle, so
+  synthesize deaths also count per transcript under
+  `dream:synth-v2:@file:<source id>:<file>` once they span two content keys; the same
+  limit applies. `gbrain dream reset-key --list` prints it, and reset it the same way.
+- Not covered: patterns runs outside maintenance carry no key.
 - If the count query fails, the breaker is skipped for that run with a warning, the
   same posture as the synthesize daily cap.
 
@@ -498,17 +521,23 @@ Semantics:
   into the config directly.
 - Overrides win over shipped tables — you own your bill (negotiated rates,
   markup-charging proxies).
+- The `get_usage` chat ledger uses those overrides too. Allow up to one minute
+  for a running process to pick up a price change. Existing rows aren't
+  repriced, and a call with no price still has no USD estimate.
 - Models with neither a table row nor an override stay fail-closed under a cap.
 - Invalid entries (negative, non-numeric) are dropped; those models keep the
   fail-closed behavior.
-- Consumed by `BudgetTracker` construction; both chat and embed routes price
-  through it. The key is registered in `KNOWN_CONFIG_KEYS`, and it is loaded
-  automatically by enrich and the cycle's `enrich_thin` phase, the
-  `embed-backfill` job handler, and every conversation-facts entry point
-  (`gbrain extract-conversation-facts`, the cycle's
-  `conversation_facts_backfill` phase, transcript facts ingest) — an override
-  declared once in config reaches the queued/background lanes too, not just
-  interactive enrich.
+- Consumed by `createBudgetTracker` / `BudgetTracker` construction; both chat
+  and embed routes, previews, and consent quotes price through it. The key is
+  registered in `KNOWN_CONFIG_KEYS`, and it is loaded automatically by `gbrain
+  embed`, `gbrain reindex`, `gbrain reindex-code` (which also accepts the
+  canonical `--max-usd` flag alongside `--max-cost` and `--max-cost-usd`),
+  `gbrain doctor --remediate`, `facts` backstop extraction, `enrich` and the
+  cycle's `enrich_thin` phase, the `embed-backfill` job handler, and every
+  conversation-facts entry point (`gbrain extract-conversation-facts`, the
+  cycle's `conversation_facts_backfill` phase, transcript facts ingest) — an
+  override declared once in config reaches previews, preflight caps, and
+  queued/background lanes alike.
 
 ### Default caps vs unpriced models (embed backfill)
 
@@ -530,6 +559,85 @@ a negative), the operator clearly intended a cap, so the $10 default applies
 and is NEVER dropped — even for unpriced models — with a stderr warning
 naming both fixes (correct the value, or set it to `off` to remove the
 ceiling). A typo must not silently degrade to uncapped spend.
+
+### Rolling 24h backfill spend cap (`embed.backfill_max_usd_per_source_24h`)
+
+Automatic Postgres `embed-backfill` submissions enforce `embed.backfill_max_usd_per_source_24h`
+(default $25) in real USD across a rolling 24-hour window per source, never by
+counting job rows. Admission and worker startup serialize on the same
+per-source Postgres advisory transaction lock (`embed-backfill:<sourceId>`), so
+competing submissions across idempotency buckets cannot double-spend the final
+cent of daily headroom.
+
+- **Distinct exposure buckets.** Structured `spend_capped` outcomes and sync
+  summaries keep **settled** 24-hour spend, active/queued **reserved** budget,
+  and **unknown-cost** holds from interrupted or legacy-telemetry jobs distinct
+  alongside the limit, `next_recheck_at`, whether any job started (`false`),
+  and a read-only inspection command (`gbrain jobs list --finished-since … --name embed-backfill --json`).
+- **Charge-time rolling window.** Each attempt writes durable spend entries to
+  `minion_jobs.progress.spend_attempts` incrementally and in `finally` before
+  releasing the per-source lock, so a paid failure followed by a $0 retry keeps
+  the paid attempt in the rolling window and a job queued more than 24 hours
+  ago but retried and charged today still counts. Unsettled reservations on
+  non-terminal rows count across the 24-hour cutoff, and an interrupted worker
+  leaves a bounded unknown-cost hold windowed by interruption time.
+- **Worker enforcement.** Submit persists `maxCostUsd = min(jobCap, remaining24hHeadroom)`
+  on the job row, and the worker rechecks live headroom under the source lock
+  before making any provider call. Setting `embed.backfill_max_usd_per_source_24h`
+  to `off`, `unlimited`, or `none`, or setting `spend.posture=tokenmax`, lifts
+  the daily ceiling while continuing to ledger spend.
+- **Raising the cap requires user consent.** When automatic backfill is capped,
+  no job starts; an agent inspects usage read-only or waits for `next_recheck_at`
+  and asks the user before raising the cap or running a paid manual `gbrain embed --stale`.
+
+### Prompt-cache reservations and ledger parity
+
+`gateway.chat()` derives the effective prompt-cache policy (including top-level
+and per-block Anthropic `cacheControl` TTLs) **before** calling
+`BudgetTracker.reserve()`, and normalizes SDK usage once without subtracting
+cached tokens twice.
+
+- **Cache-write reservation refusal.** Calls requesting a 5-minute cache write
+  reserve at the 1.25x cache-write rate and calls requesting a 1-hour cache
+  write reserve at the 2x rate (or `1.6x` of an operator `cache_write`
+  override), refusing before provider dispatch when cumulative spend plus the
+  write reservation would exceed the cap.
+- **Ledger parity.** Settled calls price uncached input, cache reads, 5-minute
+  and 1-hour cache writes, `inputTokenDetails`-only payloads, long-prompt
+  thresholds (evaluated on total prompt including cached tokens), and
+  `pricing.overrides` identically across `BudgetTracker`, `ChatCallMeter`, and
+  `chat_usage_log`.
+- **Unknown usage.** When a provider response omits token counts,
+  `BudgetTracker` charges the held reservation ceiling so caps stay real while
+  `chat_usage_log` records `cost_usd = NULL` rather than fabricating `$0`.
+
+### Multimodal image and OCR embed consent (`--no-images`)
+
+When `GBRAIN_EMBEDDING_MULTIMODAL=true` (or image OCR is enabled) and a paid
+image or OCR model is active, plain `gbrain embed --stale` scopes pending
+stale images into the same read-only work plan used for estimates, non-TTY
+exit-3 consent prompts, and preflight exit-1 `--max-usd` refusals — even when
+the text embedding model is a free local provider like Ollama. Local text
+providers stay approval-free when no paid image or OCR work is in scope. Pass
+`--no-images` to skip the automatic image sweep on `--stale`, or `--images`
+to run only the metered image sweep in the foreground.
+
+### How a capped embedding run counts each request
+
+Under any dollar cap (`--max-usd`, `embed.backfill_max_usd`, the
+maintenance daily cap, an approved job), every request to the embedding
+provider is admitted on its own before it is sent. It holds the most input
+the request can bill: one token per UTF-8 byte of its text, capped per input
+by the model's input limit. Character counts are not used, because dense text
+such as Chinese or Vietnamese bills several times more tokens than its
+character count suggests. The hold settles to the tokens the provider
+reports. When the provider reports no usage, or the request failed in a way
+that may still have billed, the full hold stays charged. A request the SDK
+would split into several is sent as separate requests, each admitted on its
+own, and the SDK's hidden retries are off; gbrain's own rate-limit retries
+admit each attempt again. A run can therefore stop a little before the cap,
+with the spend it kept charged shown as estimated in the ledger. Uncapped
+runs are unchanged.
 
 ## Escape hatches at a glance
 

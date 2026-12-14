@@ -3,7 +3,7 @@
  *
  * Spawns `gbrain jobs work` as a child process and restarts it on crash
  * with exponential backoff. Provides health monitoring, PID file locking
- * (atomic via O_CREAT|O_EXCL), and graceful shutdown.
+ * (kernel lock with O_CREAT|O_EXCL fallback), and graceful shutdown.
  *
  * ENGINE: Postgres only. PGLite uses an exclusive file lock that blocks
  * any separate worker process, so `gbrain jobs supervisor` cannot work
@@ -34,24 +34,22 @@ import {
   HARD_STOP_CRASH_MULTIPLIER,
   type ChildSupervisorEvent,
 } from './child-worker-supervisor.ts';
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  unlinkSync,
-  writeSync,
-} from 'fs';
+import { existsSync } from 'fs';
 import { dirname, resolve } from 'path';
 import { hostname } from 'os';
 import type { BrainEngine } from '../engine.ts';
 import { tryAcquireDbLock, waitForDbLockTakeover, inspectLock, isLockHolderLive, type DbLockHandle } from '../db-lock.ts';
-import { currentBrainId, readWorkers } from './worker-registry.ts';
+import { currentBrainId, legacyBrainId, readWorkers, workerRegistryReadFailure } from './worker-registry.ts';
 import { autopilotOperatorPauseMarkerPath, autopilotPaused } from '../autopilot-paths.ts';
+import { gbrainPath } from '../config.ts';
 import { registerSignalOwner, triggerCleanupAndExit } from '../process-cleanup.ts';
 import { resolveEnvNumber } from '../env-number.ts';
-import { pidFileContents, processStartStamp } from './supervisor-pid.ts';
+import {
+  acquireSupervisorPidLock,
+  processStartStamp,
+  releaseSupervisorPidLock,
+  type SupervisorPidLockLease,
+} from './supervisor-pid.ts';
 
 export type SupervisorEvent =
   | 'started'
@@ -76,7 +74,7 @@ export interface SupervisorOpts {
   concurrency: number;
   /** Queue name (passed to child). Default: 'default'. */
   queue: string;
-  /** PID file path. Default: `${HOME}/.gbrain/supervisor.pid` (parent dir auto-created). */
+  /** PID file path. Default: `<gbrain home>/supervisor-<brain-id>.pid`, GBRAIN_HOME honoured (parent dir auto-created). */
   pidFile: string;
   /** Max consecutive crashes before giving up. Default: 10. */
   maxCrashes: number;
@@ -142,10 +140,14 @@ export interface SupervisorOpts {
   _backoffFloorMs?: number;
 }
 
-export const DEFAULT_PID_FILE: string = (() => {
+function defaultSupervisorPidOverride(): string | undefined {
   const envOverride = process.env.GBRAIN_SUPERVISOR_PID_FILE;
-  if (envOverride && envOverride.length > 0) return envOverride;
-  const home = process.env.HOME ?? '/tmp';
+  return envOverride && envOverride.length > 0 ? envOverride : undefined;
+}
+
+export const DEFAULT_PID_FILE: string = (() => {
+  const envOverride = defaultSupervisorPidOverride();
+  if (envOverride) return envOverride;
   // #1849: key the default pidfile on the brain id so two DIFFERENT brains
   // under one HOME don't share `supervisor.pid` and falsely block each other's
   // pidfile guard. Derived from config (no DB connect), so it's safe to
@@ -154,8 +156,30 @@ export const DEFAULT_PID_FILE: string = (() => {
   // singleton authority; this just removes the common-case footgun.
   let brainId = 'default';
   try { brainId = currentBrainId(); } catch { /* fallback 'default' */ }
-  return `${home}/.gbrain/supervisor-${brainId}.pid`;
+  return gbrainPath(`supervisor-${brainId}.pid`);
 })();
+
+/**
+ * Resolve the active default supervisor PID file for lifecycle readers (`status`, `stop`, `jobs stats`).
+ * Prefers the canonical #9229 path, falling back to an existing pre-upgrade raw-URL PID file while a
+ * pre-upgrade supervisor is still running.
+ */
+export function resolveExistingSupervisorPidFile(): string {
+  const envOverride = defaultSupervisorPidOverride();
+  if (envOverride) return envOverride;
+  let canonical = 'default';
+  let legacy = 'default';
+  try {
+    canonical = currentBrainId();
+    legacy = legacyBrainId();
+  } catch { /* fallback 'default' */ }
+  const canonicalPath = gbrainPath(`supervisor-${canonical}.pid`);
+  if (canonical !== legacy && !existsSync(canonicalPath)) {
+    const legacyPath = gbrainPath(`supervisor-${legacy}.pid`);
+    if (existsSync(legacyPath)) return legacyPath;
+  }
+  return canonicalPath;
+}
 
 const DEFAULTS: Omit<SupervisorOpts, 'cliPath'> = {
   concurrency: 2,
@@ -248,18 +272,9 @@ export function calculateBackoffMs(crashCount: number): number {
   return base + Math.random() * base * 0.1;
 }
 
-/** Check if a PID is alive. */
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
- * issue #1801 — queue + name-scoped wedge signals. Exported (with the SQL) so
+ * issue #1801 — queue + name-scoped wedge signals (the `readWedgeSignals` member,
+ * engine-sql/jobs-health.ts; its statement and rules live there). Exported so
  * the FILTER semantics are testable against a real engine (PGLite) without
  * spinning a supervisor process:
  *   - `activeHealthy` counts only LIVE-lock active rows, so an expired-lock
@@ -284,43 +299,7 @@ export async function queryWedgeSignals(
   handlerNames: string[],
   opts?: { signal?: AbortSignal },
 ): Promise<WedgeSignals> {
-  const rows = await engine.executeRaw<{
-    stalled: string;
-    active_healthy: string;
-    waiting: string;
-    waiting_claimable: string;
-    last_completed: string | null;
-    last_completed_claimable: string | null;
-  }>(
-    `SELECT
-       count(*) FILTER (WHERE status = 'active' AND lock_until < now())::text AS stalled,
-       count(*) FILTER (WHERE status = 'active' AND lock_until > now())::text AS active_healthy,
-       count(*) FILTER (WHERE status = 'waiting')::text AS waiting,
-       count(*) FILTER (WHERE (status = 'waiting'
-                          OR (status = 'delayed' AND delay_until <= now()))
-                         AND name = ANY($2::text[]))::text AS waiting_claimable,
-       max(updated_at) FILTER (WHERE status = 'completed')::text AS last_completed,
-       max(updated_at) FILTER (WHERE status = 'completed'
-                               AND name = ANY($2::text[]))::text AS last_completed_claimable
-     FROM minion_jobs
-     WHERE queue = $1`,
-    [queue, handlerNames],
-    opts,
-  );
-  const row = rows[0] ?? {
-    stalled: '0', active_healthy: '0', waiting: '0',
-    waiting_claimable: '0', last_completed: null, last_completed_claimable: null,
-  };
-  return {
-    stalled: parseInt(row.stalled ?? '0', 10),
-    activeHealthy: parseInt(row.active_healthy ?? '0', 10),
-    waiting: parseInt(row.waiting ?? '0', 10),
-    waitingClaimable: parseInt(row.waiting_claimable ?? '0', 10),
-    lastCompleted: row.last_completed ? new Date(row.last_completed) : null,
-    lastCompletedClaimable: row.last_completed_claimable
-      ? new Date(row.last_completed_claimable)
-      : null,
-  };
+  return engine.readWedgeSignals(queue, handlerNames, opts);
 }
 
 /**
@@ -335,7 +314,7 @@ export interface QueueSubmitState {
   depth?: number;
   /** Age of the oldest waiting job on the queue, or null when depth is 0. */
   oldest_waiting_age_seconds?: number | null;
-  /** A supervisor DB lock is live, a registered worker serves the queue, or a live-lock active job proves one exists. */
+  /** A supervisor DB lock is live, a registered worker serves the queue, or a live-lock active job proves one exists. Absent when the worker registry is unreadable and nothing else proves a worker (liveness unknown). */
   worker_alive?: boolean;
   /** The autopilot pause marker is present — nothing will start until it clears. */
   paused?: boolean;
@@ -410,15 +389,7 @@ async function probeQueueStateInner(
   // (queue, status, updated_at) wedge index whose (queue, status) prefix
   // covers this WHERE; until it lands, minion_jobs is small enough that a
   // scan fits comfortably inside the probe's wall-clock budget.
-  const ageRows = await engine.executeRaw<{ age: number | string | null }>(
-    `SELECT EXTRACT(EPOCH FROM (now() - min(created_at)))::int AS age
-       FROM minion_jobs
-      WHERE queue = $1 AND status = 'waiting'`,
-    [queue],
-    opts,
-  );
-  const rawAge = ageRows[0]?.age ?? null;
-  const oldestAge = rawAge === null ? null : Number(rawAge);
+  const oldestAge = await engine.readOldestWaitingAge(queue, opts);
 
   let supervisorLive = false;
   try {
@@ -427,14 +398,14 @@ async function probeQueueStateInner(
   } catch {
     // Pre-migration brains lack the locks table — registry/active signals stand.
   }
-  let registeredWorker = false;
+  // An unreadable registry leaves the other signals standing, but their absence is then unknown liveness, not "no worker".
+  let registeredWorker = false, registryErrno: string | null = null;
   try {
     registeredWorker = readWorkers().some((w) => w.queue === queue);
-  } catch {
-    // Registry dir unreadable — remaining signals stand.
-  }
+  } catch (e) { registryErrno = workerRegistryReadFailure(e).errno; }
 
   const workerAlive = supervisorLive || registeredWorker || sig.activeHealthy > 0;
+  const livenessUnknown = !workerAlive && registryErrno !== null;
   const paused = autopilotPaused();
 
   // Same operator knob the doctor's queue_health depth check reads.
@@ -445,11 +416,8 @@ async function probeQueueStateInner(
       ? 'system paused by the operator (gbrain autopilot resume clears it) — job will not start until the pause clears'
       : 'system paused for migration — job will not start until the pause clears');
   }
-  if (!workerAlive) {
-    warnings.push(
-      `no live worker detected for queue '${queue}' — job will wait until one starts (gbrain jobs work --queue ${queue})`,
-    );
-  }
+  if (livenessUnknown) warnings.push(`worker liveness unknown for queue '${queue}': the worker registry is unreadable (${registryErrno}); check gbrain jobs supervisor status`);
+  else if (!workerAlive) warnings.push(`no live worker detected for queue '${queue}' — job will wait until one starts (gbrain jobs work --queue ${queue})`);
   if (sig.waiting > threshold) {
     warnings.push(`waiting depth ${sig.waiting} exceeds GBRAIN_QUEUE_WAITING_THRESHOLD (${threshold})`);
   }
@@ -457,7 +425,7 @@ async function probeQueueStateInner(
   const state: QueueSubmitState = {
     depth: sig.waiting,
     oldest_waiting_age_seconds: oldestAge,
-    worker_alive: workerAlive,
+    ...(livenessUnknown ? {} : { worker_alive: workerAlive }),
   };
   if (paused) state.paused = true;
   if (warnings.length > 0) state.warning = warnings.join('; ');
@@ -580,7 +548,7 @@ export class MinionSupervisor {
   private sigintListener: (() => void) | null = null;
   private releaseSignalOwner: (() => void) | null = null;
   private shutdownPromise: Promise<void> | null = null;
-  private lockAcquired = false;
+  private pidLockLease: SupervisorPidLockLease | null = null;
   private consecutiveHealthFailures = 0;
   // #1849: queue-scoped DB singleton lock (the real authority) + its refresh
   // timer and consecutive-failure counter (fail-safe exit before TTL lapse).
@@ -714,7 +682,7 @@ export class MinionSupervisor {
 
   /** Start the supervisor. Blocks until stopped or max crashes exceeded. */
   async start(): Promise<void> {
-    // 1. PID file lock (atomic via O_CREAT|O_EXCL).
+    // 1. PID file lock.
     const lockResult = this.acquirePidLock();
     if (lockResult === 'held') {
       // Another supervisor owns the lock — exit code 2.
@@ -736,14 +704,7 @@ export class MinionSupervisor {
     //    'held'/'unwritable' paths above (those never created our pidfile).
     this.exitListener = () => {
       this.processingState?.close();
-      try {
-        if (existsSync(this.opts.pidFile)) {
-          const contents = readFileSync(this.opts.pidFile, 'utf8').trim().split('\n')[0];
-          if (contents === String(process.pid)) {
-            unlinkSync(this.opts.pidFile);
-          }
-        }
-      } catch { /* best effort */ }
+      this.releasePidLock();
     };
     process.on('exit', this.exitListener);
 
@@ -1062,8 +1023,19 @@ export class MinionSupervisor {
     }
   }
 
+  private releasePidLock(): void {
+    const lease = this.pidLockLease;
+    if (!lease) return;
+    this.pidLockLease = null;
+    releaseSupervisorPidLock(lease);
+  }
+
+  _releasePidLockForTests(): void {
+    this.releasePidLock();
+  }
+
   /**
-   * Acquire PID file lock atomically via O_CREAT|O_EXCL.
+   * Serialize stale cleanup and PID publication with a stable sibling lock.
    *
    * Returns:
    *   'acquired'   — lock is ours, safe to proceed.
@@ -1071,84 +1043,21 @@ export class MinionSupervisor {
    *   'unwritable' — can't write to the PID path (permission / missing parent, exit code 3).
    */
   private acquirePidLock(): 'acquired' | 'held' | 'unwritable' {
-    // Ensure parent directory exists. Idempotent; creates ~/.gbrain on fresh installs.
-    try {
-      mkdirSync(dirname(this.opts.pidFile), { recursive: true });
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'EEXIST') {
-        console.error(
-          `Cannot create PID file directory ${dirname(this.opts.pidFile)}: ${
-            err instanceof Error ? err.message : String(err)
-          }. Set GBRAIN_SUPERVISOR_PID_FILE or pass --pid-file to a writable location.`
-        );
-        return 'unwritable';
-      }
-    }
-
-    return this.tryAtomicCreate();
-  }
-
-  private tryAtomicCreate(): 'acquired' | 'held' | 'unwritable' {
-    try {
-      // O_CREAT | O_EXCL | O_WRONLY — fails with EEXIST if the file exists.
-      const fd = openSync(this.opts.pidFile, 'wx');
-      try {
-        writeSync(fd, pidFileContents());
-      } finally {
-        closeSync(fd);
-      }
-      this.lockAcquired = true;
+    const result = acquireSupervisorPidLock(this.opts.pidFile);
+    if (result.status === 'acquired') {
+      this.pidLockLease = result.lease;
       return 'acquired';
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'EEXIST') {
-        // File exists — check if the owner is alive.
-        let existingPid = -1;
-        try {
-          const contents = readFileSync(this.opts.pidFile, 'utf8').trim().split('\n')[0];
-          existingPid = parseInt(contents, 10);
-        } catch { /* corrupt file */ }
-
-        if (!isNaN(existingPid) && existingPid > 0 && isProcessAlive(existingPid)) {
-          console.error(`Supervisor already running (PID: ${existingPid}). Exiting.`);
-          return 'held';
-        }
-
-        // Stale PID file — unlink and retry atomic create once.
-        try { unlinkSync(this.opts.pidFile); } catch { /* race with another stale-cleaner; retry will EEXIST again */ }
-        try {
-          const fd = openSync(this.opts.pidFile, 'wx');
-          try {
-            writeSync(fd, pidFileContents());
-          } finally {
-            closeSync(fd);
-          }
-          this.lockAcquired = true;
-          return 'acquired';
-        } catch (retryErr) {
-          const retryCode = (retryErr as NodeJS.ErrnoException)?.code;
-          if (retryCode === 'EEXIST') {
-            // Someone else won the race. Treat as held.
-            console.error(`Another supervisor took the PID lock during stale cleanup. Exiting.`);
-            return 'held';
-          }
-          console.error(
-            `Cannot write PID file ${this.opts.pidFile}: ${
-              retryErr instanceof Error ? retryErr.message : String(retryErr)
-            }`
-          );
-          return 'unwritable';
-        }
-      }
-
-      console.error(
-        `Cannot write PID file ${this.opts.pidFile}: ${
-          err instanceof Error ? err.message : String(err)
-        }. Set GBRAIN_SUPERVISOR_PID_FILE or pass --pid-file to a writable location.`
-      );
-      return 'unwritable';
     }
+    if (result.status === 'held') {
+      console.error(result.pid === null ? 'Another supervisor took the PID lock. Exiting.' : `Supervisor already running (PID: ${result.pid}). Exiting.`);
+      return 'held';
+    }
+    const detail = result.error instanceof Error ? result.error.message : String(result.error);
+    const target = result.phase === 'mkdir'
+      ? `Cannot create PID file directory ${dirname(this.opts.pidFile)}`
+      : `Cannot write PID file ${this.opts.pidFile}`;
+    console.error(`${target}: ${detail}. Set GBRAIN_SUPERVISOR_PID_FILE or pass --pid-file to a writable location.`);
+    return 'unwritable';
   }
 
   /**

@@ -16,30 +16,45 @@
  *   - safety and provenance markers whenever present: injection_suspected,
  *     injection_p, unverified, content_flag, status, superseded, superseded_by,
  *     message_id, thread_id, source_subject, matched_alias (the other name the
- *     alias fan-out searched); trust_tier and origin (#5575); `provenance`
- *     only as `generated` (a machine-written page); modality when not text; stale
+ *     alias fan-out searched); trust_tier and origin (#5575); quoted (a
+ *     fenced conversation excerpt, search/transcript-quote.ts); `provenance`
+ *     only as `generated` (a machine-written page); `precedence` only when
+ *     it is not `curated` (eligibility/precedence.ts); modality when not text; stale
  *     only when set (true, or the held-file object from #5988);
  *   - `delivered: { truncated: true }` whenever evidence delivery truncated;
- *   - `evidence_omitted` on a keyword-mode row whose text did not fit.
+ *     on a long page `search.long_page_unit` considered, `delivered: { unit,
+ *     reason }` (plus `truncated: true` when cut): `reason` is `long_page`
+ *     when the page came back in that unit, `long_page_chunk` when it kept
+ *     its ranked chunk;
+ *   - `evidence_omitted` on a keyword-mode row whose text did not fit;
+ *   - `keyword_fill` on a row the keyless any-word fill appended (it holds
+ *     only some of the query's words).
  * `fields: "full"`, the `mcp.result_rows: full` host config and gbrain's own
  * thin client get every field; trusted local callers always do.
  */
 
 import type { OperationContext } from '../ops/contract.ts';
+import { leanDeliveredField } from '../lean-meta.ts';
 
 export type ResultRows = 'lean' | 'full';
 
 const KEPT_FIELDS: ReadonlySet<string> = new Set([
-  'slug', 'title', 'type', 'chunk_text', 'effective_date', 'effective_date_source', 'source_id', 'chunk_id',
+  'slug', 'title', 'type', 'chunk_text', 'effective_date', 'effective_date_source', 'source_id', 'chunk_id', 'line_start', 'line_end',
   'evidence', 'create_safety',
   'injection_suspected', 'injection_p', 'unverified', 'content_flag', 'status', 'superseded', 'superseded_by',
   'message_id', 'thread_id', 'source_subject', 'relational', 'matched_alias', 'result_type', 'fact_id', 'page_slug', 'follow_up',
   // `match: "keyword"`: an enumerated page whose text did not fit the evidence budget.
   'evidence_omitted',
+  // GST-2762: a row the keyless any-word fill appended after the rows that hold every query word.
+  'keyword_fill',
   // #5575 A6: every row says how much it deserves influence.
   'trust_tier', 'origin', 'unconfirmed',
+  // #7600: a conversation page's row is a quoted excerpt.
+  'quoted',
+  // Result-time collapse and rank priors: folded pages, an unfollowed redirect, an image page's text row.
+  'collapsed', 'redirect_to', 'image_page',
   // Present only when the caller asked for `explain: true`.
-  'score_details',
+  'score_details', 'missing_terms',
 ]);
 
 /** Explicit `fields` wins; then trusted local callers get full rows; then the transport's choice (default lean). */
@@ -69,7 +84,11 @@ export function leanRow(row: Record<string, unknown>, opts: { keepId?: boolean }
     else if (key === 'stale' && (value === true || (typeof value === 'object' && value !== null))) out[key] = value;
     else if (key === 'modality' && value !== 'text') out[key] = value;
     else if (key === 'provenance' && value === 'generated') out[key] = value;
-    else if (key === 'delivered' && (value as { truncated?: unknown }).truncated === true) out[key] = { truncated: true };
+    else if (key === 'precedence' && value !== 'curated') out[key] = value;
+    else if (key === 'delivered') {
+      const lean = leanDeliveredField(value);
+      if (lean) out[key] = lean;
+    }
   }
   return out;
 }

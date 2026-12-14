@@ -39,8 +39,8 @@ import { managedPersistenceEnabled } from './persistence/ownership.ts';
  */
 
 import { existsSync, mkdirSync, renameSync, rmSync, lstatSync, realpathSync } from 'fs';
-import { join, dirname, basename, resolve as resolvePath } from 'path';
-import { isPathContained, msysToNativePath } from './path-confine.ts';
+import { join, dirname, basename, isAbsolute, resolve as resolvePath } from 'path';
+import { isHostAbsolutePath, isPathContained, msysToNativePath } from './path-confine.ts';
 import { mkdirPrivate } from './atomic-write.ts';
 import { randomBytes } from 'crypto';
 import type { BrainEngine } from './engine.ts';
@@ -48,7 +48,7 @@ import {
   parseRemoteUrl,
   cloneRepo,
   validateRepoState,
-  isInsideGitRepo,
+  inGitCheckout,
   hasTrackedContent,
   RemoteUrlError,
   GitOperationError,
@@ -61,6 +61,9 @@ import { isSyncStrategy, type SyncStrategy } from './sync.ts';
 import { DEFAULT_CALENDAR_ID } from './google/types.ts';
 import { resolveSourceWithTier, type SourceTier } from './source-resolver.ts';
 import { deleteSourceRow } from './source-delete.ts';
+import { ensureOwnerOnlyMarkTriggersAtRun } from './access/owner-only-marks.ts';
+import { defaultCloneDir, isOwnedClone } from './url-clone.ts';
+import { hookSessionCwd } from './session-cwd.ts';
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 
@@ -153,6 +156,8 @@ export interface AddSourceOpts {
   expectedIncarnation?: string;
   localPath?: string | null;
   remoteUrl?: string;
+  /** The URL came from a remote caller: its clone and every later pull run without git-lfs downloads. */
+  addedByRemoteCaller?: boolean;
   federated?: boolean | null;
   /**
    * Override clone destination. Defaults to $GBRAIN_HOME/clones/<id>/.
@@ -208,11 +213,35 @@ export interface AddSourceOpts {
     loopsExcludeLabels?: string[];
     /** Managed dir where pages are materialized. */
     dir: string;
-    /** Token acquisition: gbrain vault (default), a token-printing command, or an env var. */
-    access?: 'vault' | 'command' | 'env';
+    /** Token acquisition: gbrain vault (default), a token-printing command, an env var, or mail read through gbrain.io. */
+    access?: 'vault' | 'command' | 'env' | 'gbrainio';
     tokenCommand?: string;
     tokenEnv?: string;
+    /** The gbrainio command line for access 'gbrainio' (`g_gbrainio_command`). */
+    gbrainioCommand?: string;
+    /** One address or @domain per line; their threads become owner-only pages (`g_private_senders_file`). */
+    privateSendersFile?: string;
+    /** #10571: Gmail ingest tiers (`g_ingest_tiers`) on or off; omitted keeps the access mode's default. */
+    ingestTiers?: boolean;
   };
+  /**
+   * Register a meetings-kind source (meeting notes from a provider API). The
+   * API key lives in the connector credential store or the env var named by
+   * `tokenEnv`; no secret lands in sources.config. See src/core/meetings/.
+   */
+  meetings?: import('./meetings/source-add.ts').AddSourceMeetingsOpts;
+  /**
+   * Register a slack-kind source (channel history from the Slack Web API). The
+   * token lives in the connector credential store or the env var named by
+   * `tokenEnv`; no secret lands in sources.config. See src/core/slack/.
+   */
+  slack?: import('./slack/source-add.ts').AddSourceSlackOpts;
+  /** Register an imessage-kind source (the GBrain Helper on this Mac); always database-recorded and owner-only. See src/core/imessage/. */
+  imessage?: import('./imessage/source-add.ts').AddSourceIMessageOpts;
+  /** Register an apple-contacts source (GBrain Helper's Contacts route over the network); owner-only. See src/core/apple-contacts/. */
+  appleContacts?: import('./apple-contacts/source-add.ts').AddSourceAppleContactsOpts;
+  /** Register a published-works catalog source (deterministic zero-AI public catalog). See src/core/published-works/. */
+  publishedWorks?: import('./published-works/source-add.ts').AddSourcePublishedWorksOpts;
 }
 
 export interface RemoveSourceOpts {
@@ -312,11 +341,6 @@ async function countVisiblePages(engine: BrainEngine, id: string): Promise<numbe
   return rows[0]?.n ?? 0;
 }
 
-/** Default clone dir for a remote-URL source: $GBRAIN_HOME/clones/<id>/ */
-export function defaultCloneDir(id: string): string {
-  return gbrainPath('clones', id);
-}
-
 /** Temp clone dir under $GBRAIN_HOME/clones/.tmp/<id>-<rand>/ */
 function makeTempCloneDir(id: string): string {
   const rand = randomBytes(6).toString('hex');
@@ -328,39 +352,8 @@ function makeTempCloneDir(id: string): string {
 // importers (and recloneIfMissing below) keep working unchanged.
 export { isPathContained };
 
-/**
- * Did gbrain CREATE this clone (so re-clone/delete is safe)? Ownership, NOT
- * path-containment — a user-supplied working tree is NEVER owned, even if it
- * happens to sit under $GBRAIN_HOME. This is the #1881 guard: recloneIfMissing
- * deletes local_path, so it must only ever fire on a clone gbrain owns.
- *
- * Ownership is proven by either:
- *   1. config.managed_clone === true — written by addSource's --url path
- *      (covers both default-location and --clone-dir clones), OR
- *   2. local_path === defaultCloneDir(id) — back-compat for clones created
- *      before the marker existed (gbrain's default location), via exact
- *      normalized-path equality (symlink-free, so none of isPathContained's
- *      symlinked-parent / lexical-escape edge cases apply).
- *
- * Everything else is fail-closed (NOT owned → refuse to touch): the bug's
- * federated row (remote_url + a user tree), and pre-marker --clone-dir clones
- * (rare, local-only) which are byte-for-byte indistinguishable from it. Those
- * must be re-added to regain auto-reclone — the correct trade-off when ownership
- * is unprovable.
- */
-export function isOwnedClone(src: {
-  id: string;
-  local_path: string | null;
-  config: unknown;
-}): boolean {
-  if (!src.local_path) return false;
-  const cfg =
-    typeof src.config === 'string'
-      ? (JSON.parse(src.config) as Record<string, unknown>)
-      : ((src.config ?? {}) as Record<string, unknown>);
-  if (cfg.managed_clone === true) return true;
-  return resolvePath(src.local_path) === resolvePath(defaultCloneDir(src.id));
-}
+// `isOwnedClone` and `defaultCloneDir` live in url-clone.ts (shared with the #6946 write guards).
+export { defaultCloneDir, isOwnedClone };
 
 /**
  * Recovery hint for an unowned source with a remote_url. Splits guidance by
@@ -427,6 +420,8 @@ export async function assertNoOverlappingPath(
   const realPath = real(path);
   for (const other of others) {
     const b = other.local_path;
+    // #7630: a relative local_path names whatever directory gbrain runs from, never a tree, so it overlaps nothing.
+    if (!isAbsolute(b)) continue;
     if (overlaps(path, b) || overlaps(realPath, real(b))) {
       throw new SourceOpError(
         'overlapping_path',
@@ -449,11 +444,75 @@ export async function assertNoOverlappingPath(
  * explicit ask). Callers who want to register before git-init exists opt in
  * via `force: true` (CLI: `--force`).
  */
+/**
+ * Path E of `addSource`: `--kind meetings` and `--kind slack`. API-backed, so nothing is cloned.
+ * `database` records keep no directory (local_path NULL); `git` records commit
+ * pages into --dir, inside a Git checkout that no other source covers (a nested
+ * root would import every page twice).
+ */
+async function insertApiSource(engine: BrainEngine, opts: AddSourceOpts, kind: 'meetings' | 'slack' | 'imessage' | 'apple-contacts' | 'published-works'): Promise<void> {
+  if (kind === 'imessage') {
+    const { imessageSourceConfig } = await import('./imessage/source-add.ts');
+    await engine.executeRaw('INSERT INTO sources (id, name, local_path, config) VALUES ($1, $2, NULL, $3::text::jsonb)',
+      [opts.id, opts.name ?? opts.id, JSON.stringify(imessageSourceConfig(opts.imessage!, opts.federated))]);
+    // GST-3032: with a delete trigger missing, removing this source later would leave no marks, so lineage reads closed now.
+    await ensureOwnerOnlyMarkTriggersAtRun(engine, true);
+    return;
+  }
+  const { chooseMeetingsRecord, meetingsSourceConfig } = await import('./meetings/source-add.ts');
+  const { slackSourceConfig } = await import('./slack/source-add.ts');
+  let pwOpts = opts.publishedWorks;
+  if (kind === 'published-works' && pwOpts) {
+    const { preflightPublishedWorksAdd } = await import('./published-works/source-add.ts');
+    const pre = await preflightPublishedWorksAdd(engine, opts.id, pwOpts);
+    pwOpts = { ...pwOpts, feeds: pre.feeds };
+  }
+  const request = kind === 'published-works' ? pwOpts! : kind === 'apple-contacts' ? opts.appleContacts! : kind === 'slack' ? opts.slack! : opts.meetings!;
+  const choice = chooseMeetingsRecord(opts.id, request.record, request.dir, kind);
+  if (choice.dir) {
+    const overlap = (await engine.executeRaw<{ id: string; local_path: string }>('SELECT id,local_path FROM sources WHERE local_path IS NOT NULL'))
+      .find(row => isPathContained(choice.dir!, row.local_path) || isPathContained(row.local_path, choice.dir!));
+    if (overlap) throw new SourceOpError('overlapping_path',
+      `${choice.dir} overlaps source "${overlap.id}" at ${overlap.local_path}; its pages would be imported by both sources. Choose a directory no other source covers.`);
+    mkdirPrivate(choice.dir);
+  }
+  await engine.executeRaw(
+    `INSERT INTO sources (id, name, local_path, config)
+         VALUES ($1, $2, $3, $4::text::jsonb)`,
+    [opts.id, opts.name ?? opts.id, choice.dir, JSON.stringify(kind === 'published-works'
+      ? (await import('./published-works/source-add.ts')).publishedWorksSourceConfig(pwOpts!, choice, opts.federated, false)
+      : kind === 'apple-contacts'
+      ? (await import('./apple-contacts/source-add.ts')).appleContactsSourceConfig(opts.appleContacts!, choice, opts.federated)
+      : kind === 'slack' ? slackSourceConfig(opts.slack!, choice, opts.federated, false)
+      : meetingsSourceConfig(opts.meetings!, choice, opts.federated, false))],
+  );
+  // GST-3032: an apple-contacts source is owner-only, so lineage reads close now, as for imessage.
+  if (kind === 'apple-contacts') await ensureOwnerOnlyMarkTriggersAtRun(engine, true);
+}
+
+async function assertAddLocalPathClear(
+  engine: BrainEngine,
+  opts: AddSourceOpts,
+  finalPath: string,
+  hasRemoteUrl: boolean,
+): Promise<void> {
+  await assertNoOverlappingPath(engine, opts.id, finalPath);
+  if (
+    hasRemoteUrl || opts.force ||
+    opts.github || opts.google || opts.meetings || opts.slack || opts.imessage || opts.appleContacts || opts.publishedWorks
+  ) return;
+  const { findPriorDirectoryImport, duplicateImportErrorText } = await import('./duplicate-import-check.ts');
+  const priorImports = await findPriorDirectoryImport(engine, finalPath, opts.id);
+  if (priorImports.length > 0) {
+    throw new SourceOpError('overlapping_path', duplicateImportErrorText(opts.id, finalPath, priorImports));
+  }
+}
+
 export async function addSource(
   engine: BrainEngine,
   opts: AddSourceOpts,
 ): Promise<SourceRow> {
-  if(await managedPersistenceEnabled(engine))return (await import('./persistence/managed-sources.ts')).addManagedSource(engine,opts);
+  opts = await (await import('./source-default-search.ts')).withDefaultSearchChoice(engine, opts); if(await managedPersistenceEnabled(engine))return (await import('./persistence/managed-sources.ts')).addManagedSource(engine,opts);
   await assertUnmanagedCanonicalWriter(engine, 'sources add');
   validateSourceId(opts.id);
 
@@ -513,7 +572,7 @@ export async function addSource(
     !!opts.localPath &&
     !opts.remoteUrl &&
     !opts.github &&
-    !opts.google;
+    !opts.google && !opts.meetings && !opts.slack && !opts.imessage && !opts.appleContacts && !opts.publishedWorks;
   if (existing.length > 0 && !attachPath) {
     const pathNote = existing[0]!.local_path
       ? ` with local_path ${existing[0]!.local_path}`
@@ -545,7 +604,7 @@ export async function addSource(
   if (parsedUrl) {
     finalPath = opts.cloneDir ?? defaultCloneDir(opts.id);
   }
-  if (finalPath) await assertNoOverlappingPath(engine, opts.id, finalPath);
+  if (finalPath) await assertAddLocalPathClear(engine, opts, finalPath, !!parsedUrl);
 
   // ── Path A: --url (clone + INSERT + rename) ────────────────────────────
   if (parsedUrl) {
@@ -553,7 +612,7 @@ export async function addSource(
     mkdirSync(dirname(tempDir), { recursive: true });
 
     try {
-      cloneRepo(parsedUrl.url, tempDir);
+      cloneRepo(parsedUrl.url, tempDir, { skipLfs: opts.addedByRemoteCaller === true });
     } catch (e) {
       // Clone failed before we've touched the DB. tempDir may or may not
       // exist; nuke it just in case.
@@ -568,10 +627,8 @@ export async function addSource(
     // recloneIfMissing to rm+replace this clone — gbrain created it, here or at
     // a --clone-dir path. A user-tree row (created by an external INSERT, no
     // --url) never carries this, so it can never be deleted by reclone.
-    const config: Record<string, unknown> = {
-      remote_url: parsedUrl.url,
-      managed_clone: true,
-    };
+    const config: Record<string, unknown> = { remote_url: parsedUrl.url, managed_clone: true };
+    config.added_by_remote_caller = opts.addedByRemoteCaller === true;
     if (opts.federated !== null && opts.federated !== undefined) {
       config.federated = opts.federated;
     }
@@ -691,6 +748,8 @@ export async function addSource(
            VALUES ($1, $2, $3, $4::text::jsonb)`,
       [opts.id, displayName, finalPath, JSON.stringify(config)],
     );
+  } else if (opts.meetings || opts.slack || opts.imessage || opts.appleContacts || opts.publishedWorks) {
+    await insertApiSource(engine, opts, opts.publishedWorks ? 'published-works' : opts.appleContacts ? 'apple-contacts' : opts.imessage ? 'imessage' : opts.slack ? 'slack' : 'meetings');
   } else {
     // ── Path B: --path or no path (existing behavior, pre-v0.28) ─────────
     // #2707: only validate when the path actually exists — a not-yet-created
@@ -699,8 +758,9 @@ export async function addSource(
     // report ("plain directory accepted, sync fails later") rather than a
     // broader "does this path exist" check nobody asked for.
     //
-    // Both isInsideGitRepo AND hasTrackedContent must hold. isInsideGitRepo
-    // alone lets through a `git init`ed-but-never-committed directory (fails
+    // GST-2732: a plain folder outside any git repository registers as a plain
+    // directory (sync imports its files without Git, #7973). Inside a
+    // repository, hasTrackedContent must hold: isInsideGitRepo alone lets through a `git init`ed-but-never-committed directory (fails
     // sync's "No commits in repo ..."), AND an empty-commit-then-untracked-
     // files directory (git resolves HEAD fine but the tree is empty — the
     // exact silent-staleness footgun #2707(c) describes: sync "succeeds"
@@ -710,7 +770,8 @@ export async function addSource(
       opts.localPath &&
       !opts.force &&
       existsSync(opts.localPath) &&
-      (!isInsideGitRepo(opts.localPath) || !hasTrackedContent(opts.localPath))
+      inGitCheckout(opts.localPath) &&
+      !hasTrackedContent(opts.localPath)
     ) {
       const q = shellQuote(opts.localPath);
       throw new SourceOpError(
@@ -721,7 +782,7 @@ export async function addSource(
           `is not enough (the walker reads through git objects, so untracked files ` +
           `stay invisible). Fix: \`git -C ${q} init && git -C ${q} add -A && ` +
           `git -C ${q} commit -m "initial import"\`, then re-run this command. To ` +
-          `register anyway and git-init later, pass --force.`,
+          `register it as a plain directory, pass --force: sync then imports its files without Git, and a file removed from it keeps its page.`,
       );
     }
     if (attachPath) {
@@ -845,7 +906,7 @@ export interface ScopedSourceResolution {
  */
 export async function resolveScopedSourceOrThrow(
   engine: BrainEngine,
-  cwd: string = process.cwd(),
+  cwd: string = hookSessionCwd(),
 ): Promise<ScopedSourceResolution> {
   const resolved = await resolveSourceWithTier(engine, null, cwd);
   if (resolved.tier !== 'seed_default') {
@@ -918,6 +979,10 @@ export interface RemoveResult {
   pages_deleted: number;
   clone_removed: boolean;
   clone_path: string | null;
+  /** #7646: why a gbrain-managed clone was left on disk (`relative_path`: its stored path names no fixed directory). */
+  clone_skipped_reason?: 'relative_path';
+  /** GST-3022: chat-day files under .gbrain-owned/<id>/ the removal takes out in one commit (or keeps, with keepStorage). */
+  owned_files?: number;
   dryRun: boolean;
 }
 
@@ -960,6 +1025,7 @@ export async function removeSource(
   }
 
   const pageCount = await countAllPages(engine, opts.id);
+  const ownedFiles = await (await import('./owned-folder/remove.ts')).previewOwnedRemoval(engine, opts.id);
 
   if (opts.dryRun) {
     return {
@@ -967,6 +1033,7 @@ export async function removeSource(
       pages_deleted: pageCount,
       clone_removed: false,
       clone_path: src.local_path,
+      ...(ownedFiles ? { owned_files: ownedFiles } : {}),
       dryRun: true,
     };
   }
@@ -993,7 +1060,15 @@ export async function removeSource(
   const gManaged = ghCfg.kind === 'google' && ghCfg.g_managed === true;
   const cloneRoot = gbrainPath('clones');
   let cloneRemoved = false;
-  if (
+  let cloneSkippedReason: RemoveResult['clone_skipped_reason'];
+  if (!opts.keepStorage && src.local_path && (remoteUrl || ghManaged || gManaged) && !isHostAbsolutePath(src.local_path)) {
+    cloneSkippedReason = 'relative_path';
+    const cloneDir = defaultCloneDir(opts.id);
+    console.error(
+      `[gbrain] WARN: clone cleanup skipped for "${opts.id}": its stored local_path "${src.local_path}" is not absolute on this host, so it would name the current directory. ` +
+      (existsSync(cloneDir) ? `gbrain's clone directory for this source is ${cloneDir}; delete it by hand if you still want it gone (a later sources add ${opts.id} --url refuses while it holds files).` : 'Delete the clone by hand if you still want it gone.'),
+    );
+  } else if (
     !opts.keepStorage &&
     src.local_path &&
     (remoteUrl || ghManaged || gManaged) && // only auto-clean when gbrain managed the dir
@@ -1022,13 +1097,15 @@ export async function removeSource(
     }
   }
 
-  await deleteSourceRow(engine, opts.id);
+  await (await import('./owned-folder/remove.ts')).removeOwnedFolderThen(engine, opts.id, { keep: opts.keepStorage }, () => deleteSourceRow(engine, opts.id));
 
   return {
     id: opts.id,
     pages_deleted: pageCount,
     clone_removed: cloneRemoved,
     clone_path: src.local_path,
+    ...(ownedFiles ? { owned_files: ownedFiles } : {}),
+    ...(cloneSkippedReason ? { clone_skipped_reason: cloneSkippedReason } : {}),
     dryRun: false,
   };
 }
@@ -1081,6 +1158,12 @@ export async function getSourceStatus(
 
 // ── recloneIfNeeded (used by sources.ts restore path) ──────────────────────
 
+/** A source a remote caller added by URL never downloads git-lfs objects: its repository names the LFS endpoint. */
+export function lfsDownloadsOff(config: unknown): boolean {
+  const parsed = typeof config === 'string' ? (() => { try { return JSON.parse(config) as unknown; } catch { return null; } })() : config;
+  return (parsed as Record<string, unknown> | null)?.added_by_remote_caller === true;
+}
+
 /**
  * Re-clone a source's remote_url into its local_path if the clone is
  * missing on disk. Used by `gbrain sources restore` after an operator
@@ -1111,6 +1194,10 @@ export async function recloneIfMissing(
   }
   const remoteUrl = getRemoteUrl(src.config);
   if (!remoteUrl || !src.local_path) return false;
+  if (!isHostAbsolutePath(src.local_path)) {
+    throw new SourceOpError('unmanaged_path',
+      `Refusing to re-clone "${id}": its stored local_path "${src.local_path}" is relative, so it would name the current directory. Run gbrain sources set-path ${id} <absolute-directory>, then retry.`);
+  }
 
   const state = validateRepoState(src.local_path, remoteUrl);
   if (state === 'healthy') return false;
@@ -1132,7 +1219,7 @@ export async function recloneIfMissing(
   const rand = randomBytes(6).toString('hex');
   const tempDir = join(parent, `.gbrain-reclone-${basename(src.local_path)}-${rand}`);
   try {
-    cloneRepo(remoteUrl, tempDir);
+    cloneRepo(remoteUrl, tempDir, { skipLfs: lfsDownloadsOff(src.config) });
   } catch (e) {
     rmSync(tempDir, { recursive: true, force: true });
     if (e instanceof GitOperationError) {

@@ -23,8 +23,10 @@
 
 import type { BrainEngine } from '../engine.ts';
 import type { SearchResult } from '../types.ts';
-import { currentTextProjectionFilter } from './safe-chunks.ts';
+import { chunkVisibleFilter } from './safe-chunks.ts';
 import { readEdgeResolution } from '../chunkers/symbol-resolver.ts';
+import { requireLegacyPart5Sql } from '../legacy-part5-surface.ts';
+import { rethrowCapabilityMissing } from '../rust-engine/errors.ts';
 
 const MAX_WALK_DEPTH = 2;
 const NEIGHBOR_CAP_PER_HOP = 50;
@@ -85,8 +87,10 @@ export async function expandAnchors(
   // filter; undefined → cross-source (matches the documented contract).
   if (opts.nearSymbol) {
     try {
+      requireLegacyPart5Sql(engine, 'listSymbolChunkIds');
       const rows = opts.sourceId
         ? await engine.executeRaw<{ id: number }>(
+            // chunk-visibility-ok: code symbol anchors: code pages are never segmented (chooseBodyStorage)
             `SELECT cc.id FROM content_chunks cc
              JOIN pages p ON p.id = cc.page_id
              WHERE cc.symbol_name_qualified = $1 AND p.source_id = $2
@@ -94,6 +98,7 @@ export async function expandAnchors(
             [opts.nearSymbol, opts.sourceId],
           )
         : await engine.executeRaw<{ id: number }>(
+            // chunk-visibility-ok: code symbol anchors: code pages are never segmented (chooseBodyStorage)
             `SELECT id FROM content_chunks WHERE symbol_name_qualified = $1 LIMIT 50`,
             [opts.nearSymbol],
           );
@@ -103,7 +108,8 @@ export async function expandAnchors(
           seen.set(r.id, { chunk_id: r.id, score: baseScore, hop: 0, source: 'anchor' });
         }
       }
-    } catch {
+    } catch (error) {
+      rethrowCapabilityMissing(error);
       // Ignore — execution continues without the near-symbol anchors.
     }
   }
@@ -161,6 +167,7 @@ export async function expandAnchors(
         try {
           const resolved = opts.sourceId
             ? await engine.executeRaw<{ id: number }>(
+                // chunk-visibility-ok: code symbol targets: code pages are never segmented (chooseBodyStorage)
                 `SELECT cc.id FROM content_chunks cc
                  JOIN pages p ON p.id = cc.page_id
                  WHERE cc.symbol_name_qualified = ANY($1::text[])
@@ -169,6 +176,7 @@ export async function expandAnchors(
                 [unresolvedTargets, opts.sourceId],
               )
             : await engine.executeRaw<{ id: number }>(
+                // chunk-visibility-ok: code symbol targets: code pages are never segmented (chooseBodyStorage)
                 `SELECT id FROM content_chunks WHERE symbol_name_qualified = ANY($1::text[]) LIMIT ${NEIGHBOR_CAP_PER_HOP}`,
                 [unresolvedTargets],
               );
@@ -203,6 +211,7 @@ export async function hydrateChunks(
   chunkIds: number[],
 ): Promise<SearchResult[]> {
   if (chunkIds.length === 0) return [];
+  requireLegacyPart5Sql(engine, 'listWalkChunkRows');
   const rows = await engine.executeRaw<{
     slug: string; page_id: number; title: string; type: string; source_id: string;
     chunk_id: number; chunk_index: number; chunk_text: string; chunk_source: string;
@@ -211,7 +220,7 @@ export async function hydrateChunks(
             cc.id as chunk_id, cc.chunk_index, cc.chunk_text, cc.chunk_source
        FROM content_chunks cc
        JOIN pages p ON p.id = cc.page_id
-       WHERE cc.id = ANY($1::int[]) AND ${currentTextProjectionFilter('p')}`,
+       WHERE cc.id = ANY($1::int[]) AND ${chunkVisibleFilter('p', 'cc')}`,
     [chunkIds],
   );
   return rows.map((r) => ({

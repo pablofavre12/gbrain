@@ -6,12 +6,27 @@ import { readFix } from '../core/ops/op-fix.ts';
 import { isValidSourceId } from '../core/source-id.ts';
 import { msysToNativePath } from '../core/path-confine.ts';
 import { isWriteRequestId } from '../core/persistence/types.ts';
+import { CONNECTOR_SOURCE_KINDS, isConnectorSourceKind } from '../core/persistence/connector-kinds.ts';
+import { isMeetingProviderName, MEETING_PROVIDERS } from '../core/meetings/types.ts';
+import { isValidTimeZone, normalizeSlackChannels, SLACK_CHANNEL_ID_RE } from '../core/slack/source-config.ts';
+import { SLACK_SKIPPABLE, type SlackSkippable } from '../core/slack/types.ts';
 import { defaultCloneDir, type AddSourceOpts } from '../core/sources-ops.ts';
 import { isValidRepoName } from '../core/github-source.ts';
 import { ALL_GOOGLE_SERVICES, DEFAULT_CALENDAR_ID } from '../core/google/types.ts';
 import { CALENDAR_FUTURE_DAYS_MAX, CALENDAR_HORIZON_DAYS } from '../core/google/calendar-window.ts';
 import { parseExcludeLabelTokens } from '../core/google/loops-exclusion.ts';
 import { parseContactsDir } from '../core/google/source-config.ts';
+import { parseAppleContactsDir, parseHelperHost, parseHelperPort, parseSocksProxy } from '../core/apple-contacts/source-config.ts';
+import { APPLE_CONTACTS_DEFAULT_DIR, APPLE_CONTACTS_DEFAULT_PORT } from '../core/apple-contacts/types.ts';
+import {
+  PUBLISHED_WORK_OWNERSHIPS,
+  PUBLISHED_WORK_ROLES,
+  PUBLISHED_WORK_SUBTYPES,
+  isPublishedWorkOwnership,
+  isPublishedWorkRole,
+  isPublishedWorkSubtype,
+} from '../core/published-works/types.ts';
+import { assertUnambiguousFeedFlags } from '../core/published-works/source-add.ts';
 
 export const SOURCE_LIFECYCLE_COMMANDS = ['add', 'remove', 'archive', 'restore', 'purge', 'set-path', 'reclone'] as const;
 export function isSourceLifecycleCommand(value: string): boolean {
@@ -38,10 +53,13 @@ export function parseSourceLifecycleArgs(args: string[], generatedId = randomUUI
   const flags = new Set<string>();
   const positionals: string[] = [];
   const booleans = new Set(['json', 'dry-run', 'yes', 'confirm-destructive', 'keep-storage', 'force',
-    'federated', 'no-federated', 'no-federate', 'refederate', 'no-harden']);
+    'federated', 'no-federated', 'no-federate', 'refederate', 'no-harden', 'ingest-tiers', 'no-ingest-tiers', 'confirm-owner']);
   const valued = new Set(['request-id', 'expected-incarnation', 'brain', 'path', 'url', 'name', 'clone-dir',
-    'pat-file', 'kind', 'account', 'access', 'token-command', 'token-env', 'services', 'history-days',
-    'future-days', 'loops-exclude-labels', 'contacts-dir', 'calendar-id', 'scope', 'repos', 'dir', 'app-id', 'app-pem', 'app-install']);
+    'pat-file', 'kind', 'account', 'access', 'token-command', 'token-env', 'gbrainio-command', 'private-senders-file', 'services', 'history-days',
+    'future-days', 'loops-exclude-labels', 'contacts-dir', 'calendar-id', 'scope', 'repos', 'dir', 'app-id', 'app-pem', 'app-install',
+    'provider', 'transcript', 'lookback-days', 'sync-interval-min', 'record', 'visibility', 'channels', 'timezone', 'max-requests', 'skip',
+    'helper-host', 'helper-port', 'proxy', 'token-file',
+    'owner-slug', 'youtube-channel', 'youtube-playlist', 'podcast-feed', 'blog-feed', 'ownership', 'role', 'match-host', 'subtype', 'link-sources']);
   for (let i = 0; i < rest.length; i++) {
     const token = rest[i];
     if (!token.startsWith('-')) { positionals.push(token); continue; }
@@ -74,7 +92,7 @@ export function parseSourceLifecycleArgs(args: string[], generatedId = randomUUI
     source_id: id, request_id: requestId, ...(incarnation ? { expected_incarnation: incarnation } : {}),
     ...(dryRun ? { dry_run: true } : {}) };
   const common = new Set(['request-id', 'expected-incarnation', 'brain', 'json', 'dry-run']);
-  const allowed = verb === 'add' ? new Set([...common, ...valued, 'federated', 'no-federated', 'force', 'no-harden'])
+  const allowed = verb === 'add' ? new Set([...common, ...valued, 'federated', 'no-federated', 'force', 'no-harden', 'ingest-tiers', 'no-ingest-tiers', 'confirm-owner'])
     : new Set([...common, ...(verb === 'set-path' ? ['path', 'force'] : []),
       ...(['remove', 'purge'].includes(verb) ? ['yes', 'confirm-destructive', 'keep-storage'] : []),
       ...(verb === 'restore' ? ['no-federate', 'refederate'] : [])]);
@@ -85,7 +103,7 @@ export function parseSourceLifecycleArgs(args: string[], generatedId = randomUUI
       `Give the successor directory once: gbrain sources set-path ${id} DIRECTORY, or --path DIRECTORY, not both.`);
     const target = positionals.shift() ?? values.get('path');
     if (!target) throw invalid('set-path requires the verified successor directory.',
-      `Pass the directory that now holds source ${id}'s checkout: gbrain sources set-path ${id} DIRECTORY (--clear clears a connector source's stale local_path).`);
+      `Pass the directory that now holds source ${id}'s checkout: gbrain sources set-path ${id} DIRECTORY (--clear clears a connector source's stale local_path, or any relative one).`);
     params.path = absolute(target);
   }
   if (positionals.length) throw invalid(`Unexpected argument: ${positionals[0]}.`, `Remove ${positionals[0]}; sources ${verb} takes only the source id${verb === 'set-path' ? ' and the directory' : ''} as arguments.`);
@@ -102,20 +120,36 @@ export function parseSourceLifecycleArgs(args: string[], generatedId = randomUUI
 
   if (flags.has('federated') && flags.has('no-federated')) throw invalid('Choose one federation setting.', 'Pass either --federated or --no-federated, not both.');
   const kind = values.get('kind');
-  if (kind !== undefined && !['google', 'github'].includes(kind)) throw invalid('Source kind must be github or google.',
-    'Pass --kind github or --kind google; a directory or Git remote source uses --path or --url instead of --kind.');
+  if (kind !== undefined && !isConnectorSourceKind(kind)) throw invalid(`Source kind must be ${CONNECTOR_SOURCE_KINDS.join(', ')}.`,
+    `Pass --kind ${CONNECTOR_SOURCE_KINDS.join(', --kind ')}; a directory or Git remote source uses --path or --url instead of --kind.`);
   if ([values.has('path'), values.has('url'), kind !== undefined].filter(Boolean).length > 1) throw invalid('--path, --url and --kind are mutually exclusive.',
-    'Give exactly one of --path (a local directory), --url (an https Git remote) or --kind (github or google).');
-  const googleOnly = ['account', 'access', 'token-command', 'services', 'history-days', 'future-days', 'loops-exclude-labels', 'contacts-dir', 'calendar-id'];
-  const githubOnly = ['scope', 'repos', 'app-id', 'app-pem', 'app-install'];
-  const kindOptions = [...googleOnly, ...githubOnly, 'dir', 'token-env'];
-  for (const key of kindOptions) if (values.has(key) && !kind) throw invalid(`--${key} requires --kind github or google.`,
-    `Add ${googleOnly.includes(key) ? '--kind google' : githubOnly.includes(key) ? '--kind github' : '--kind github or --kind google'} for --${key}, or remove --${key}.`);
-  for (const key of googleOnly) {
-    if (values.has(key) && kind !== 'google') throw invalid(`--${key} requires --kind google.`, `--${key} configures a Google source: use --kind google, or remove --${key} from this ${kind} source.`);
-  }
-  for (const key of githubOnly) {
-    if (values.has(key) && kind !== 'github') throw invalid(`--${key} requires --kind github.`, `--${key} configures a GitHub source: use --kind github, or remove --${key} from this ${kind} source.`);
+    `Give exactly one of --path (a local directory), --url (an https Git remote) or --kind (${CONNECTOR_SOURCE_KINDS.join(', ')}).`);
+  // The kinds each kind-specific option applies to.
+  const optionKinds: Record<string, readonly string[]> = {
+    ...Object.fromEntries(['account', 'access', 'token-command', 'gbrainio-command', 'private-senders-file', 'services', 'future-days', 'loops-exclude-labels', 'calendar-id',
+      'ingest-tiers', 'no-ingest-tiers'].map(key => [key, ['google']])),
+    'contacts-dir': ['google', 'apple-contacts'],
+    ...Object.fromEntries(['helper-host', 'helper-port', 'proxy', 'token-file'].map(key => [key, ['apple-contacts']])),
+    ...Object.fromEntries(['scope', 'repos', 'app-id', 'app-pem', 'app-install'].map(key => [key, ['github']])),
+    ...Object.fromEntries(['provider', 'transcript'].map(key => [key, ['meetings']])),
+    'lookback-days': ['meetings', 'slack', 'imessage'],
+    'sync-interval-min': ['meetings', 'slack', 'imessage', 'apple-contacts', 'published-works'],
+    record: ['meetings', 'slack', 'apple-contacts', 'published-works'],
+    ...Object.fromEntries(['owner-slug', 'youtube-channel', 'youtube-playlist', 'podcast-feed', 'blog-feed', 'ownership', 'role', 'match-host', 'subtype', 'link-sources', 'confirm-owner'].map(key => [key, ['published-works']])),
+    visibility: ['meetings', 'slack'],
+    ...Object.fromEntries(['channels', 'max-requests', 'skip'].map(key => [key, ['slack']])),
+    timezone: ['slack', 'imessage'],
+    'history-days': ['google', 'meetings', 'slack', 'imessage'],
+    // An apple-contacts token is read only from its 0600 --token-file, never from the environment.
+    'token-env': CONNECTOR_SOURCE_KINDS.filter(k => k !== 'apple-contacts'),
+    // An imessage source is always database-recorded: its message text never reaches a directory.
+    dir: CONNECTOR_SOURCE_KINDS.filter(k => k !== 'imessage'),
+  };
+  for (const [key, kinds] of Object.entries(optionKinds)) {
+    if (!values.has(key) && !flags.has(key)) continue;
+    if (!kind) throw invalid(`--${key} requires --kind ${kinds.join(' or ')}.`, `Add --kind ${kinds.join(' or --kind ')} for --${key}, or remove --${key}.`);
+    if (!kinds.includes(kind)) throw invalid(`--${key} requires --kind ${kinds.join(' or ')}.`,
+      `--${key} configures a ${kinds.join(' or ')} source: use --kind ${kinds.join(' or --kind ')}, or remove --${key} from this ${kind} source.`);
   }
   const number = (key: string, fallback?: number): number | undefined => {
     if (!values.has(key)) return fallback;
@@ -144,18 +178,25 @@ export function parseSourceLifecycleArgs(args: string[], generatedId = randomUUI
   }
   if (kind === 'google') {
     const account = values.get('account')?.trim().toLowerCase();
-    const services = (values.get('services') ?? 'gmail,calendar,contacts').split(',').map(value => value.trim().toLowerCase()).filter(Boolean);
     const access = values.get('access') ?? 'vault';
+    const services = (values.get('services') ?? (access === 'gbrainio' ? 'gmail' : 'gmail,calendar,contacts')).split(',').map(value => value.trim().toLowerCase()).filter(Boolean);
     if (!account || !services.length || services.some(service => !(ALL_GOOGLE_SERVICES as readonly string[]).includes(service))) throw invalid('Google requires --account and valid --services.',
       `Pass --account with the Google account email and --services as a comma-separated subset of ${ALL_GOOGLE_SERVICES.join(',')}.`);
-    if (!['vault', 'command', 'env'].includes(access) || access === 'command' && !values.has('token-command')
-      || access === 'env' && !values.has('token-env') || access === 'vault' && (values.has('token-command') || values.has('token-env'))) {
-      throw invalid('Google access must be vault, command with --token-command, or env with --token-env.',
-        'Use --access vault (the default, with no token flags), --access command with --token-command, or --access env with --token-env.');
+    if (!['vault', 'command', 'env', 'gbrainio'].includes(access) || access === 'command' && !values.has('token-command')
+      || access === 'env' && !values.has('token-env') || (access === 'vault' || access === 'gbrainio') && (values.has('token-command') || values.has('token-env'))
+      || access !== 'gbrainio' && values.has('gbrainio-command')) {
+      throw invalid('Google access must be vault, command with --token-command, env with --token-env, or gbrainio.',
+        'Use --access vault (the default, with no token flags), --access command with --token-command, --access env with --token-env, or --access gbrainio (optionally with --gbrainio-command).');
     }
+    if (access === 'gbrainio' && services.some(service => service !== 'gmail')) throw invalid('--access gbrainio reads Gmail only.',
+      'Pass --services gmail, or leave --services out, for a source that reads mail through gbrain.io.');
+    if (values.has('private-senders-file') && !values.get('private-senders-file')?.trim()) throw invalid('--private-senders-file needs a path.',
+      'Pass --private-senders-file with the path of a file holding one address or @domain per line.');
     const futureDays = number('future-days');
     if (futureDays !== undefined && futureDays > CALENDAR_FUTURE_DAYS_MAX) throw invalid(`--future-days must be at most ${CALENDAR_FUTURE_DAYS_MAX}.`,
       `Pass --future-days between 1 and ${CALENDAR_FUTURE_DAYS_MAX} (days ahead the calendar sweep covers; default ${CALENDAR_HORIZON_DAYS}).`);
+    if (flags.has('ingest-tiers') && flags.has('no-ingest-tiers')) throw invalid('--ingest-tiers and --no-ingest-tiers conflict.',
+      'Pass --ingest-tiers to sort Gmail threads into tiers, or --no-ingest-tiers to import every thread, not both; leave both out for the access mode\'s default.');
     const loopsExcludeLabels = parseExcludeLabelTokens(values.get('loops-exclude-labels'));
     if (values.has('loops-exclude-labels') && loopsExcludeLabels.length === 0) throw invalid('--loops-exclude-labels needs at least one label.',
       'Pass --loops-exclude-labels as a comma-separated list of Gmail label names or ids, e.g. --loops-exclude-labels "Newsletters,Label_7".');
@@ -165,8 +206,116 @@ export function parseSourceLifecycleArgs(args: string[], generatedId = randomUUI
     opts.google = { account, services, historyDays: number('history-days', 90)!, calendarId: values.get('calendar-id') ?? DEFAULT_CALENDAR_ID,
       ...(contactsDir ? { contactsDir } : {}),
       ...(futureDays !== undefined ? { futureDays } : {}), ...(loopsExcludeLabels.length > 0 ? { loopsExcludeLabels } : {}),
-      dir: absolute(values.get('dir') ?? defaultCloneDir(`${id}-google`)), access: access as 'vault' | 'command' | 'env',
-      tokenCommand: values.get('token-command'), tokenEnv: values.get('token-env') };
+      dir: absolute(values.get('dir') ?? defaultCloneDir(`${id}-google`)), access: access as 'vault' | 'command' | 'env' | 'gbrainio',
+      tokenCommand: values.get('token-command'), tokenEnv: values.get('token-env'),
+      ...(values.has('gbrainio-command') ? { gbrainioCommand: values.get('gbrainio-command')!.trim() } : {}),
+      ...(values.has('private-senders-file') ? { privateSendersFile: absolute(values.get('private-senders-file')!.trim()) } : {}),
+      ...(flags.has('ingest-tiers') || flags.has('no-ingest-tiers') ? { ingestTiers: flags.has('ingest-tiers') } : {}) };
+  }
+  /** The record mode, directory, visibility and schedule flags the API-backed kinds share. */
+  const recordFlags = (pages: string, alwaysPrivate: string) => {
+    const record = values.get('record') ?? 'auto';
+    if (record !== 'auto' && record !== 'git' && record !== 'database') throw invalid('--record must be git or database.',
+      'Pass --record git (pages committed to the Git checkout at --dir) or --record database (the database is the record, no directory); leave it out to choose from --dir.');
+    if (record === 'database' && values.has('dir')) throw invalid('--record database takes no --dir.',
+      'Remove --dir: a database-recorded source keeps no directory. To record pages in Git, pass --record git with --dir inside a Git checkout.');
+    const visibility = values.get('visibility') ?? 'default';
+    if (visibility !== 'default' && visibility !== 'private') throw invalid('--visibility must be private.',
+      `Pass --visibility private to write every ${pages} private, or leave it out (${alwaysPrivate} are private either way).`);
+    const interval = number('sync-interval-min');
+    return { record: record as 'auto' | 'git' | 'database', historyDays: number('history-days'), lookbackDays: number('lookback-days'),
+      ...(interval !== undefined ? { syncIntervalMin: interval } : {}), ...(values.has('token-env') ? { tokenEnv: values.get('token-env') } : {}),
+      ...(values.has('dir') ? { dir: absolute(values.get('dir')!) } : {}), private: visibility === 'private' };
+  };
+  if (kind === 'meetings') {
+    const provider = values.get('provider') ?? 'fireflies';
+    if (!isMeetingProviderName(provider)) throw invalid(`--provider must be one of ${MEETING_PROVIDERS.join(', ')}.`,
+      `Pass --provider ${MEETING_PROVIDERS.join(' or --provider ')}; other meeting providers are not supported yet.`);
+    const transcript = values.get('transcript') ?? 'none';
+    if (transcript !== 'none' && transcript !== 'full') throw invalid('--transcript must be none or full.',
+      'Pass --transcript none (summary, action items and attendees; the default) or --transcript full (also the sentence transcript).');
+    opts.meetings = { provider, transcript, ...recordFlags('meeting page', 'meetings the key owner did not attend') };
+  }
+  if (kind === 'slack') {
+    const channels = normalizeSlackChannels(values.get('channels'));
+    if (!channels.length || channels.some(channel => !SLACK_CHANNEL_ID_RE.test(channel))) throw invalid('--channels needs one or more Slack channel ids.',
+      'Pass --channels as comma-separated channel ids (for example --channels C0123ABCDEF,C0456GHIJKL); a channel id is in the channel\'s details in Slack, below its name. Direct messages are not supported.');
+    const timezone = values.get('timezone') ?? 'UTC';
+    if (!isValidTimeZone(timezone)) throw invalid('--timezone must be an IANA time zone.', 'Pass --timezone as an IANA zone name such as UTC or America/Los_Angeles; a day page starts at midnight there.');
+    const skip = (values.get('skip') ?? '').split(',').map(value => value.trim()).filter(Boolean);
+    if (skip.some(value => !(SLACK_SKIPPABLE as readonly string[]).includes(value))) throw invalid(`--skip takes ${SLACK_SKIPPABLE.join(', ')}.`,
+      `Pass --skip as a comma-separated subset of ${SLACK_SKIPPABLE.join(',')} to leave bot messages or join notices out of the pages.`);
+    const maxRequests = number('max-requests');
+    opts.slack = { channels, ...recordFlags('Slack page', 'pages of private channels'), ...(values.has('timezone') ? { timezone } : {}),
+      ...(maxRequests !== undefined ? { maxRequests } : {}), ...(skip.length ? { skip: skip as SlackSkippable[] } : {}) };
+  }
+  if (kind === 'imessage') {
+    const timezone = values.get('timezone') ?? 'UTC';
+    if (!isValidTimeZone(timezone)) throw invalid('--timezone must be an IANA time zone.', 'Pass --timezone as an IANA zone name such as UTC or America/Los_Angeles; a day page starts at midnight there.');
+    const interval = number('sync-interval-min');
+    opts.imessage = { historyDays: number('history-days'), lookbackDays: number('lookback-days'), ...(values.has('timezone') ? { timezone } : {}),
+      ...(interval !== undefined ? { syncIntervalMin: interval } : {}), ...(values.has('token-env') ? { tokenEnv: values.get('token-env') } : {}) };
+  }
+  if (kind === 'apple-contacts') {
+    const helperHost = parseHelperHost(values.get('helper-host'));
+    if (!helperHost) throw invalid('Apple Contacts requires --helper-host.',
+      'Pass --helper-host with the address the helper listens on as this machine reaches it (a host name or an IP address, no scheme or port), e.g. --helper-host mac-example.');
+    const helperPort = values.has('helper-port') ? parseHelperPort(values.get('helper-port')) : undefined;
+    if (helperPort === null) throw invalid('--helper-port must be a port number.', `Pass --helper-port as a whole number from 1 to 65535 (default ${APPLE_CONTACTS_DEFAULT_PORT}).`);
+    const proxy = values.has('proxy') ? parseSocksProxy(values.get('proxy')) : undefined;
+    if (proxy === null) throw invalid('--proxy must be socks5h://host:port.', 'Pass --proxy as socks5h://<host>:<port> (for example socks5h://127.0.0.1:1055), with no user name or password in it.');
+    const tokenFile = values.get('token-file');
+    if (!tokenFile) throw invalid('Apple Contacts requires --token-file.',
+      'Pass --token-file with the path of the 0600 JSON file {"accessToken":"..."} that holds the helper\'s read:contacts token; the token itself is never passed on the command line.');
+    const contactsDir = values.has('contacts-dir') ? parseAppleContactsDir(values.get('contacts-dir')) : undefined;
+    if (contactsDir === null) throw invalid('--contacts-dir must be a relative directory of lower-case segments, outside people/.',
+      `Pass --contacts-dir as one or more segments of a-z, 0-9, - and _, not people/ or a folder under it (default ${APPLE_CONTACTS_DEFAULT_DIR}).`);
+    const record = values.get('record') ?? 'auto';
+    if (record !== 'auto' && record !== 'git' && record !== 'database') throw invalid('--record must be git or database.',
+      'Pass --record git (pages committed to the Git checkout at --dir) or --record database (the database is the record, no directory); leave it out to choose from --dir.');
+    if (record === 'database' && values.has('dir')) throw invalid('--record database takes no --dir.', 'Remove --dir: a database-recorded source keeps no directory.');
+    const interval = number('sync-interval-min');
+    opts.appleContacts = { helperHost, ...(helperPort !== undefined ? { helperPort } : {}), ...(proxy ? { proxy: proxy.url } : {}), tokenFile: absolute(tokenFile),
+      ...(contactsDir ? { contactsDir } : {}), record: record as 'auto' | 'git' | 'database', ...(values.has('dir') ? { dir: absolute(values.get('dir')!) } : {}),
+      ...(interval !== undefined ? { syncIntervalMin: interval } : {}) };
+  }
+  if (kind === 'published-works') {
+    const record = values.get('record') ?? 'auto';
+    if (record !== 'auto' && record !== 'git' && record !== 'database') throw invalid('--record must be git or database.',
+      'Pass --record git (pages committed to the Git checkout at --dir) or --record database (the database is the record, no directory); leave it out to choose from --dir.');
+    if (record === 'database' && values.has('dir')) throw invalid('--record database takes no --dir.', 'Remove --dir: a database-recorded source keeps no directory.');
+    const ownership = values.get('ownership');
+    if (ownership !== undefined && !isPublishedWorkOwnership(ownership)) throw invalid(`--ownership must be one of ${PUBLISHED_WORK_OWNERSHIPS.join(', ')}.`,
+      `Pass --ownership ${PUBLISHED_WORK_OWNERSHIPS.join(', --ownership ')}.`);
+    const role = values.get('role');
+    if (role !== undefined && !isPublishedWorkRole(role)) throw invalid(`--role must be one of ${PUBLISHED_WORK_ROLES.join(', ')}.`,
+      `Pass --role ${PUBLISHED_WORK_ROLES.join(', --role ')}.`);
+    const subtype = values.get('subtype');
+    if (subtype !== undefined && !isPublishedWorkSubtype(subtype)) throw invalid(`--subtype must be one of ${PUBLISHED_WORK_SUBTYPES.join(', ')}.`,
+      `Pass --subtype ${PUBLISHED_WORK_SUBTYPES.join(', --subtype ')}.`);
+    const linkSources = values.has('link-sources')
+      ? values.get('link-sources')!.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    const interval = number('sync-interval-min');
+    const pw: import('../core/published-works/source-add.ts').AddSourcePublishedWorksOpts = {
+      record: record as 'auto' | 'git' | 'database',
+      ...(values.has('dir') ? { dir: absolute(values.get('dir')!) } : {}),
+      ...(values.has('owner-slug') ? { ownerSlug: values.get('owner-slug')!.trim() } : {}),
+      ...(values.has('token-env') ? { tokenEnv: values.get('token-env')!.trim() } : {}),
+      ...(linkSources && linkSources.length > 0 ? { linkSources } : {}),
+      ...(interval !== undefined ? { syncIntervalMin: interval } : {}),
+      ...(values.has('youtube-channel') ? { youtubeChannel: values.get('youtube-channel')!.trim() } : {}),
+      ...(values.has('youtube-playlist') ? { youtubePlaylist: values.get('youtube-playlist')!.trim() } : {}),
+      ...(values.has('podcast-feed') ? { podcastFeed: values.get('podcast-feed')!.trim() } : {}),
+      ...(values.has('blog-feed') ? { blogFeed: values.get('blog-feed')!.trim() } : {}),
+      ...(ownership ? { ownership } : {}),
+      ...(role ? { role } : {}),
+      ...(values.has('match-host') ? { matchHost: values.get('match-host')!.trim() } : {}),
+      ...(subtype ? { subtype } : {}),
+      ...(flags.has('confirm-owner') ? { confirmOwner: true } : {}),
+    };
+    assertUnambiguousFeedFlags(id, pw);
+    opts.publishedWorks = pw;
   }
   return { operation: 'source_add', params: { options: opts, request_id: requestId, ...(dryRun ? { dry_run: true } : {}) },
     brain: values.get('brain'), legacyOnly: values.has('pat-file'), json: flags.has('json') };

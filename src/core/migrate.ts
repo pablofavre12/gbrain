@@ -1,11 +1,16 @@
 import type { BrainEngine } from './engine.ts';
 import type { Migration } from './schema-migrations/types.ts';
 import { isLockTimeoutError } from './retry-matcher.ts';
-import { resolveSchemaLockTimeoutMs, schemaLockBlockedError, withSchemaLockTimeout } from './postgres-engine/schema-lock-timeout.ts';
+import { resolveSchemaLockTimeoutMs, schemaLockBlockedError } from './postgres-engine/schema-lock-timeout.ts';
+import { SCHEMA_MIGRATION_LOCK_APPLICATION_NAME } from './postgres-engine/init-schema-lock.ts';
+import { assertSchemaMigrationLockHeld, withSchemaMigrationLock } from './schema-migration-lock.ts';
 import { MIGRATIONS } from './schema-migrations/registry.generated.ts';
-import { hasPendingMigrations } from './migrate-pending.ts';
+import { hasPendingMigrations, noteSchemaVersion } from './migrate-pending.ts';
 import { upstreamSchemaVersion, UPSTREAM_SCHEMA_KEY } from './fork-migration-state.ts';
-import { setQuietMigrationNotices } from './schema-migrations/helpers.ts';
+import { assertOwnedTableShapes } from './owned-table-shapes.ts';
+import { runMigrationStatement, setQuietMigrationNotices } from './schema-migrations/helpers.ts';
+import { MIGRATION_PRELUDES, runMigrationPrelude } from './migration-preludes.ts';
+import { clearMigrationTimeout, migrationStatementTimeoutMs, recordMigrationTimeout } from './migration-timeout.ts';
 // runMigrations executes while an initialized engine is live. Keep its helper
 // modules in the static graph rather than importing them from async handlers.
 import {
@@ -13,6 +18,8 @@ import {
   isRetryableConnError,
 } from './retry-matcher.ts';
 import { repairTimelineDedupIndex } from './timeline-dedup-repair.ts';
+import { hardenFailureLine, hardenFunctionSearchPaths } from './function-search-path.ts';
+import { ensureOwnerOnlyMarkTriggersAtRun } from './access/owner-only-marks.ts';
 import { resumePageRevisionBackfill } from './page-state/revision-backfill-schema.ts';
 import { repairPagesUpsertArbiter } from './pages-upsert-arbiter.ts';
 import { repairLinkSourceCheck, LINK_SOURCE_GATE_MIGRATION_VERSION } from './link-source-check-repair.ts';
@@ -32,8 +39,8 @@ export function isMigrationIdempotent(m: Migration): boolean {
 
 /**
  * Migration drift error — verify hook failed and migration is non-idempotent.
- * Caller surfaces the column/table names that diverged and requires
- * `--skip-verify` to force re-run.
+ * Caller surfaces the column/table names that diverged so the operator can
+ * inspect and repair the schema before retrying.
  */
 export class MigrationDriftError extends Error {
   constructor(
@@ -79,6 +86,8 @@ export { MIGRATIONS };
 export const LATEST_VERSION = MIGRATIONS.length > 0
   ? Math.max(...MIGRATIONS.map(m => m.version))
   : 1;
+/** The newest migration runMigrations would apply now, read from the live registry (LATEST_VERSION is fixed at load). */
+export const registeredLatestVersion = (): number => Math.max(1, ...MIGRATIONS.map(m => m.version));
 
 /**
  * Row returned by `getIdleBlockers`. The shape is the public contract
@@ -111,7 +120,8 @@ export async function getIdleBlockers(engine: BrainEngine): Promise<IdleBlocker[
        FROM pg_stat_activity
        WHERE state = 'idle in transaction'
          AND query_start < NOW() - INTERVAL '5 minutes'
-         AND pid != pg_backend_pid()`
+         AND pid != pg_backend_pid()
+         AND application_name IS DISTINCT FROM '${SCHEMA_MIGRATION_LOCK_APPLICATION_NAME}'`
     );
   } catch {
     return [];
@@ -173,6 +183,7 @@ async function runMigrationSQLWithRetry(
           }
         }
       }
+      await runMigrationPrelude(engine, m.version);
       await runMigrationSQL(engine, m, sql);
       return;
     } catch (err: unknown) {
@@ -216,7 +227,7 @@ export async function runMigrationSQL(
       await engine.transaction(async (tx) => {
         if (engine.kind === 'postgres') {
           try {
-            await tx.runMigration(m.version, "SET LOCAL statement_timeout = '600000'");
+            await tx.runMigration(m.version, `SET LOCAL statement_timeout = '${migrationStatementTimeoutMs()}'`);
             // #5227 (W14 P1.6): a real transaction, so SET LOCAL binds the lock wait to this migration only.
             await tx.runMigration(m.version, `SET LOCAL lock_timeout = '${resolveSchemaLockTimeoutMs()}ms'`);
           } catch {
@@ -230,35 +241,7 @@ export async function runMigrationSQL(
       throw error;
     }
   } else {
-    // Postgres + transaction:false → can't use SET LOCAL (needs a txn),
-    // can't use plain SET on the pooled connection (leaks to other
-    // queries). Instead: reserve a dedicated backend, set session-level
-    // statement_timeout on just that connection, run the DDL there.
-    //
-    // On Supabase (both PgBouncer 6543 and direct 5432) a server-level
-    // statement_timeout of ~2 min is enforced. Without this override a
-    // CREATE INDEX CONCURRENTLY on a large table (e.g. 500K pages) hits
-    // the timeout and aborts. SET on the reserved connection cleanly
-    // overrides because the GUC scope is connection-local (session-scope
-    // is fine when nobody else uses the connection).
-    //
-    // The reserved-connection primitive is new in PR #356. See
-    // BrainEngine.withReservedConnection.
-    await engine.withReservedConnection(async (conn) => {
-      try {
-        await conn.executeRaw("SET statement_timeout = '600000'");
-      } catch {
-        // Non-fatal: some managed Postgres may restrict this GUC.
-        // Falling through means the DDL runs with the server default.
-      }
-      // #5227 (W14 P1.6): no transaction here, so the lock bound is session-level on this reserved backend and restored after.
-      // #6543 (A4): the raised statement_timeout is restored too, so the connection does not carry this migration's budget back to the pool.
-      try {
-        await withSchemaLockTimeout({ unsafe: (query: string) => conn.executeRaw(query) }, () => conn.executeRaw(sql), { step: `migration v${m.version}` });
-      } finally {
-        await conn.executeRaw('RESET statement_timeout').catch(() => {});
-      }
-    }, { selfContained: true });
+    await runMigrationStatement(engine, m.version, sql);
   }
 }
 
@@ -389,7 +372,14 @@ export function isDeadlockError(err: unknown): boolean {
   return /40P01|deadlock detected/i.test(msg);
 }
 
+export { withSchemaMigrationLock };
+
+/** GBRA-467: under the schema migration lock (schema-migration-lock.ts); the version is read once it is held. */
 export async function runMigrations(engine: BrainEngine): Promise<{ applied: number; current: number }> {
+  return withSchemaMigrationLock(engine, () => runMigrationsLocked(engine));
+}
+
+async function runMigrationsLocked(engine: BrainEngine): Promise<{ applied: number; current: number }> {
   const currentStr = await engine.getConfig('version');
   if (currentStr != null && !/^\d+$/.test(currentStr)) throw new Error('Invalid schema bookmark');
   const current = Number(currentStr ?? '1');
@@ -400,9 +390,13 @@ export async function runMigrations(engine: BrainEngine): Promise<{ applied: num
   // be skipped on the next iteration.
   const sorted = [...MIGRATIONS].sort((a, b) => a.version - b.version);
 
+  // Fork: migrations <9000 run against `schema.upstream_version`, >=9000 against
+  // `version`; gates keyed on upstream numbers see the upstream cursor.
   const upstreamCurrent = await upstreamSchemaVersion(engine, current);
+  noteSchemaVersion(engine, upstreamCurrent);
   const pending = sorted.filter(m => m.version < 9000 ? m.version > upstreamCurrent : m.version > current);
   let bookmark = current;
+  if (pending.length > 0) await assertOwnedTableShapes(async sql => (await engine.executeRaw(sql))[0]); // #9190: before any repair or migration
 
   // #2038: schema-drift self-heal. A migration renumbered during a master
   // merge (v102 timeline dedup, originally v99) can be recorded-as-applied
@@ -445,7 +439,7 @@ export async function runMigrations(engine: BrainEngine): Promise<{ applied: num
   // provenance write; the version counter can't see it. Refuses loudly on
   // violators. Ledger-gated: below v114 the pending loop replays v114 itself
   // (the repair would rewrite the constraint twice; pre-v11 has no column).
-  if (current >= LINK_SOURCE_GATE_MIGRATION_VERSION) {
+  if (upstreamCurrent >= LINK_SOURCE_GATE_MIGRATION_VERSION) {
     try {
       const l = await repairLinkSourceCheck(engine);
       if (l.repaired) {
@@ -462,7 +456,27 @@ export async function runMigrations(engine: BrainEngine): Promise<{ applied: num
   }
 
   const backfill = () => resumePageRevisionBackfill(engine).catch(e => console.error(`[migrate] page revision backfill paused (#5216): ${e instanceof Error ? e.message : String(e)}`));
+  // #7632: a migration that re-creates a gbrain function from a historical body resets its search_path, a failing
+  // migration can stop the run before v277, and a failed earlier attempt leaves one behind; put pg_temp back on every
+  // run. At head (nothing pending) it still runs, for a function a failed earlier run left (e2e case 9), but does not
+  // name functions another role owns: doctor's function_search_path does, so a non-owner role is not told on every
+  // boot (#7688). Best-effort: doctor names whatever is left.
+  const harden = async (nameLeftovers: boolean): Promise<void> => {
+    try {
+      const left = await hardenFunctionSearchPaths(engine);
+      if (left === null) {
+        process.stderr.write('  search_path: pg_temp put back on gbrain functions, but listing any left without it failed; gbrain doctor (function_search_path) names them\n');
+      } else if (nameLeftovers && left.length > 0) {
+        process.stderr.write(`  search_path: ${left.length} function(s) left without pg_temp on their search_path (${left.join(', ')}): `
+          + 'ALTER FUNCTION needs the owner. Run gbrain doctor for the SQL to run as that role.\n');
+      }
+    } catch (e) {
+      process.stderr.write(hardenFailureLine(e));
+    }
+    await ensureOwnerOnlyMarkTriggersAtRun(engine, nameLeftovers);
+  };
   if (pending.length === 0) {
+    await harden(false);
     await backfill();
     return { applied: 0, current };
   }
@@ -492,6 +506,7 @@ export async function runMigrations(engine: BrainEngine): Promise<{ applied: num
   }
 
   let applied = 0;
+  let lockRefused = false;
   try {
     // Pre-flight: warn about connections that might block DDL
     await checkForBlockingConnections(engine);
@@ -499,29 +514,43 @@ export async function runMigrations(engine: BrainEngine): Promise<{ applied: num
     // Preserve the inferred low-band bookmark before any fork stamp can hide it.
     await engine.setConfig(UPSTREAM_SCHEMA_KEY, String(upstreamCurrent));
     for (const m of pending) {
+      await assertSchemaMigrationLockHeld();
       if (!quietReplay) process.stderr.write(`  [${m.version}] ${m.name}...\n`);
       try {
         await applyOneMigration(engine, m);
         // Update version after both SQL and handler succeed. Inside the same
         // catch so a stamp-write failure is also NAMED in quiet mode.
-        if (m.version < 9000) await engine.setConfig(UPSTREAM_SCHEMA_KEY, String(m.version));
+        if (m.version < 9000) {
+          await engine.setConfig(UPSTREAM_SCHEMA_KEY, String(m.version));
+          noteSchemaVersion(engine, m.version);
+        }
         bookmark = Math.max(bookmark, m.version);
         await engine.setConfig('version', String(bookmark));
       } catch (err) {
         // Quiet fresh-install replay: name the failing migration — without the
         // per-step lines, the error would otherwise be anonymous.
         if (quietReplay) process.stderr.write(`  [${m.version}] ${m.name} failed\n`);
+        // #7108: apply-migrations and doctor read this to name the migration and the step that helps.
+        const timedOut = err instanceof MigrationRetryExhausted ? isStatementTimeoutError(err.lastError) : isStatementTimeoutError(err);
+        if (timedOut) await recordMigrationTimeout(engine, m, MIGRATION_PRELUDES.has(m.version), err instanceof MigrationRetryExhausted ? err.lastBlockers.map(b => b.pid) : []);
         throw err;
       }
 
       if (!quietReplay) process.stderr.write(`  [${m.version}] ✓ ${m.name}\n`);
       applied++;
     }
+  } catch (err) {
+    lockRefused = (err as { code?: unknown }).code === 'schema_lock_blocked' || isLockTimeoutError(err);
+    throw err;
   } finally {
     // Never leak the fresh-install quiet flag into a later in-process run —
     // covers every exit path from here on (incl. the pre-flight probe).
     setQuietMigrationNotices(false);
+    // A run stopped by a lock it could not take would wait a second lock_timeout here before its own error surfaced.
+    if (lockRefused) process.stderr.write('  search_path: not put back on gbrain functions after the lock refusal; the next migration run does it, and gbrain doctor (function_search_path) names what is left\n');
+    else await harden(true);
   }
+  await clearMigrationTimeout(engine);
   await backfill();
   return { applied, current: LATEST_VERSION };
 }
@@ -529,8 +558,8 @@ export async function runMigrations(engine: BrainEngine): Promise<{ applied: num
 /** One migration's full body (SQL + handler + verify), extracted so the
  *  runMigrations loop can name the failing migration in quiet-replay mode. */
 async function applyOneMigration(engine: BrainEngine, m: Migration): Promise<void> {
-    // Pick SQL: engine-specific `sqlFor` wins over engine-agnostic `sql`.
-    const sql = m.sqlFor?.[engine.kind] ?? m.sql;
+    // Pick SQL: engine-specific `sqlFor` wins over `sql`; Rust has no dialect (D18) and its runMigration refuses raw_sql.
+    const sql = (m.sqlFor as Partial<Record<string, string>> | undefined)?.[engine.kind] ?? m.sql;
 
     if (sql) {
       try {
@@ -553,13 +582,14 @@ async function applyOneMigration(engine: BrainEngine, m: Migration): Promise<voi
             console.error('');
           } else {
             console.error('');
-            console.error('   Cause: another connection holds a lock on the target table, or the');
-            console.error('   server statement_timeout (~2 min on Supabase) is too short for this DDL.');
+            console.error(`   Cause: no idle-in-transaction session was open, and a lock wait stops at the lock timeout, so its own work`);
+            console.error(`   outlasted its ${Math.round(migrationStatementTimeoutMs() / 60_000)}-minute statement budget on this brain; every attempt rolled back.`);
+            console.error('   A plain rerun with this release repeats the failure (#7108).');
             console.error('');
             console.error('   Fix:');
-            console.error('     1. gbrain doctor --locks    # find idle-in-transaction blockers');
-            console.error('     2. Terminate blocker(s) shown by step 1 via pg_terminate_backend(<pid>)');
-            console.error('     3. gbrain apply-migrations --yes  # re-run from the version that failed');
+            console.error('     1. gbrain doctor --locks    # confirm no session holds a lock on the table');
+            console.error('     2. If a newer release exists: gbrain upgrade, then gbrain apply-migrations --yes');
+            console.error("     3. Otherwise, with the user's agreement: gbrain apply-migrations --yes --statement-timeout 120, and report it");
             console.error('');
           }
           console.error('   Verify:');
@@ -578,7 +608,7 @@ async function applyOneMigration(engine: BrainEngine, m: Migration): Promise<voi
     // v0.30.1 (D6): post-condition probe. If a verify hook is declared, run
     // it before bumping config.version. When verify returns false, check
     // idempotent — if true, log + retry the same migration once; if false,
-    // throw MigrationDriftError so operator runs --skip-verify deliberately.
+    // throw MigrationDriftError so the operator repairs the drift before retry.
     if (m.verify) {
       const verifyOk = await m.verify(engine).catch(() => false);
       if (!verifyOk) {
@@ -593,7 +623,7 @@ async function applyOneMigration(engine: BrainEngine, m: Migration): Promise<voi
           throw new MigrationDriftError(
             m.version,
             m.name,
-            `Schema does not match expected post-condition. Run with --skip-verify to force.`,
+            `Schema does not match expected post-condition. Run gbrain doctor --json and repair the drifted schema before retrying.`,
           );
         }
       }

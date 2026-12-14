@@ -41,8 +41,10 @@ export async function assertRetainedEmbeddingRebuildability(tx: BrainEngine, dim
       const state: Pick<MigrationState, 'from_model' | 'from_dims' | 'companion_vectors_invalidated'> =
         prior.state?.to_model === model && prior.state.to_dims === dimensions ? prior.state
           : { from_model: plan?.from_model ?? storedModel ?? 'unrecorded', from_dims: plan?.from_dims ?? width ?? 0 };
+      // #8533/#10231: a label without its provider names the same model at the same width, so a label-only repair keeps companion vectors.
+      const sameModel = (label: string | null | undefined) => label === model || (!!label && !label.includes(':') && label === model.slice(model.indexOf(':') + 1));
       clearCompanions = !state.companion_vectors_invalidated
-        && (state.from_model !== model || state.from_dims !== dimensions || storedModel !== model);
+        && (!sameModel(state.from_model) || state.from_dims !== dimensions || !sameModel(storedModel));
     }
     const factColumns = await tx.executeRaw<{ type: string }>(`SELECT format_type(atttypid,atttypmod) AS type
       FROM pg_attribute WHERE attrelid='facts'::regclass AND attname='embedding' AND attnum>0 AND NOT attisdropped`);
@@ -82,8 +84,12 @@ export async function assertRetainedEmbeddingRebuildability(tx: BrainEngine, dim
     counts = row;
     if (model !== undefined) archivedWork = await countArchivedEmbeddingWork(tx,
       { signature: `${model}:${dimensions}`, includeNullSignature: true, includeUnsealed: true }, activeExists ? active : null);
-  } catch {
-    throw new Error('retained_vector_check_failed: Cannot determine whether retained vectors can be rebuilt; migration mutations refused. Inspect the selected brain and database/schema access before retrying.');
+  } catch (error) {
+    // #6587: a deadlock is retryable by the caller (withMigrationLeaseTransaction); keep it recognizable.
+    if (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === '40P01') throw error;
+    // The message stays content-free (a data error can quote stored text); the SQLSTATE names the class.
+    const code = typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : null;
+    throw new Error(`retained_vector_check_failed: Cannot determine whether retained vectors can be rebuilt; migration mutations refused.${code ? ` Database error SQLSTATE ${code}.` : ''} Inspect the selected brain and database/schema access before retrying.`, { cause: error });
   }
   if (counts.pages + counts.facts + counts.takes + archivedWork > 0) {
     throw new Error(`retained_vectors_blocked: ${counts.pages} page chunk(s), ${counts.facts} fact(s), ${counts.takes} take(s) cannot be rebuilt by this migration; ${archivedWork} archived page(s) have blocked embedding work. No invalidation is permitted. Inspect the blockers: archived sources require deliberate gbrain sources restore <id>; embed_skip, importer-only media, and deleted pages require an explicit retention/recovery decision. No source or page is restored automatically. See docs/guides/embedding-migration.md#recovery.`);

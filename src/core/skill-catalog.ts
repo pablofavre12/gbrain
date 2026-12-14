@@ -36,9 +36,10 @@
  * apply. One server host = one skills dir = one catalog for all callers.
  */
 
-import { existsSync, readFileSync, realpathSync, statSync } from 'fs';
-import { basename, join, relative, resolve } from 'path';
-import { FAILSAFE_SCHEMA, load } from 'js-yaml';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'fs';
+import { basename, dirname, join, relative, resolve } from 'path';
+import { FAILSAFE_SCHEMA } from 'js-yaml';
+import { loadBoundedYaml as load } from './data-frontmatter.ts';
 import {
   autoDetectSkillsDir,
   autoDetectSkillsDirReadOnly,
@@ -47,8 +48,12 @@ import {
   type SkillsDirSource,
 } from './repo-root.ts';
 import { loadOrDeriveManifest, type ManifestEntry } from './skill-manifest.ts';
+import { relativeEscapesRoot } from './path-confine.ts';
 import { loadSkillTriggerIndex, FRONTMATTER_SECTION } from './skill-trigger-index.ts';
 import { parseSkillFrontmatter } from './skill-frontmatter.ts';
+import { oneLineDescription } from './skill-description.ts';
+import { findBundledSkill, bundledSkillAsset } from './skills/bundled.ts';
+import { splitWords } from './skills/resolver/tokenize.ts';
 import { operationScopesAllowed } from './scope.ts';
 import { currentVerifiedLocalWriter } from './persistence/identity.ts';
 import { disabledOpsForPublishGates } from '../mcp/publish-gates.ts';
@@ -131,6 +136,7 @@ export interface GetSkillResult {
     tools?: string[];
     writes_pages?: boolean;
     mutating?: boolean;
+    hardening_docs?: string[];
   };
   body: string;
   usable_tools: string[];
@@ -284,7 +290,7 @@ export function confineManifestPath(skillsDir: string, entry: ManifestEntry): st
     throw new OperationError('page_not_found', `Skill file not found: ${entry.name}`, `The skills manifest lists ${entry.name} but its SKILL.md is missing on the brain host. Call list_skills for the skills that are available; the host's operator restores the file or regenerates the manifest.`);
   }
   const rel = relative(realRoot, realCandidate);
-  if (rel.startsWith('..') || resolve(realRoot, rel) !== realCandidate) {
+  if (relativeEscapesRoot(rel) || resolve(realRoot, rel) !== realCandidate) { // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- rel comes from relative() of two realpaths; resolve only re-joins it to confirm containment, no file is opened here
     throw new OperationError('invalid_params', `Skill path escapes skills dir: ${entry.name}`,
       `The manifest entry for ${entry.name} points outside the skills directory, so it is refused. Pick another skill from list_skills; the brain host's operator fixes the manifest.`);
   }
@@ -377,72 +383,13 @@ function resolveSkillTools(
 // Frontmatter projection + description
 // ---------------------------------------------------------------------------
 
-/**
- * Parse a `description:` from raw frontmatter (best-effort).
- *
- * #1711: handles YAML block scalars. `description: |` (literal) and
- * `description: >` (folded), with optional chomping/indent indicators
- * (`|-`, `>+`, `|2`), are parsed by reading the following indented lines and
- * folding them into a single line for the one-line catalog. Pre-fix the regex
- * captured the bare `|`/`>` indicator as the description, so block-scalar skills
- * showed a literal "|" in the catalog instead of their text.
- */
-function parseDescriptionField(raw: string): string | undefined {
-  const lines = raw.split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(/^description:[ \t]*(.*)$/);
-    if (!m) continue;
-    const inline = m[1].trim();
-
-    // Block scalar indicator (`|`, `>`, with optional chomp `+`/`-` and indent digit).
-    if (/^[|>][+-]?\d*$/.test(inline)) {
-      const block: string[] = [];
-      let baseIndent: number | null = null;
-      for (let j = i + 1; j < lines.length; j++) {
-        const line = lines[j];
-        if (line.trim().length === 0) { block.push(''); continue; }
-        const indent = line.length - line.trimStart().length;
-        if (baseIndent === null) {
-          if (indent === 0) break;   // no indented continuation
-          baseIndent = indent;
-        }
-        if (indent < baseIndent) break;  // dedent ends the block
-        block.push(line.slice(baseIndent));
-      }
-      // Catalog descriptions are one line; collapse literal/folded whitespace.
-      const folded = block.join(' ').replace(/\s+/g, ' ').trim();
-      return folded.length > 0 ? folded : undefined;
-    }
-
-    // Inline scalar: strip a matching pair of surrounding quotes.
-    const unq = inline.replace(/^(['"])([\s\S]*)\1$/, '$2').trim();
-    return unq.length > 0 ? unq : undefined;
-  }
-  return undefined;
-}
-
 /** Strip the leading `---\n...\n---` fence; return the prose body. */
 function stripFrontmatterFence(content: string): string {
   const m = content.match(/^---\n[\s\S]*?\n---\n?/);
   return m ? content.slice(m[0].length) : content;
 }
 
-/** First non-empty, non-heading prose line of the body (description fallback). */
-function firstProseLine(body: string): string {
-  for (const line of body.split('\n')) {
-    const t = line.trim();
-    if (t.length === 0) continue;
-    if (t.startsWith('#')) continue;
-    if (t.startsWith('<!--')) continue;
-    return t.replace(/^[*_>`-]+\s*/, '').trim();
-  }
-  return '';
-}
-
-/** description = frontmatter `description:` or first prose line, else ''. */
-export function oneLineDescription(raw: string, body: string): string {
-  return parseDescriptionField(raw) ?? firstProseLine(body);
-}
+export { oneLineDescription };
 
 // ---------------------------------------------------------------------------
 // Catalog assembly
@@ -487,7 +434,7 @@ const QUERY_RESULT_LIMIT_MAX = 100;
 
 /** Lowercased word tokens; hyphens and punctuation split, so `meeting-prep` is `meeting` + `prep`. */
 function queryTokens(text: string): string[] {
-  return text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(t => t.length >= 2 && !QUERY_STOPWORDS.has(t));
+  return splitWords(text).filter(t => t.length >= 2 && !QUERY_STOPWORDS.has(t));
 }
 
 /**
@@ -600,32 +547,172 @@ export function buildSkillCatalog(
   };
 }
 
+export function formatHardeningDocSection(doc: string, docContent: string): string {
+  return `\n\n---\n\n## Authoritative Hardening Doc: ${doc}\n\n_(Loaded from frontmatter \`hardening_docs\`; supersedes any conflicting summary lines in SKILL.md above.)_\n\n${docContent.trimEnd()}`;
+}
+
+export function isSafeHardeningDocRelPath(doc: string): boolean {
+  return Boolean(doc && !doc.startsWith('/') && !doc.includes('\\') && !doc.includes('\0') && !doc.split('/').includes('..') && doc.endsWith('.md'));
+}
+
+export function loadConfinedHardeningDocs(
+  ctx: OperationContext,
+  name: string,
+  skillMdPath: string,
+  docs: readonly string[] | undefined,
+  remainingBytes: number,
+  capBytes: number,
+): { safeDocs: string[]; appendedBody: string } {
+  if (!docs?.length) return { safeDocs: [], appendedBody: '' };
+  let realSkillDir: string;
+  try {
+    realSkillDir = realpathSync(dirname(skillMdPath));
+  } catch {
+    throw new OperationError(
+      'catalog_unavailable',
+      `Skill ${name} declares required hardening_docs, but its skill directory could not be resolved.`,
+      'Repair the skill installation so all declared hardening_docs exist inside the skill directory.',
+    );
+  }
+  const isRemote = ctx.remote !== false;
+  const bundled = isRemote ? findBundledSkill(name, 'owner') : undefined;
+  const safeDocs: string[] = [];
+  const sections: string[] = [];
+  let budget = Math.max(0, remainingBytes);
+  for (const rawDoc of docs) {
+    const doc = rawDoc.trim();
+    if (!isSafeHardeningDocRelPath(doc)) {
+      throw new OperationError(
+        'catalog_unavailable',
+        `Skill ${name} declares an invalid hardening_doc path (${JSON.stringify(rawDoc)}); refusing to serve unoverridden SKILL.md.`,
+        'Fix the skill frontmatter so hardening_docs lists relative .md filenames inside the skill folder.',
+      );
+    }
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- doc passed isSafeHardeningDocRelPath and candidate is confined via realpathSync + relativeEscapesRoot below before any openSync
+    const candidate = join(realSkillDir, doc);
+    let realDoc: string;
+    try {
+      realDoc = realpathSync(candidate);
+    } catch {
+      throw new OperationError(
+        'catalog_unavailable',
+        `Skill ${name} requires hardening_doc ${doc}, which is missing; refusing to serve conflicting SKILL.md without its override.`,
+        'Restore the missing hardening_docs file in the skill directory before serving this skill.',
+      );
+    }
+    const rel = relative(realSkillDir, realDoc);
+    if (relativeEscapesRoot(rel) || resolve(realSkillDir, rel) !== realDoc) { // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- rel comes from relative() of two realpaths; resolve only confirms containment
+      throw new OperationError(
+        'catalog_unavailable',
+        `Skill ${name} hardening_doc ${doc} resolves outside the skill folder; refusing to serve.`,
+        'Replace symlinked or out-of-folder hardening_docs with a regular file inside the skill directory.',
+      );
+    }
+    const verifiedBundled = isRemote ? (bundled ? bundledSkillAsset(bundled, `${name}/${doc}`) : undefined) : undefined;
+    if (isRemote && verifiedBundled === undefined) {
+      // Reject unapproved remote asset names before any file I/O.
+      throw new OperationError(
+        'permission_denied',
+        `Skill ${name} requires hardening_doc ${doc}, which is not an approved public bundled asset under the legacy SKILL.md-only publication grant.`,
+        'Publish the skill and its hardening_docs explicitly through shared-skills (schema_version 2) or read the skill locally.',
+      );
+    }
+    const headerBytes = Buffer.byteLength(formatHardeningDocSection(doc, ''), 'utf8');
+    const maxDocBytes = budget - headerBytes;
+    const fd = openSync(realDoc, 'r');
+    let docContent: string;
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        throw new OperationError(
+          'catalog_unavailable',
+          `Skill ${name} hardening_doc ${doc} is not a regular file; refusing to serve.`,
+          'Ensure every declared hardening_doc is a regular markdown file inside the skill directory.',
+        );
+      }
+      if (maxDocBytes < 0 || st.size > maxDocBytes) {
+        throw new OperationError(
+          'payload_too_large',
+          `Skill ${name} with required hardening_docs exceeds the ${capBytes}-byte cap.`,
+          'Raise GBRAIN_MAX_SKILL_MD_BYTES if this is a legitimately large skill.',
+        );
+      }
+      // Bounded read (maxDocBytes + 1) prevents unbounded RAM allocation even if file grows concurrently.
+      const limit = maxDocBytes + 1;
+      const chunks: Buffer[] = [];
+      let totalRead = 0;
+      const chunkSize = Math.min(65536, limit);
+      while (totalRead < limit) {
+        const buf = Buffer.allocUnsafe(Math.min(chunkSize, limit - totalRead));
+        const n = readSync(fd, buf, 0, buf.length, null);
+        if (n <= 0) break;
+        chunks.push(buf.subarray(0, n));
+        totalRead += n;
+      }
+      if (totalRead > maxDocBytes) {
+        throw new OperationError(
+          'payload_too_large',
+          `Skill ${name} with required hardening_docs exceeds the ${capBytes}-byte cap.`,
+          'Raise GBRAIN_MAX_SKILL_MD_BYTES if this is a legitimately large skill.',
+        );
+      }
+      docContent = Buffer.concat(chunks, totalRead).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+    if (isRemote && verifiedBundled !== docContent) {
+      throw new OperationError(
+        'permission_denied',
+        `Skill ${name} hardening_doc ${doc} on disk differs from the verified public bundled copy under the legacy SKILL.md-only publication grant.`,
+        'Sync installed skills with the running binary (e.g. gbrain setup) or publish explicitly through shared-skills (schema_version 2).',
+      );
+    }
+    const rendered = formatHardeningDocSection(doc, docContent);
+    const total = Buffer.byteLength(rendered, 'utf8');
+    if (total > budget) {
+      throw new OperationError(
+        'payload_too_large',
+        `Skill ${name} with required hardening_docs exceeds the ${capBytes}-byte cap.`,
+        'Raise GBRAIN_MAX_SKILL_MD_BYTES if this is a legitimately large skill.',
+      );
+    }
+    safeDocs.push(doc);
+    sections.push(rendered);
+    budget -= total;
+  }
+  return { safeDocs, appendedBody: sections.join('') };
+}
+
 /** Fetch one skill's full instructions (prose only, size-capped, sanitized). */
 export function getSkillDetail(
   ctx: OperationContext,
   skillsDir: string,
   name: string,
-  opts: { gateDisabled?: ReadonlySet<string> } = {},
+  opts: { gateDisabled?: ReadonlySet<string>; maxBytes?: number } = {},
 ): GetSkillResult {
+  const capBytes = opts.maxBytes ?? MAX_SKILL_MD_BYTES;
   const path = resolveSkillMdPath(skillsDir, name);
 
   const size = statSync(path).size;
-  if (size > MAX_SKILL_MD_BYTES) {
+  if (size > capBytes) {
     throw new OperationError(
       'payload_too_large',
-      `Skill ${name} is ${size} bytes (cap ${MAX_SKILL_MD_BYTES}).`,
+      `Skill ${name} is ${size} bytes (cap ${capBytes}).`,
       'Raise GBRAIN_MAX_SKILL_MD_BYTES if this is a legitimately large skill.',
     );
   }
   const content = readFileSync(path, 'utf-8');
-  if (Buffer.byteLength(content, 'utf8') > MAX_SKILL_MD_BYTES) {
+  const contentBytes = Buffer.byteLength(content, 'utf8');
+  if (contentBytes > capBytes) {
     throw new OperationError('payload_too_large', `Skill ${name} exceeds the size cap.`,
-      `Skill ${name} is over ${MAX_SKILL_MD_BYTES} bytes, so it is not served. The brain host's operator can raise GBRAIN_MAX_SKILL_MD_BYTES if it is legitimately large.`);
+      `Skill ${name} is over ${capBytes} bytes, so it is not served. The brain host's operator can raise GBRAIN_MAX_SKILL_MD_BYTES if it is legitimately large.`);
   }
 
   const parsed = parseSkillFrontmatter(content);
   const raw = parsed?.raw ?? '';
-  const body = stripFrontmatterFence(content);
+  const baseBody = stripFrontmatterFence(content);
+  const { safeDocs, appendedBody } = loadConfinedHardeningDocs(ctx, name, path, parsed?.hardening_docs, capBytes - contentBytes, capBytes);
+  const body = appendedBody ? baseBody.trimEnd() + appendedBody : baseBody;
   const { usable_tools, unavailable_tools } = resolveSkillTools(parsed, ctx, opts.gateDisabled);
   const mutating = parsed?.mutating ?? false;
 
@@ -634,11 +721,12 @@ export function getSkillDetail(
     name,
     frontmatter: {
       name: parsed?.name,
-      description: oneLineDescription(raw, body) || undefined,
+      description: oneLineDescription(raw, baseBody) || undefined,
       triggers: parsed?.triggers,
       tools: parsed?.tools,
       writes_pages: parsed?.writes_pages,
       mutating: parsed?.mutating,
+      ...(safeDocs.length ? { hardening_docs: safeDocs } : {}),
     },
     body,
     usable_tools,

@@ -28,6 +28,12 @@
 # removes the whole class for anyone working here.
 *.md text eol=lf
 
+# Ratchet baselines (scripts/*.tsv) get the pin too: their parsers split rows
+# on LF, so under a CRLF checkout every row's last field ends in "\r", no
+# baseline row matches, and verify reports every grandfathered entry as a new
+# violation on a clean checkout.
+*.tsv text eol=lf
+
 # Native source hashes and prebuilds must survive Windows checkout unchanged.
 native/locks/** text eol=lf
 native/locks/prebuilds/*.node binary
@@ -38,3 +44,7 @@ scripts/native/** text eol=lf
 # Generated schema-migration registry: regenerate (bun run build:schema-migrations),
 # never hand-merge; collapsed in GitHub diffs.
 src/core/schema-migrations/registry.generated.ts linguist-generated=true
+
+# Slim standalone OpenClaw context-engine bundle: regenerate (bun run build:openclaw-plugin),
+# never auto-merge minified identifiers across concurrent branches.
+plugins/gbrain-context-engine/index.js -merge linguist-generated=true

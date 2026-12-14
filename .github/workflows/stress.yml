@@ -39,7 +39,7 @@ permissions:
 jobs:
   plan:
     name: Stress plan
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       run: ${{ steps.plan.outputs.run }}
@@ -47,12 +47,21 @@ jobs:
     steps:
       # Full history: the gate diffs against the merge base, the race hunt
       # reads which helpers changed on master since the last night.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 6
+        continue-on-error: true
+        with:
+          fetch-depth: 0
+      - name: Check out again after a stalled first attempt
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 6
         with:
           fetch-depth: 0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
-          bun-version: 1.4.3
+          bun-version: 1.4.4
       - name: Install dependencies (bounded, retried once)
         timeout-minutes: 8
         run: bun scripts/ci-bun-install.ts --frozen-lockfile --ignore-scripts
@@ -60,9 +69,60 @@ jobs:
       # path and ref before use. Named exception (docs/TESTING.md#event-parity):
       # the gate plans work only for pull_request, merge_group and a stress
       # dispatch; push and nightly runs execute every file in the full suite.
+      - name: Restore stress iteration weights
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: |
+            .context/shard-weights/stress-iteration-weights.json
+            .context/shard-weights/stress-iteration-weights.history.json
+            .context/shard-weights/stress-iteration-weights.metadata.json
+          key: ${{ format('shard-weights-v1-stress-{0}', github.sha) }}
+          restore-keys: |
+            shard-weights-v1-stress-
+      - name: Restore unit shard weights
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: |
+            .context/shard-weights/test-weights.json
+            .context/shard-weights/test-weights.history.json
+            .context/shard-weights/test-weights.metadata.json
+          key: ${{ format('shard-weights-v1-unit-{0}', github.sha) }}
+          restore-keys: |
+            shard-weights-v1-unit-
+      - name: Restore serial shard weights
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: |
+            .context/shard-weights/serial-weights.json
+            .context/shard-weights/serial-weights.history.json
+            .context/shard-weights/serial-weights.metadata.json
+          key: ${{ format('shard-weights-v1-serial-{0}', github.sha) }}
+          restore-keys: |
+            shard-weights-v1-serial-
+      - name: Restore E2E shard weights
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: |
+            .context/shard-weights/e2e-weights.json
+            .context/shard-weights/e2e-weights.history.json
+            .context/shard-weights/e2e-weights.metadata.json
+          key: ${{ format('shard-weights-v1-e2e-{0}', github.sha) }}
+          restore-keys: |
+            shard-weights-v1-e2e-
+      - name: Restore pg-arms shard weights
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: |
+            .context/shard-weights/postgres-arm-weights.json
+            .context/shard-weights/postgres-arm-weights.history.json
+            .context/shard-weights/postgres-arm-weights.metadata.json
+          key: ${{ format('shard-weights-v1-pg-arms-{0}', github.sha) }}
+          restore-keys: |
+            shard-weights-v1-pg-arms-
       - name: Plan
         id: plan
         env:
+          GBRAIN_SHARD_WEIGHTS_DIR: .context/shard-weights
           MODE: ${{ inputs.mode }}
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
@@ -83,8 +143,9 @@ jobs:
     name: ${{ inputs.mode == 'gate' && 'Stress shard' || 'Race hunt shard' }} ${{ matrix.shard }}
     needs: plan
     if: needs.plan.outputs.run == 'true'
-    runs-on: ubicloud-standard-4-ubuntu-2404
-    # Gate shards are planned under 25 minutes and race-hunt shards under 55;
+    runs-on: ubuntu-24.04
+    # Gate shards are planned under 12 minutes (25 when a 12-minute plan would pass
+    # GitHub's 256-job matrix limit) and race-hunt shards under 55;
     # the margin covers checkout, install and the snapshot build.
     timeout-minutes: ${{ fromJSON(inputs.mode == 'gate' && '35' || '65') }}
     strategy:
@@ -95,7 +156,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_USER: gbrain_test
           POSTGRES_PASSWORD: gbrain_test
@@ -105,10 +166,17 @@ jobs:
           --health-cmd "pg_isready -U gbrain_test -d gbrain_test"
           --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
+        continue-on-error: true
+      - name: Check out again after a stalled first attempt
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
-          bun-version: 1.4.3
+          bun-version: 1.4.4
       - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
         with:
           path: ~/.bun/install/cache
@@ -119,10 +187,16 @@ jobs:
           path: |
             test/fixtures/pglite-snapshot.tar
             test/fixtures/pglite-snapshot.version
-          key: pglite-snapshot-${{ runner.os }}-${{ hashFiles('src/core/*.ts', 'src/core/audit/redact-connection-info.ts', 'src/core/engine-sql/bootstrap.ts', 'src/core/eligibility/sql.ts', 'src/core/engine-sql/fragment.ts', 'src/core/search/read-policy-sql.ts', 'src/core/schema-migrations/**', 'src/core/ai/defaults.ts', 'src/core/company-brain/receipt-schema.ts', 'src/core/entities/resolve.ts', 'src/core/facts/withdrawal-schema.ts', 'src/core/facts/relink-schema.ts', 'src/core/google/*.ts', 'src/core/grants/*.ts', 'src/core/minions/tools/brain-allowlist.ts', 'src/core/ops/contract.ts', 'src/core/page-state/*schema.ts', 'src/core/persistence/*.ts', 'src/core/schema-pack/link-inference.ts', 'src/core/schema-pack/redos-guard.ts', 'src/core/search/alias-normalize.ts', 'src/core/search/private-visibility.ts', 'src/core/search/projection-statistics.ts', 'src/core/search/relational-intent.ts', 'src/core/shared-skills/*schema*.ts', 'src/core/ai/decide/schema.ts', 'test/helpers/legacy-embedding-config.ts', 'scripts/build-pglite-snapshot.ts', 'src/core/facts/purge-schema.ts', 'src/core/facts/fts-index.ts', 'src/core/eligibility/generation-schema.ts', 'src/core/trust/schema.ts', 'src/core/trust/tier.ts', 'src/core/trust/allow-rules.ts', 'src/core/write-gate-schema.ts', 'src/core/questions/schema.ts', 'src/core/questions/identity.ts', 'src/core/questions/auto-think-migration.ts', 'src/core/loops/loops-schema.ts', 'src/core/postgres-engine/schema-lock-timeout.ts') }}
+          key: pglite-snapshot-${{ runner.os }}-${{ hashFiles('src/core/**/*.ts', 'test/helpers/legacy-embedding-config.ts', 'scripts/build-pglite-snapshot.ts') }}
       - name: Install dependencies (bounded, retried once)
         timeout-minutes: 8
         run: bun scripts/ci-bun-install.ts --frozen-lockfile
+      - name: Reuse or build addon for addon tests
+        if: matrix.addon == true
+        timeout-minutes: 35
+        env:
+          GBRAIN_TEST_RUST_ADDON_REQUIRED: ${{ contains(matrix.work, 'test/e2e/shadow-en-us-purge-readiness.test.ts') && '1' || '0' }}
+        uses: ./.github/actions/cached-rust-addon
       # Exit 1 means a test failed and the manifest says which; the result job
       # decides. Exit 2 (setup error) or a signal fails the shard, and the
       # result job reports its iterations as missing.
@@ -131,6 +205,7 @@ jobs:
         env:
           GBRAIN_STRESS_ADMIN_URL: postgres://gbrain_test:gbrain_test@127.0.0.1:5432/gbrain_test
           STRESS_WORK: ${{ matrix.work }}
+          GBRAIN_TEST_RUST_ADDON_REQUIRED: ${{ contains(matrix.work, 'test/e2e/shadow-en-us-purge-readiness.test.ts') && '1' || '0' }}
         run: |
           rc=0
           bun run test:stress --postgres --work "$STRESS_WORK" --out "$RUNNER_TEMP/stress" || rc=$?
@@ -149,17 +224,24 @@ jobs:
     name: ${{ inputs.mode == 'gate' && 'stress-changed-tests result' || 'race-hunt result' }}
     needs: [plan, shards]
     if: always()
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
       issues: read
       actions: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
+        continue-on-error: true
+      - name: Check out again after a stalled first attempt
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
-          bun-version: 1.4.3
+          bun-version: 1.4.4
       - name: Install dependencies (bounded, retried once)
         timeout-minutes: 8
         run: bun scripts/ci-bun-install.ts --frozen-lockfile --ignore-scripts
@@ -184,3 +266,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GATE_SINCE: ${{ github.event.pull_request.created_at || github.event.merge_group.head_commit.timestamp }}
         run: bun scripts/stress/gate.ts report --mode "$MODE" --plan "$RUNNER_TEMP/plan/plan.json" --manifests "$RUNNER_TEMP/manifests"
+      # Event parity (docs/TESTING.md#event-parity): master push and nightly
+      # schedule only; updates the rolling stress iteration weight cache from
+      # shard manifests, non-blocking.
+      - name: Restore prior stress iteration weights
+        if: success() && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'schedule')
+        continue-on-error: true
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: |
+            .context/shard-weights/stress-iteration-weights.json
+            .context/shard-weights/stress-iteration-weights.history.json
+            .context/shard-weights/stress-iteration-weights.metadata.json
+          key: ${{ format('shard-weights-v1-stress-{0}', github.sha) }}
+          restore-keys: |
+            shard-weights-v1-stress-
+      - name: Update rolling stress iteration weights
+        id: update-weights
+        if: success() && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'schedule')
+        continue-on-error: true
+        run: bun scripts/ci-shard-weights.ts update --lane stress --from-dir "$RUNNER_TEMP/manifests" --out-dir .context/shard-weights --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --github-output-key stress_updated
+      - name: Save stress iteration weights
+        if: success() && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'schedule') && steps.update-weights.outputs.stress_updated == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: |
+            .context/shard-weights/stress-iteration-weights.json
+            .context/shard-weights/stress-iteration-weights.history.json
+            .context/shard-weights/stress-iteration-weights.metadata.json
+          key: ${{ format('shard-weights-v1-stress-{0}-{1}-{2}-{3}', github.sha, github.run_id, github.run_attempt, inputs.mode) }}

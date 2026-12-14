@@ -5,13 +5,33 @@
  * doctor.ts) and buildChecks / doctorReportRemote consume them.
  */
 import type { BrainEngine } from '../../../core/engine.ts';
+import { existsSync } from 'node:fs';
+import { autopilotOperatorPauseMarkerPath, autopilotPaused, autopilotPauseReason } from '../../../core/autopilot-paths.ts';
 import { resolveEnvNumber } from '../../../core/env-number.ts';
 import type { Check } from '../../doctor.ts';
 import { checkError, doctorVerify } from '../check-fix.ts';
+import { isMissingSchemaObject } from '../../../core/utils.ts';
+import { boundUnknownDetails } from '../bounded-unknown.ts';
 import { queueWorkerAlive, runWaitingJobsFix } from '../../../core/minions/no-worker.ts';
 
 /** Local alias; the shared warn-once memo lives in core so it can't fork per module. */
 const _resolveEnvNumber = resolveEnvNumber;
+
+type RegistryFailure = { errno: string; path: string | null };
+
+/** A remote doctor caller never sees the host's filesystem path to the worker registry. */
+function registryFailureDetails(failure: RegistryFailure, remote: boolean): Record<string, unknown> {
+  return {
+    worker_registry_unreadable: true,
+    worker_registry_errno: failure.errno,
+    ...(remote ? { worker_registry_path_redacted: true } : { worker_registry_path: failure.path }),
+  };
+}
+
+function registryFailureLabel(failure: RegistryFailure, remote: boolean): string {
+  if (remote) return `${failure.errno}; path withheld from remote callers, run \`gbrain doctor\` on the brain host`;
+  return `${failure.errno}${failure.path ? ` at ${failure.path}` : ''}`;
+}
 
 /**
  * v0.41.18.0 batch_retry_health doctor check (codex H-9 thresholds).
@@ -47,113 +67,49 @@ export async function computeQueueHealthCheck(
     waitingDepthThreshold?: number;
     oldWaitingHours?: number;
     readWorkers?: () => Array<{ queue: string }>;
+    remote?: boolean;
   } = {},
 ): Promise<Check> {
   if (engine.kind === 'pglite') return computePgliteQueueHealth(engine, opts.readWorkers);
 
   try {
-    // issue #1801: column is `status`, not `state` (schema.sql:780).
-    const stalledRows: Array<{ id: number; name: string; started_at: string }> =
-      await engine.executeRaw(
-        `SELECT id, name, started_at::text AS started_at
-           FROM minion_jobs
-          WHERE status = 'active'
-            AND started_at IS NOT NULL
-            AND started_at < now() - interval '1 hour'
-          ORDER BY started_at ASC
-          LIMIT 5`,
-      );
-
+    // One typed read for the five statements this check used to run through `executeRaw` (queue-health members,
+    // engine-sql/jobs-health.ts): stalled-forever (issue #1801; #7145: `total` counts every stalled job, not only
+    // the five listed), deep waiting queues, RSS-watchdog kills, prompt_too_long deaths by dream phase and
+    // embed-backfill rows waiting past the no-worker warn window.
     const threshold = opts.waitingDepthThreshold
       ?? _resolveEnvNumber('GBRAIN_QUEUE_WAITING_THRESHOLD', 10);
-    const depthRows: Array<{ name: string; queue: string; depth: number }> =
-      await engine.executeRaw(
-        `SELECT name, queue, count(*)::int AS depth
-           FROM minion_jobs
-          WHERE status = 'waiting'
-          GROUP BY name, queue
-         HAVING count(*) > $1
-          ORDER BY depth DESC
-          LIMIT 5`,
-        [threshold],
-      );
-
-    const rssKillRows: Array<{ cnt: number }> = await engine.executeRaw(
-      `SELECT count(*)::int AS cnt
-         FROM minion_jobs
-        WHERE status IN ('dead', 'failed')
-          AND finished_at > now() - interval '24 hours'
-          AND error_text = 'aborted: watchdog'`,
-    );
-    const rssKillCount = Number(rssKillRows[0]?.cnt ?? 0);
-
-    const promptTooLongRows: Array<{ phase: 'patterns' | 'synthesize' | 'other'; cnt: number }> = await engine.executeRaw(
-      `SELECT CASE WHEN key LIKE 'dream:patterns:%' THEN 'patterns'
-                   WHEN key LIKE 'dream:synth%' THEN 'synthesize'
-                   ELSE 'other' END AS phase,
-              count(*)::int AS cnt
-         FROM (SELECT COALESCE(idempotency_key, data->>'__released_idempotency_key') AS key
-                 FROM minion_jobs
-                WHERE name = 'subagent'
-                  AND status = 'dead'
-                  AND finished_at > now() - interval '24 hours'
-                  AND error_text LIKE 'prompt_too_long:%') dead
-        GROUP BY 1`,
-    );
-    const promptTooLong = Object.fromEntries(promptTooLongRows.map(r => [r.phase, Number(r.cnt)]));
-
     const oldWaitingHours = opts.oldWaitingHours
       ?? _resolveEnvNumber('GBRAIN_QUEUE_NO_WORKER_WARN_HOURS', 1);
-    const oldWaitingRows: Array<{
-      name: string;
-      queue: string;
-      depth: number;
-      oldest_age_seconds: number;
-    }> = await engine.executeRaw(
-      `SELECT name,
-              queue,
-              count(*)::int AS depth,
-              EXTRACT(EPOCH FROM (now() - min(created_at)))::int AS oldest_age_seconds
-         FROM minion_jobs
-        WHERE status = 'waiting'
-          AND name = 'embed-backfill'
-        GROUP BY name, queue
-       HAVING min(created_at) < now() - ($1::text::interval)
-        ORDER BY oldest_age_seconds DESC
-        LIMIT 5`,
-      [`${oldWaitingHours} hours`],
-    );
+    const signals = await engine.readQueueHealthSignals({
+      waitingThreshold: threshold, oldWaitingHours, windowHours: 24, stalledAfterHours: 1,
+    });
+    const stalledRows = signals.stalled;
+    const depthRows = signals.depth;
+    const rssKillCount = signals.rss_kills;
+    const promptTooLong = Object.fromEntries(signals.prompt_too_long.map(r => [r.phase, r.cnt]));
+    const oldWaitingRows = signals.old_embed_backfill;
 
     // Read the live-worker registry unconditionally (was: only when old
     // embed-backfill rows existed) — the structured `details.worker_alive`
-    // below needs it on every run. Cheap: one directory enumeration.
-    const workers = opts.readWorkers
-      ? opts.readWorkers()
-      : (await import('../../../core/minions/worker-registry.ts')).readWorkers();
-    const liveWorkerQueues = new Set(workers.map((w) => w.queue));
+    // below needs it on every run. Cheap: one directory enumeration. An
+    // unreadable registry is unknown liveness (null), never "no worker".
+    const registry = await import('../../../core/minions/worker-registry.ts');
+    let liveWorkerQueues: Set<string> | null = null;
+    let registryFailure: { errno: string; path: string | null } | null = null;
+    try {
+      liveWorkerQueues = new Set((opts.readWorkers ?? registry.readWorkers)().map((w) => w.queue));
+    } catch (e) {
+      registryFailure = registry.workerRegistryReadFailure(e);
+    }
 
     // Minions-visibility wave: structured details so machine callers stop
     // parsing prose. depth = total waiting jobs; oldest_age_seconds = age of
     // the oldest waiting job (null when the queue is empty); worker_alive =
     // every queue holding waiting work has a live registered worker
     // (vacuously true with zero waiting jobs). Messages stay unchanged.
-    // Perf note (twin of buildQueueDepths in status.ts): WHERE constrains
-    // only `status` — the second column of the (queue, status, updated_at)
-    // wedge index — so this GROUP BY full-scans minion_jobs today. Acceptable
-    // at doctor frequency over pruned waiting sets; a partial
-    // (queue, created_at) WHERE status='waiting' index is the fix if hot.
-    const waitingByQueue: Array<{
-      queue: string;
-      depth: number | string;
-      oldest_age_seconds: number | string | null;
-    }> = await engine.executeRaw(
-      `SELECT queue,
-              count(*)::int AS depth,
-              EXTRACT(EPOCH FROM (now() - min(created_at)))::int AS oldest_age_seconds
-         FROM minion_jobs
-        WHERE status = 'waiting'
-        GROUP BY queue`,
-    );
+    // (The waiting-by-queue read keeps the perf note of buildQueueDepths in status.ts: a full GROUP BY scan, fine at doctor frequency.)
+    const waitingByQueue = await engine.listWaitingByQueue();
     const details: Record<string, unknown> = {
       depth: waitingByQueue.reduce((n, r) => n + Number(r.depth), 0),
       oldest_age_seconds: waitingByQueue.reduce<number | null>(
@@ -164,7 +120,8 @@ export async function computeQueueHealthCheck(
         },
         null,
       ),
-      worker_alive: waitingByQueue.every((r) => liveWorkerQueues.has(r.queue)),
+      worker_alive: liveWorkerQueues === null ? null : waitingByQueue.every((r) => liveWorkerQueues.has(r.queue)),
+      ...(registryFailure ? registryFailureDetails(registryFailure, opts.remote === true) : {}),
     };
 
     const problems: string[] = [];
@@ -173,7 +130,7 @@ export async function computeQueueHealthCheck(
         .map(r => `#${r.id}(${r.name})`)
         .join(', ');
       problems.push(
-        `${stalledRows.length} stalled-forever job(s): ${sample}. ` +
+        `${Number(stalledRows[0]!.total)} stalled-forever job(s)${Number(stalledRows[0]!.total) > stalledRows.length ? ` (oldest ${stalledRows.length} listed)` : ''}: ${sample}. ` +
         `Fix: gbrain jobs get <id> to inspect; gbrain jobs cancel <id> to force-kill.`
       );
     }
@@ -186,9 +143,17 @@ export async function computeQueueHealthCheck(
         `Fix: set maxWaiting on the submitter (or raise GBRAIN_QUEUE_WAITING_THRESHOLD).`
       );
     }
-    for (const row of oldWaitingRows) {
-      if (liveWorkerQueues.has(row.queue)) continue;
+    // #7145: queues with a live worker are dropped before the five-queue cap, so they cannot hide one without.
+    for (const row of oldWaitingRows.filter(r => !liveWorkerQueues?.has(r.queue)).slice(0, 5)) {
       const hours = Math.max(1, Math.round(Number(row.oldest_age_seconds ?? 0) / 3600));
+      if (registryFailure) {
+        problems.push(
+          `${row.depth} ${row.name} job(s) have waited on queue '${row.queue}' for up to ${hours}h; ` +
+          `the worker registry is unreadable (${registryFailureLabel(registryFailure, opts.remote === true)}), ` +
+          `so worker liveness is unknown. Check that directory's permissions, then run \`gbrain jobs supervisor status\`.`
+        );
+        continue;
+      }
       problems.push(
         `${row.depth} ${row.name} job(s) have waited on queue '${row.queue}' for up to ${hours}h ` +
         `and no live worker is registered for that queue. ` +
@@ -213,23 +178,10 @@ export async function computeQueueHealthCheck(
       const { sanitizeTypeForDisplay } = await import('../../../core/schema-pack/type-usage.ts');
       const divergenceRatio = resolveEnvNumber('GBRAIN_QUEUE_DIVERGENCE_RATIO', 2);
       const divergenceMinWaiting = resolveEnvNumber('GBRAIN_QUEUE_DIVERGENCE_MIN_WAITING', 50);
-      const divRows = await engine.executeRaw<{ name: string; intake: string; completed: string; waiting: string }>(
-        `SELECT w.name,
-                COALESCE(i.intake, '0') AS intake,
-                COALESCE(c.completed, '0') AS completed,
-                w.waiting
-           FROM (SELECT name, count(*)::text AS waiting FROM minion_jobs
-                  WHERE status = 'waiting' GROUP BY name) w
-           LEFT JOIN (SELECT name, count(*)::text AS intake FROM minion_jobs
-                  WHERE created_at > now() - interval '24 hours' GROUP BY name) i ON i.name = w.name
-           LEFT JOIN (SELECT name, count(*)::text AS completed FROM minion_jobs
-                  WHERE finished_at > now() - interval '24 hours' AND status = 'completed'
-                  GROUP BY name) c ON c.name = w.name`,
-      );
+      // Intake and completions over the same 24h window (the member's `windowHours`), per name with work waiting.
+      const { divergence: divRows, ttl_cancelled: ttlRows } = await engine.readQueueDivergence({ windowHours: 24, ttlReasonPrefix: TTL_REASON_PREFIX });
       for (const r of divRows) {
-        const waiting = parseInt(r.waiting, 10);
-        const intake = parseInt(r.intake, 10);
-        const completed = parseInt(r.completed, 10);
+        const { waiting, intake, completed } = r;
         if (waiting > divergenceMinWaiting && intake > divergenceRatio * Math.max(completed, 1)) {
           // Job names originate from the MCP-exposed submit surface —
           // sanitize for display; strict-gate names embedded in the
@@ -243,13 +195,6 @@ export async function computeQueueHealthCheck(
       }
       // Waiting-TTL cancellations mean the divergence is being SHREDDED, not
       // worked — that's operating as designed but the operator must know.
-      const ttlRows = await engine.executeRaw<{ name: string; count: string }>(
-        `SELECT name, count(*)::text AS count FROM minion_jobs
-          WHERE status = 'cancelled' AND error_text LIKE $1
-            AND finished_at > now() - interval '24 hours'
-          GROUP BY name`,
-        [`${TTL_REASON_PREFIX}%`],
-      );
       for (const r of ttlRows) {
         problems.push(
           `waiting-TTL cancelled ${r.count} '${sanitizeTypeForDisplay(r.name)}' job(s) in the last 24h (queued work expired ` +
@@ -289,7 +234,9 @@ export async function computeQueueHealthCheck(
         details,
       };
     }
-    const noWorkerQueue = oldWaitingRows.find(r => !liveWorkerQueues.has(r.queue))?.queue;
+    const noWorkerQueue = liveWorkerQueues === null
+      ? undefined
+      : oldWaitingRows.find(r => !liveWorkerQueues.has(r.queue))?.queue;
     return {
       name: 'queue_health',
       status: 'warn',
@@ -354,33 +301,19 @@ async function computePgliteQueueHealth(engine: BrainEngine, readWorkers?: () =>
  */
 export async function computeWedgedQueueCheck(
   engine: BrainEngine,
-  opts: { readWorkers?: () => Array<{ queue: string }> } = {},
+  opts: { readWorkers?: () => Array<{ queue: string }>; remote?: boolean } = {},
 ): Promise<Check> {
   if (engine.kind !== 'postgres') {
     return { name: 'wedged_queue', status: 'ok', message: 'PGLite — no queue to check' };
   }
   const thresholdMin = _resolveEnvNumber('GBRAIN_WEDGED_QUEUE_WARN_MINUTES', 15);
   try {
-    const rows = await engine.executeRaw<{
-      queue: string;
-      active_healthy: string | number;
-      waiting: string | number;
-      mins_since_completion: string | number | null;
-    }>(
-      `SELECT queue,
-         count(*) FILTER (WHERE status = 'active' AND lock_until > now()) AS active_healthy,
-         count(*) FILTER (WHERE status = 'waiting') AS waiting,
-         EXTRACT(EPOCH FROM (now() - max(updated_at) FILTER (WHERE status = 'completed'))) / 60
-           AS mins_since_completion
-       FROM minion_jobs
-       WHERE queue NOT LIKE 'dream-inline-%'
-       GROUP BY queue`,
-    );
+    const rows = await engine.listQueueWedgeCounts();
     const wedged: { queue: string; label: string }[] = [];
     for (const r of rows) {
-      const activeHealthy = Number(r.active_healthy ?? 0);
-      const waiting = Number(r.waiting ?? 0);
-      const mins = r.mins_since_completion === null ? null : Number(r.mins_since_completion);
+      const activeHealthy = r.active_healthy;
+      const waiting = r.waiting;
+      const mins = r.mins_since_completion;
       // Conservative: only flag stale-after-progress (non-null mins past
       // threshold). The null-completions case is the supervisor's job.
       if (activeHealthy === 0 && waiting > 0 && mins !== null && mins > thresholdMin) {
@@ -399,6 +332,19 @@ export async function computeWedgedQueueCheck(
       return { name: 'wedged_queue', status: 'warn', message: `Graduation exemption: ${wedged.map(w => w.label).join(', ')} carried from the quiesced source; workers start after cutover.`,
         details: { graduation_exempt: true, run_id: process.env.GBRAIN_GRADUATION_RUN, queues: wedged.map(w => w.queue) } };
     }
+    // #7966: an autopilot pause stops every worker's claims, so the backlog is the hold, not a wedge: report it
+    // without restart advice (a restart claims nothing while the marker stays).
+    if (autopilotPaused()) {
+      const operator = existsSync(autopilotOperatorPauseMarkerPath());
+      return {
+        name: 'wedged_queue',
+        status: 'warn',
+        message: `Held by ${operator ? 'the operator\'s autopilot pause' : 'the migration pause marker'} (${autopilotPauseReason()}): ${wedged.map(w => w.label).join('; ')}. ` +
+          'Workers claim no jobs while it is present, so a restart does not help; ' +
+          (operator ? '`gbrain autopilot resume` releases the hold.' : 'it clears when the migration that set it finishes.'),
+        details: { wedged_queues: wedged.length, paused: operator ? 'operator' : 'cooperative', threshold_minutes: thresholdMin },
+      };
+    }
     // #3063: "worker alive but not claiming work" would be a false claim
     // for a queue no worker process was ever subscribed to. Split the
     // wedged set by whether a registered live worker actually exists for
@@ -407,33 +353,29 @@ export async function computeWedgedQueueCheck(
     // operator toward restarting a worker that was never there — a queue
     // with no worker needs `start`, not `stop && start`.
     let liveWorkers: Array<{ queue: string }> = [];
-    let registryReadable = true;
+    let registryFailure: { errno: string; path: string | null } | null = null;
+    const registry = await import('../../../core/minions/worker-registry.ts');
     try {
-      // Lazy import mirrors computeQueueHealthCheck's own registry access
-      // above — the registry module stays off this file's eager import
-      // graph and only loads once a wedge actually needs the signal.
-      const getLiveWorkers = opts.readWorkers
-        ?? (await import('../../../core/minions/worker-registry.ts')).readWorkers;
-      liveWorkers = getLiveWorkers();
-    } catch {
+      liveWorkers = (opts.readWorkers ?? registry.readWorkers)();
+    } catch (e) {
       // A registry read error must not turn this check green (the queue is
       // demonstrably wedged) — but it also must not fabricate a liveness
       // verdict either way. Fall through to the liveness-unknown wording.
-      registryReadable = false;
+      registryFailure = registry.workerRegistryReadFailure(e);
     }
-    if (!registryReadable) {
+    if (registryFailure) {
       return {
         name: 'wedged_queue',
         status: 'fail',
         message:
-          `Wedged queue(s) — worker registry unreadable, worker liveness unknown: ` +
+          `Wedged queue(s) — worker registry unreadable (${registryFailureLabel(registryFailure, opts.remote === true)}), worker liveness unknown: ` +
           `${wedged.map((w) => w.label).join('; ')}. ` +
           `If a worker is running for the queue, restart it: ` +
           '`gbrain jobs supervisor stop && gbrain jobs supervisor start [--queue <name>]`; ' +
           'if none is, start one: `gbrain jobs supervisor start --queue <name> --detach`.',
         details: {
           wedged_queues: wedged.length,
-          worker_registry_unreadable: true,
+          ...registryFailureDetails(registryFailure, opts.remote === true),
           threshold_minutes: thresholdMin,
         },
       };
@@ -485,12 +427,9 @@ export async function computeWedgedQueueCheck(
       },
     };
   } catch (e) {
-    // Pre-migration brains / transient errors: advisory check stays ok.
-    return {
-      name: 'wedged_queue',
-      status: 'ok',
-      message: `Skipped (${e instanceof Error ? e.message : String(e)})`,
-    };
+    return isMissingSchemaObject(e, 'table', 'minion_jobs')
+      ? { name: 'wedged_queue', status: 'ok', message: 'Skipped (minion_jobs table unavailable)' }
+      : checkError('wedged_queue', 'read the job queues', e, { details: { health: 'unknown' } });
   }
 }
 
@@ -526,27 +465,7 @@ export async function computeOrphanedPrivateQueueCheck(engine: BrainEngine): Pro
     const { dreamInlineQueueAgeMs } = await import('../../../core/cycle/synthesize.ts');
     const { resolveStealGraceSeconds } = await import('../../../core/db-lock.ts');
     const { LOCK_TTL_MINUTES } = await import('../../../core/cycle.ts');
-    const rows = await engine.executeRaw<{
-      queue: string;
-      source_id: string | null;
-      active_healthy: string | number;
-      waiting: string | number;
-      paused: string | number;
-      oldest_waiting_minutes: string | number | null;
-      birth_epoch_ms: string | number | null;
-    }>(
-      `SELECT queue,
-         min(data->>'source_id') AS source_id,
-         count(*) FILTER (WHERE status = 'active' AND lock_until > now()) AS active_healthy,
-         count(*) FILTER (WHERE status IN ('waiting','delayed')) AS waiting,
-         count(*) FILTER (WHERE status = 'paused') AS paused,
-         EXTRACT(EPOCH FROM (now() - min(created_at) FILTER (WHERE status IN ('waiting','delayed')))) / 60
-           AS oldest_waiting_minutes,
-         EXTRACT(EPOCH FROM min(created_at)) * 1000 AS birth_epoch_ms
-       FROM minion_jobs
-       WHERE queue LIKE 'dream-inline-%'
-       GROUP BY queue`,
-    );
+    const rows = await engine.listPrivateQueueHealth();
     // Live cycle locks with their acquisition time, for ownership correlation.
     // Liveness matches db-lock's own model: an unexpired TTL, OR a lapsed TTL
     // whose holder refreshed within the steal grace (starved-but-alive —
@@ -646,6 +565,17 @@ export async function computeOrphanedPrivateQueueCheck(engine: BrainEngine): Pro
       flaggedWaiting += candidateWaiting[i];
     }
     const flagged = recoverable.length + legacyUnowned.length + ownerPending.length;
+    // #7145: candidates past the classification cap were not checked, so none flagged among the first is not clear.
+    if (flagged === 0 && truncatedCandidates > 0) {
+      return {
+        name: 'orphaned_private_queue',
+        status: 'warn',
+        message: `Orphaned private queues unknown: ${truncatedCandidates} candidate queue(s) were left unclassified past the ${CLASSIFY_CAP} classified per run (no setting); `
+          + `none of the ${CLASSIFY_CAP} classified is provably orphaned (${suppressedByLiveLock + suppressedByLiveLease} possibly owned by a live cycle).`,
+        details: { paused_jobs: pausedTotal, suppressed_by_live_lock: suppressedByLiveLock, suppressed_by_live_lease: suppressedByLiveLease,
+          unclassified_candidates: truncatedCandidates, ...boundUnknownDetails('rows'), limit: CLASSIFY_CAP },
+      };
+    }
     if (flagged === 0) {
       const suppressed = suppressedByLiveLock + suppressedByLiveLease;
       return {
@@ -653,16 +583,14 @@ export async function computeOrphanedPrivateQueueCheck(engine: BrainEngine): Pro
         status: 'ok',
         // Truncation must stay visible on the ok path too: 100 live + 50
         // never-classified candidates is NOT a clean bill of health.
-        message: suppressed > 0 || truncatedCandidates > 0
-          ? `No provably-orphaned private queues (${suppressed} possibly owned by a live cycle` +
-            (truncatedCandidates > 0 ? `, ${truncatedCandidates} unclassified — re-run doctor to page through them` : '') + `)`
+        message: suppressed > 0
+          ? `No provably-orphaned private queues (${suppressed} possibly owned by a live cycle)`
           : 'No orphaned private queues',
-        ...(pausedTotal > 0 || suppressed > 0 || truncatedCandidates > 0
+        ...(pausedTotal > 0 || suppressed > 0
           ? { details: {
               paused_jobs: pausedTotal,
               suppressed_by_live_lock: suppressedByLiveLock,
               suppressed_by_live_lease: suppressedByLiveLease,
-              ...(truncatedCandidates > 0 ? { unclassified_candidates: truncatedCandidates } : {}),
             } }
           : {}),
       };
@@ -692,7 +620,8 @@ export async function computeOrphanedPrivateQueueCheck(engine: BrainEngine): Pro
       status: 'fail',
       message:
         `Orphaned private dream queue(s): ${[...recoverable, ...legacyUnowned, ...ownerPending].join('; ')}. ` +
-        `A supervisor restart cannot consume these parent-owned queues. ${remediation.join(' ')}`,
+        `A supervisor restart cannot consume these parent-owned queues. ${remediation.join(' ')}`
+        + (truncatedCandidates > 0 ? ` ${truncatedCandidates} more candidate queue(s) past the ${CLASSIFY_CAP} classified per run were not checked.` : ''),
       details: {
         orphaned_private_queues: flagged,
         recoverable_queues: recoverable.length,
@@ -756,7 +685,10 @@ export async function computeAutopilotFanoutConcurrencyCheck(engine: BrainEngine
       message: `fan-out ${fanoutMax}/tick within worker concurrency ${concurrency}`,
     };
   } catch (e) {
-    return { name: 'autopilot_fanout_concurrency', status: 'ok', message: `Skipped (${e instanceof Error ? e.message : String(e)})` };
+    // Only a missing config table is a clean skip; any other failure (#9924) is not a clean result.
+    return isMissingSchemaObject(e, 'table', 'config')
+      ? { name: 'autopilot_fanout_concurrency', status: 'ok', message: 'Skipped (config table unavailable)' }
+      : checkError('autopilot_fanout_concurrency', 'check autopilot fan-out against worker concurrency', e);
   }
 }
 

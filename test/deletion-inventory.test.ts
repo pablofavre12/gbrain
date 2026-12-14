@@ -69,7 +69,7 @@ describe('deletion inventory', () => {
       const before = await engine.executeRaw('SELECT * FROM authored_link_inventories ORDER BY origin_page_id');
       for (const [sourceId, count] of [['default', 1], ['inventory-other', 2], ['inventory-empty', 0]] as const) {
         const receipt = await verifyPagePurge(engine, { sourceId, slug: 'notes/purge-target', requestId: randomUUID(),
-          removed: {}, blobsRemaining: [], context: { pageId: purged.id, factIds: [], needles: [marker], paths: [] } });
+          removed: {}, blobsRemaining: [], context: { pageId: purged.id, factIds: [], needles: [marker], paths: [], segmentShas: [] } });
         const stores = receipt.stores as StoreReport[];
         const residuals = receipt.residuals as StoreReport[];
         if (count) {

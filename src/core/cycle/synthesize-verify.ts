@@ -73,6 +73,7 @@ import { isAutoLinkEnabled } from '../link-extraction.ts';
 import { resolveCycleDate, utcDate } from './cycle-date.ts';
 import { attributionChecksEnabled } from './attribution-checks.ts';
 import { resolveVerifyPrior } from './synthesize-verify-epochs.ts';
+import { anchorDateMs, withRelativeDateKeys } from './synthesize-verify-relative-dates.ts';
 export { readVerifyEpoch, loadChildWriteEpochs, loadPreRunRevision, isDreamOwnedPage, resolveVerifyPrior } from './synthesize-verify-epochs.ts';
 
 /** Minimum quoted-span inner length considered a "quote" (shorter spans are
@@ -202,8 +203,8 @@ export function emptyQuoteVerifyStats(): QuoteVerifyStats {
  * source char desynced every later offset and could slice garbage — or
  * nothing — back into a page as a "verbatim" repair).
  */
-export function normalizeForGrounding(s: string, opts: { tolerant?: boolean } = {}): { norm: string; map: number[] } {
-  return foldForGrounding(s, true, opts.tolerant === true) as { norm: string; map: number[] };
+export function normalizeForGrounding(s: string, opts: { tolerant?: boolean; markup?: boolean } = {}): { norm: string; map: number[] } {
+  return foldForGrounding(s, true, opts.tolerant === true, opts.markup === true) as { norm: string; map: number[] };
 }
 
 /**
@@ -216,10 +217,10 @@ export function normalizeForGrounding(s: string, opts: { tolerant?: boolean } = 
  * Parity matters: the rescue gate and the repair ladder must mean the same
  * thing by "normalized substring of the transcript".
  */
-function foldForGrounding(s: string, withMap: boolean, tolerant = false): { norm: string; map: number[] } | string {
+function foldForGrounding(s: string, withMap: boolean, tolerant = false, markup = false): { norm: string; map: number[] } | string {
   const out: string[] = [];
   const map: number[] = [];
-  const skip = foldSkipSet(s, tolerant);
+  const skip = foldSkipSet(s, tolerant, markup);
   let pendingSpace = false;
   // Iterate by CODE POINT (for..of), not code unit: a surrogate pair
   // lowercases as a pair (Deseret 𐐀 → 𐐨) but never half by half, so a
@@ -277,16 +278,53 @@ function bracketMask(s: string): Set<number> | null {
   return skip;
 }
 
+const DOUBLE_QUOTE_MARKS = new Set(['"', '“', '”', '„', '«', '»']);
+const SINGLE_QUOTE_MARKS = new Set(["'", '‘', '’']);
+const SPACED_DASHES = new Set(['-', '–', '—']);
+export const isGroundingQuoteMark = (ch: string | undefined): boolean => ch !== undefined && (DOUBLE_QUOTE_MARKS.has(ch) || SINGLE_QUOTE_MARKS.has(ch));
+const isWordChar = (ch: string | undefined): boolean => ch !== undefined && /[\p{L}\p{N}]/u.test(ch);
+const isSpaceOrEdge = (ch: string | undefined): boolean => ch === undefined || /\s/.test(ch);
+const isDigit = (ch: string | undefined): boolean => ch !== undefined && /\p{N}/u.test(ch);
+const nonSpace = (s: string, from: number, step: 1 | -1): string | undefined => { let k = from; while (k >= 0 && k < s.length && /\s/.test(s[k]!)) k += step; return s[k]; };
+
+/**
+ * #8371: code-unit offsets the markup fold also skips, for a quote a model
+ * copied without the source's Markdown and punctuation: line-leading '#' runs
+ * and '>' markers, quotation marks (an apostrophe inside a word stays), and a
+ * dash with whitespace on both sides and no number beside it (a spaced minus or
+ * range is meaning). Words are never skipped.
+ */
+function markupMask(s: string): Set<number> | null {
+  const skip = new Set<number>();
+  let lineStart = true;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === '\n') { lineStart = true; continue; }
+    if (lineStart) {
+      if (/\s/.test(ch)) continue;
+      if (ch === '>' && (isSpaceOrEdge(s[i + 1]) || s[i + 1] === '>')) { skip.add(i); continue; }
+      let j = i;
+      while (s[j] === '#') j++;
+      if (j > i && isSpaceOrEdge(s[j])) { for (let k = i; k < j; k++) skip.add(k); i = j - 1; continue; }
+      lineStart = false;
+    }
+    if (DOUBLE_QUOTE_MARKS.has(ch) || (SINGLE_QUOTE_MARKS.has(ch) && !(isWordChar(s[i - 1]) && isWordChar(s[i + 1])))) skip.add(i);
+    else if (SPACED_DASHES.has(ch) && isSpaceOrEdge(s[i - 1]) && isSpaceOrEdge(s[i + 1]) && !isDigit(nonSpace(s, i - 1, -1)) && !isDigit(nonSpace(s, i + 1, 1))) skip.add(i);
+  }
+  return skip.size ? skip : null;
+}
+
 /**
  * Code-unit offsets the fold skips: markdown inline markup (every `*`, every
  * backtick, and `~` in a `~~` run) in both modes, so `**sync**`, `` `sync` ``
  * and `sync` read alike; plus `bracketMask` in tolerant mode. `_` is kept:
  * it is too common in identifiers and paths.
  */
-function foldSkipSet(s: string, tolerant: boolean): Set<number> | null {
+function foldSkipSet(s: string, tolerant: boolean, markup = false): Set<number> | null {
   const brackets = tolerant ? bracketMask(s) : null;
-  if (!/[*`]|~~/.test(s)) return brackets;
-  const skip = brackets ?? new Set<number>();
+  const masked = markup ? [...(markupMask(s) ?? [])].reduce((set, i) => set.add(i), brackets ?? new Set<number>()) : brackets;
+  if (!/[*`]|~~/.test(s)) return masked;
+  const skip = masked ?? new Set<number>();
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (ch === '*' || ch === '`' || (ch === '~' && (s[i - 1] === '~' || s[i + 1] === '~'))) skip.add(i);
@@ -391,6 +429,7 @@ export interface GroundedSource extends GroundedTranscript {
   numbersBySpeaker: Map<string, Set<string>>;
   nameNorm: string;
   speakers: Array<{ key: string; label: string; re: RegExp }>;
+  anchorDate?: number | null;
 }
 
 export interface TranscriptForVerify {
@@ -579,25 +618,21 @@ export function statedBySpeaker(content: string, turns: SpeakerTurn[], extract: 
   return out;
 }
 
-function numbersBySpeaker(content: string, turns: SpeakerTurn[]): Map<string, Set<string>> {
-  return statedBySpeaker(content, turns, numericFacts);
-}
-
 /** Prepare one transcript for verification. */
 export function groundSource(path: string, content: string, opts: { tolerant?: boolean } = {}): GroundedSource {
   const { norm, map } = normalizeForGrounding(content, { tolerant: opts.tolerant });
   const turns = parseSpeakerTurns(content);
   const name = basename(path);
+  const anchor = anchorDateMs(name, content);
   return {
     path,
     content,
     norm,
     map,
     turns,
-    numbers: numericFacts(`${content}\n${name}`),
-    numbersBySpeaker: numbersBySpeaker(content, turns),
-    nameNorm: normForGrounding(name),
-    speakers: speakerMentionPatterns(turns),
+    numbers: withRelativeDateKeys(numericFacts(`${content}\n${name}`), content, anchor),
+    numbersBySpeaker: statedBySpeaker(content, turns, t => withRelativeDateKeys(numericFacts(t), t, anchor)),
+    nameNorm: normForGrounding(name), speakers: speakerMentionPatterns(turns), anchorDate: anchor,
     ...(opts.tolerant ? { tolerant: true } : {}),
   };
 }
@@ -686,7 +721,7 @@ const PUNCT_EDGE = /[.,;:!?]/;
  * in another's mouth.
  */
 export function groundQuote(inner: string, t: GroundedTranscript): GroundResult {
-  if (!t.tolerant) return groundQuoteSpan(inner, t, true);
+  if (!t.tolerant) return groundStrictQuote(inner, t);
   const bare = withoutInsertions(inner);
   const forms = [...new Set([inner, quoteCore(inner), bare, quoteCore(bare)])]
     .filter((form, i) => i === 0 || form.split(/\s+/).filter(Boolean).length >= 2);
@@ -698,6 +733,26 @@ export function groundQuote(inner: string, t: GroundedTranscript): GroundResult 
     return r;
   }
   return groundQuoteSpan(inner, t, true);
+}
+
+/**
+ * Strict grounding (dream synthesis). A quote that misses only because the
+ * writer put closing punctuation or elision inside the marks grounds on its
+ * core: an exact core keeps the writer's edges, a normalized core is replaced
+ * by the verbatim source slice. No bracket or quote-style folding.
+ */
+function groundStrictQuote(inner: string, t: GroundedTranscript): GroundResult {
+  const full = groundQuoteSpan(inner, t, true);
+  if (full.status !== 'none') return full;
+  const core = quoteCore(inner);
+  if (core === inner || core.split(/\s+/).filter(Boolean).length < 2) return full;
+  const r = groundQuoteSpan(core, t, false);
+  return r.status === 'none' ? full : r;
+}
+
+/** One past the source code point that starts at `lastStart`: a slice end never splits a surrogate pair. */
+function sourceCodePointEnd(content: string, lastStart: number): number {
+  return lastStart + (content.codePointAt(lastStart)! > 0xffff ? 2 : 1);
 }
 
 function groundQuoteSpan(inner: string, t: GroundedTranscript, near: boolean): GroundResult {
@@ -722,8 +777,9 @@ function groundQuoteSpan(inner: string, t: GroundedTranscript, near: boolean): G
     const endIdx = t.map[pos + q.norm.length - 1];
     // Defensive: a map hole must never become a "verbatim" repair.
     if (start === undefined || endIdx === undefined) continue;
-    if (crossesTurn(t.turns, start, endIdx + 1)) crossed = true;
-    else normalized.push([start, endIdx + 1]);
+    const end = sourceCodePointEnd(t.content, endIdx);
+    if (crossesTurn(t.turns, start, end)) crossed = true;
+    else normalized.push([start, end]);
   }
   if (normalized.length) {
     const [start, end] = normalized[0];
@@ -798,7 +854,7 @@ function groundQuoteSpan(inner: string, t: GroundedTranscript, near: boolean): G
   const oFirst = t.map[tokens[0].start];
   const oLast = t.map[tokens[tokens.length - 1].end - 1];
   if (oFirst === undefined || oLast === undefined) return none;
-  let a = oFirst, b = oLast + 1;
+  let a = oFirst, b = sourceCodePointEnd(t.content, oLast);
   const innerTrim = inner.trim();
   if (!PUNCT_EDGE.test(innerTrim[0] ?? '')) while (a < b && PUNCT_EDGE.test(t.content[a])) a++;
   if (!PUNCT_EDGE.test(innerTrim[innerTrim.length - 1] ?? '')) while (b > a && PUNCT_EDGE.test(t.content[b - 1])) b--;
@@ -910,7 +966,7 @@ function supersededClaims(text: string, grounded: Array<{ source: GroundedSource
       const turnText = source.content.slice(turn.labelEnd, source.turns[i + 1]?.labelStart ?? source.content.length);
       for (const sentence of turnText.split(SENTENCE_SPLIT_RE)) {
         if (!NEGATION_RE.test(sentence)) continue;
-        const stated = numericFacts(sentence);
+        const stated = withRelativeDateKeys(numericFacts(sentence), sentence, source.anchorDate ?? null);
         for (const { raw, keys } of claims) {
           if (keys.some(k => stated.has(k)) && !out.some(o => o.startsWith(`${raw} `))) out.push(`${raw} was later taken back by the user: ${clip(sentence.trim(), 120)}`);
         }

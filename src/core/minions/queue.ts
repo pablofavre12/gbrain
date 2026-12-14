@@ -14,11 +14,35 @@ import type {
   MinionJob, MinionJobInput, MinionJobStatus, InboxMessage, TokenUpdate,
   MinionQueueOpts, ChildDoneMessage, ChildOutcome, Attachment, AttachmentInput,
 } from './types.ts';
-import { rowToMinionJob, rowToInboxMessage, rowToAttachment } from './types.ts';
-import { coalesceOnIdempotencyKey, decideCoalesce, insertOrCoalesce } from './idempotency-coalesce.ts';
+import { rowToMinionJob, rowToInboxMessage, rowToAttachment, jobOwnedSql, jobOwnerParams, NO_JOB_ACTOR, type JobActor, type JobOwner } from './types.ts';
+import { WATCHDOG_SUSPECT_MARK, markedJobSql, releaseWatchdogClaim, requeueCoRunnerStalls, unmarkedJobSql } from './watchdog-attribution.ts';
+export { WATCHDOG_SUSPECT_MARK } from './watchdog-attribution.ts';
+import { decideCoalesce } from './idempotency-coalesce.ts';
+import type { AdmitJobPolicy, AdmitJobSpec, CoalesceAuditEvent } from '../engine-sql/jobs.ts';
+import * as jobsAdmission from '../engine-sql/jobs.ts';
+import { interruptBackfills, REMOVED_BACKFILL_SPEND } from '../engine-sql/embed-backfill-spend.ts';
+import { keepRemovedBackfillSpend } from '../embed-backfill-spend.ts';
+import { withSubmitterLabel } from './job-insight.ts';
 import { adoptSpendAuthorization, legacyDefaultClaimSetSql, legacyDefaultClaimParams, type SpendAuthorization } from './spend-authorization.ts';
 import { validateAttachment } from './attachments.ts';
-import { isProtectedJobName } from './protected-names.ts';
+import {
+  DEFAULT_PRIVATE_QUEUE_LEASE_MS,
+  DREAM_INLINE_PRIVATE_QUEUE_PREFIX,
+  deriveWedgeSignal as deriveWedgeSignalWithThreshold,
+  isDreamInlinePrivateQueue,
+  PRIVATE_QUEUE_RECONCILE_REASON_PREFIX,
+  type PrivateQueueRecoveryResult,
+  type QueueFamilyStats,
+} from './queue-families.ts';
+export {
+  DEFAULT_PRIVATE_QUEUE_LEASE_MS,
+  DREAM_INLINE_PRIVATE_QUEUE_PREFIX,
+  isDreamInlinePrivateQueue,
+  PRIVATE_QUEUE_RECONCILE_REASON_PREFIX,
+  type PrivateQueueRecoveryResult,
+} from './queue-families.ts';
+import { isProtectedJobName, LEASE_BEACON_QUEUE } from './protected-names.ts';
+import { jsonbSafeJson } from '../text-safe.ts';
 import { assertEmbedBackfillQueueAdmission } from './embed-backfill-admission.ts';
 import { lockDelegatedSubmission, checkDelegatedCapacity, prepareDelegatedReplay, admitDelegatedRetry } from './delegated-admission.ts';
 import {
@@ -41,6 +65,8 @@ import {
   logBatchRetry as auditLogBatchRetry,
   logBatchExhausted as auditLogBatchExhausted,
 } from '../audit/batch-retry-audit.ts';
+import { retryOnStalePlan } from '../retry-matcher.ts';
+import { requireLegacyPart5Sql } from '../legacy-part5-surface.ts';
 /** Trusted 4th argument, kept outside user-spread job options. */
 export interface TrustedSubmitOpts {
   submissionAuthority?: SubmissionAuthority;
@@ -52,20 +78,12 @@ export interface TrustedSubmitOpts {
   delegatedClientId?: string;
   /** Consent-gated CLI producers only: the user's spend authorization (spend-authorization.ts). */
   spendAuthorization?: SpendAuthorization;
+  admitInTransaction?: typeof jobsAdmission.admitJobInTransaction;
 }
 
 const MIGRATION_VERSION = 7;
 
 const DEFAULT_MAX_SPAWN_DEPTH = 5;
-export const DREAM_INLINE_PRIVATE_QUEUE_PREFIX = 'dream-inline-';
-export const DEFAULT_PRIVATE_QUEUE_LEASE_MS = 10 * 60 * 1000;
-/**
- * Machine-readable reason family for private-queue reconciliation, mirroring
- * the waiting-TTL prefix convention: every reconcile cancellation is stamped
- * `<prefix>: <detail>` by reconcilePrivateQueue itself, so jobs-stats/doctor
- * surfaces can LIKE-match the family without chasing per-call-site strings.
- */
-export const PRIVATE_QUEUE_RECONCILE_REASON_PREFIX = 'private_queue_reconciled';
 
 /**
  * Stall-sweep reclaim grace (#4145, CDX-7): don't reclaim a row whose
@@ -83,6 +101,16 @@ export const PRIVATE_QUEUE_RECONCILE_REASON_PREFIX = 'private_queue_reconciled';
  * — restores the exact legacy reclaim predicate).
  */
 export const DEFAULT_STALL_RECLAIM_GRACE_MS = 15_000;
+
+export function deriveWedgeSignal(wedge: {
+  queue?: string;
+  active_healthy: number;
+  waiting: number;
+  minutes_since_completion: number | null;
+}, liveness: { workerAlive?: boolean } = {}): { wedged: boolean; no_worker: boolean; wedge_threshold_minutes: number; private_queue: boolean } {
+  const raw = parseInt(process.env.GBRAIN_WEDGED_QUEUE_WARN_MINUTES ?? '', 10);
+  return deriveWedgeSignalWithThreshold(wedge, liveness, Number.isFinite(raw) && raw > 0 ? raw : 15);
+}
 
 const _warnedGraceEnv = new Set<string>();
 
@@ -135,51 +163,10 @@ const NON_TERMINAL_STATUSES: MinionJobStatus[] = ['waiting', 'active', 'delayed'
  */
 const NON_TERMINAL_SQL_LIST = NON_TERMINAL_STATUSES.map(st => `'${st}'`).join(', ');
 
-export function isDreamInlinePrivateQueue(queueName: string): boolean {
-  return queueName.startsWith(DREAM_INLINE_PRIVATE_QUEUE_PREFIX);
+/** SQL true for a job with the watchdog mark (`mark`) whose last requeue is at least `waitMs` milliseconds old (GST-2529). */
+function overdueSuspectSql(mark: string, waitMs: string): string {
+  return `(${markedJobSql(mark)} AND updated_at <= now() - (${waitMs}::double precision * interval '1 millisecond'))`;
 }
-
-export interface PrivateQueueRecoveryResult {
-  scanned_queues: number;
-  cancelled_queues: number;
-  cancelled_jobs: number;
-  skipped_live_queues: number;
-  skipped_unowned_queues: number;
-  skipped_non_orphan_queues: number;
-}
-
-/** Audit payload deferred from inside the submission transaction. */
-type CoalesceAuditEvent = {
-  queue: string; name: string; returned_job_id: number;
-  waiting_count?: number; max_waiting?: number;
-  pending_count?: number; max_pending?: number;
-  /** Set when the coalesce matched on an identical payload hash (admission). */
-  param_hash?: string;
-};
-
-/** Shared cap-hit coalesce return for the backpressure guards: hydrate the
- *  existing row, stamp the non-persisted `coalesced` marker, hand the audit
- *  payload to the caller's sink, return. Both maxWaiting and maxPending route
- *  through here so the coalesce contract cannot drift between them.
- *
- *  The sink DEFERS the audit write to after the transaction commits: the
- *  audit append is filesystem I/O, and doing it while holding the advisory
- *  lock + a pool connection would let a hung audit volume serialize every
- *  submission for the scope (adversarial-review finding). */
-async function coalesceReturn(
-  tx: BrainEngine,
-  row: Record<string, unknown>,
-  audit: Omit<CoalesceAuditEvent, 'returned_job_id'>,
-  sink: (ev: CoalesceAuditEvent) => void,
-  authority: SubmissionAuthority,
-): Promise<MinionJob> {
-  if (await decideCoalesce(tx, row, authority) !== 'coalesce') throw new Error(`job ${String(row.id)} is ${String(row.status)} and cannot be a coalesce target`);
-  const coalesced = rowToMinionJob(row);
-  coalesced.coalesced = true;
-  sink({ ...audit, returned_job_id: coalesced.id });
-  return coalesced;
-}
-
 
 export class MinionQueue {
   readonly maxSpawnDepth: number;
@@ -223,6 +210,8 @@ export class MinionQueue {
     // canonical form. Without the trim-before-check, `queue.add(' shell ', ...)`
     // would evade the guard and insert a job literally named 'shell'.
     if (currentSubmissionAuthority() && currentSubmissionAuthority()!.kind !== 'application') throw new Error('Remote jobs cannot submit descendant jobs');
+    // #7240: Postgres refuses a lone UTF-16 surrogate or U+0000 anywhere in a JSONB value, which failed the whole insert.
+    if (data !== undefined) data = jsonbSafeJson(data);
     const authority = parseSubmissionAuthority(trusted?.submissionAuthority ?? APPLICATION_AUTHORITY);
     if (!authority) throw new Error('Unsupported submission authority');
     const delegatedClientId = authority.kind === 'remote_agent' ? authority.principal.id : trusted?.delegatedClientId;
@@ -335,343 +324,73 @@ export class MinionQueue {
       data = { ...(data ?? {}), __param_hash: paramHash };
     }
 
-    // Set inside the transaction by a cap-hit coalesce; flushed AFTER commit
-    // so audit filesystem I/O never runs while holding the advisory lock.
-    let coalesceAudit: CoalesceAuditEvent | null = null;
-
-    const result = await this.engine.transaction(async (tx) => {
-      // Client lock spans grant validation, capacity check and insertion.
-      const delegatedLimit = await lockDelegatedSubmission(tx, delegatedClientId, jobName, data);
-      // 1. Idempotency fast path — if a row already exists for this key, return it
-      //    without doing any other work. The unique partial index guarantees
-      //    no second row can be inserted with the same non-null key.
-      //
-      //    Dead/cancelled jobs represent permanently-failed work whose
-      //    idempotency slot must be freed so a fresh attempt can be inserted.
-      //    We NULL the key (preserving the row, with the released key in its
-      //    data for the dream breaker) and fall through to the INSERT below.
-      if (opts?.idempotency_key) {
-        const existing = await coalesceOnIdempotencyKey(tx, opts.idempotency_key, authority);
-        if (existing) return existing;
-      }
-
-      // 1a. Param-coalescing (admission): an identical parentless submit —
-      // same (name, queue, payload hash, incl. __owner_client_id so owner
-      // lanes never cross) — returns the newest matching WAITING row instead
-      // of inserting a duplicate. Honest-dispatch contract holds (coalesced:
-      // true), and unlike the cap-hit coalesce below, returning this row to a
-      // result-consumer is semantically exact: identical params ⇒ identical
-      // result. Waiting-only by design (a RUNNING identical job does not
-      // suppress a re-run; maxPending exists for single-flight callers).
-      // Age-bounded to ttl/2: coalescing onto a nearly-TTL-expired row would
-      // silently kill the fresh intent an hour later (round-2 V7).
-      if (coalesceActive && paramHash) {
-        const admissionQueue = opts?.queue ?? 'default';
-        // Lock-census (PR6 D5): INTENTIONALLY not source-keyed — admission identity is (name, queue, param-hash); any source in the payload is already folded into paramHash.
-        await tx.executeRaw(
-          `SELECT pg_advisory_xact_lock(hashtext('minion_admission:' || $1 || ':' || $2 || ':' || $3))`,
-          [jobName, admissionQueue, paramHash]
-        );
-        const ttlHours = policy.ttlWaitingHours;
-        // updated_at, matching the TTL sweep's key: a requeued row has a
-        // fresh TTL window and is a legitimate coalesce target again.
-        const ageCond = ttlHours != null
-          ? `AND updated_at > now() - ($4 * interval '1 hour')`
-          : '';
-        const matchParams: unknown[] = [jobName, admissionQueue, paramHash];
-        if (ttlHours != null) matchParams.push(ttlHours / 2);
-        const match = await tx.executeRaw<Record<string, unknown>>(
-          `SELECT *, ${LEGACY_AUTHORITY_COLUMN} FROM minion_jobs
-            WHERE name = $1 AND queue = $2 AND status = 'waiting'
-              AND parent_job_id IS NULL
-              AND data->>'__param_hash' = $3
-              ${ageCond}
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1`,
-          matchParams
-        );
-        if (match.length > 0) {
-          return coalesceReturn(tx, match[0], {
-            queue: admissionQueue,
-            name: jobName,
-            param_hash: paramHash,
-          }, ev => { coalesceAudit = ev; }, authority);
+    // The admission writes (idempotency, parameter coalesce, delegated capacity, quota, backpressure caps,
+    // parent checks, insert, parent flip) run in one engine transaction (engine-sql/jobs.ts
+    // admitJobInTransaction); the audit is flushed AFTER commit so audit filesystem I/O never runs while
+    // holding the advisory lock. max_stalled is INSERT-only (codex iter 3): an idempotency-key hit returns
+    // the EXISTING row and never mutates the first submitter's durability semantics.
+    const hasMaxStalled = opts?.max_stalled !== undefined && opts.max_stalled !== null;
+    const d = data as Record<string, unknown> | undefined;
+    const queueName = opts?.queue ?? 'default';
+    const admitted = await (trusted?.admitInTransaction ?? jobsAdmission.admitJobInTransaction)(this.engine, {
+      insert: {
+        name: jobName,
+        queue: queueName,
+        status: childStatus,
+        priority: opts?.priority ?? 0,
+        data: withSubmitterLabel(data, authority.kind === 'application'),
+        max_attempts: opts?.max_attempts ?? 3,
+        backoff_type: opts?.backoff_type ?? 'exponential',
+        backoff_delay: opts?.backoff_delay ?? 1000,
+        backoff_jitter: opts?.backoff_jitter ?? 0.2,
+        delay_until: delayUntil?.toISOString() ?? null,
+        parent_job_id: opts?.parent_job_id ?? null,
+        on_child_fail: opts?.on_child_fail ?? 'fail_parent',
+        max_children: opts?.max_children ?? null,
+        // #1737: long handlers get a sane long wall-clock default stamped at submit when the caller didn't pass one.
+        timeout_ms: opts?.timeout_ms ?? defaultTimeoutMsFor(jobName),
+        // #4145: explicit input is clamped to [5s,1h]; absent → handler map default; NULL row = worker-global lease at claim.
+        lock_duration_ms: opts?.lock_duration_ms != null ? clampLockDurationMs(opts.lock_duration_ms) : defaultLockDurationMsFor(jobName),
+        remove_on_complete: opts?.remove_on_complete ?? false,
+        remove_on_fail: opts?.remove_on_fail ?? false,
+        idempotency_key: opts?.idempotency_key ?? null,
+        quiet_hours: opts?.quiet_hours ?? null,
+        stagger_key: opts?.stagger_key ?? null,
+        private_queue_owner_job_id: opts?.private_queue_owner_job_id ?? null,
+        private_queue_owner_token: opts?.private_queue_owner_token ?? null,
+        private_queue_lease_until: opts?.private_queue_lease_ms != null
+          ? new Date(Date.now() + Math.max(1, Math.floor(opts.private_queue_lease_ms))).toISOString()
+          : null,
+        submission_authority: authority,
+        spend_authorization: trusted?.spendAuthorization ? JSON.stringify(trusted.spendAuthorization) : null,
+        max_stalled: hasMaxStalled ? Math.max(1, Math.min(100, Math.floor(opts!.max_stalled as number))) : null,
+      },
+      // Age-bounded to ttl/2: coalescing onto a nearly-TTL-expired row would silently kill the fresh intent (round-2 V7).
+      paramCoalesce: coalesceActive && paramHash
+        ? { paramHash, maxAgeHours: policy.ttlWaitingHours != null ? policy.ttlWaitingHours / 2 : null }
+        : null,
+      quotaMaxWaiting: policy.quotaMaxWaiting ?? null,
+      // Multi-source scope: both payload spellings (camelCase sourceId, snake_case source_id) are read.
+      backpressure: opts?.maxWaiting !== undefined || opts?.maxPending !== undefined
+        ? {
+          sourceId: typeof d?.sourceId === 'string' ? d.sourceId as string : typeof d?.source_id === 'string' ? d.source_id as string : null,
+          ...(opts?.maxPending !== undefined ? { maxPending: opts.maxPending } : {}),
+          ...(opts?.maxWaiting !== undefined ? { maxWaiting: opts.maxWaiting } : {}),
         }
-      }
-
-      await checkDelegatedCapacity(tx, delegatedClientId, delegatedLimit);
-
-      // 1a2. Name-global waiting quota (admission; config-only, no shipped
-      // default — user decision D2C). Counts the name across ALL queues:
-      // fanout producers use per-run private queues (dream-inline-*), so a
-      // queue-scoped count would reset per run and never bind. REJECTION,
-      // not coalesce — quota-coalescing would hand result-consumers an
-      // unrelated row. The name-global advisory lock below serializes
-      // check+insert across concurrent submitters (adversarial finding:
-      // without it, N parallel distinct-payload submits each observed
-      // capacity and inserted, so overshoot was bounded only by attacker
-      // concurrency — defeating the DoS backstop). Serialization cost only
-      // applies to names with a quota configured, i.e. the runaway ones.
-      if (policy.quotaMaxWaiting != null) {
-        // Lock-census (PR6 D5): INTENTIONALLY cross-source AND cross-queue — the quota is a name-global DoS backstop; scoping the key would let per-source submitters overshoot it in parallel.
-        await tx.executeRaw(
-          `SELECT pg_advisory_xact_lock(hashtext('minion_quota:' || $1))`,
-          [jobName]
-        );
-        const quotaRows = await tx.executeRaw<{ count: string }>(
-          `SELECT count(*)::text AS count FROM minion_jobs WHERE name = $1 AND status = 'waiting'`,
-          [jobName]
-        );
-        const waitingTotal = parseInt(quotaRows[0]?.count ?? '0', 10);
-        if (waitingTotal >= policy.quotaMaxWaiting) {
-          throw new QueueQuotaExceededError(jobName, waitingTotal, policy.quotaMaxWaiting);
-        }
-      }
-
-      // 1b. Submission-time backpressure for high-frequency named jobs.
-      // Two guards share the advisory-lock machinery but differ in what they
-      // count and how they scope:
-      //   - maxWaiting (rate cap): counts status='waiting' only. Source scope
-      //     is NULL-as-wildcard — a submission with no source key counts ALL
-      //     rows for (name, queue). Intentional; existing callers rely on it.
-      //   - maxPending (single-flight): counts waiting rows PLUS live-lock
-      //     active rows (lock_until > now()). An expired-lock active belongs
-      //     to a dead/blocked worker and must NOT suppress dispatch — the
-      //     fresh waiting row keeps feeding the waitingClaimable>0 wedge
-      //     detectors (supervisor watchdog, jobs stats) that a suppressed
-      //     queue would otherwise starve. Source scope is EXACT (NULL matches
-      //     only NULL-source rows), so a legacy no-source dispatch can never
-      //     coalesce into an arbitrary per-source row.
-      //
-      // Correctness: two concurrent submitters could both see count < cap and
-      // both insert, violating the cap. `pg_advisory_xact_lock` keyed on
-      // (name, queue, source) serializes concurrent count+insert decisions
-      // for the SAME scope while leaving other scopes fully parallel; both
-      // guards share the key namespace so maxWaiting and maxPending
-      // submitters for one scope serialize against each other. The lock
-      // releases on txn commit/rollback automatically — no cleanup path to
-      // leak.
-      //
-      // Queue scope: the filters include `queue=$2` so a waiting
-      // 'autopilot-cycle' in queue 'default' does NOT suppress submissions
-      // to queue 'shell' with the same name (pre-D2 cross-queue bleed).
-      //
-      // Engine compatibility: PGLite (WASM Postgres 17) supports
-      // pg_advisory_xact_lock, so this works on both engines without branching.
-      if (opts?.maxWaiting !== undefined || opts?.maxPending !== undefined) {
-        const backpressureQueue = opts?.queue ?? 'default';
-        // Multi-source scope: jobs of the same (name, queue) but different
-        // source are independent workstreams (per-source sync/cycle). Counting
-        // them together made a waiting default-source sync swallow every other
-        // source's freshness sync. Both payload spellings are read: sync/
-        // webhook payloads carry camelCase sourceId; per-source autopilot
-        // payloads carry snake_case source_id.
-        const d = data as Record<string, unknown> | undefined;
-        const bpSourceId = typeof d?.sourceId === 'string' ? d.sourceId as string
-          : typeof d?.source_id === 'string' ? d.source_id as string
-          : null;
-        // Lock-census (PR6 D5): COMPLIANT — key already folds the payload source (coalesce($3,'')); the NULL-source wildcard arm is the documented maxWaiting contract above.
-        await tx.executeRaw(
-          `SELECT pg_advisory_xact_lock(hashtext('minion_maxwaiting:' || $1 || ':' || $2 || ':' || coalesce($3, '')))`,
-          [jobName, backpressureQueue, bpSourceId]
-        );
-        const scopeExact = `COALESCE(data->>'sourceId', data->>'source_id') IS NOT DISTINCT FROM $3`;
-        const scopeWildcard = `($3::text IS NULL OR ${scopeExact})`;
-
-        // maxPending first: the stricter, in-flight-aware guard.
-        if (opts?.maxPending !== undefined) {
-          const maxPending = Math.max(1, Math.floor(opts.maxPending));
-          const pendingCond = `(status = 'waiting' OR (status = 'active' AND lock_until > now()))`;
-          const pendingCountRows = await tx.executeRaw<{ count: string }>(
-            `SELECT count(*)::text AS count
-             FROM minion_jobs
-             WHERE name = $1 AND queue = $2 AND ${pendingCond}
-               AND ${scopeExact}`,
-            [jobName, backpressureQueue, bpSourceId]
-          );
-          const pendingCount = parseInt(pendingCountRows[0]?.count ?? '0', 10);
-          if (pendingCount >= maxPending) {
-            const existingPending = await tx.executeRaw<Record<string, unknown>>(
-              `SELECT *, ${LEGACY_AUTHORITY_COLUMN} FROM minion_jobs
-               WHERE name = $1 AND queue = $2 AND ${pendingCond}
-                 AND ${scopeExact}
-               ORDER BY CASE WHEN status = 'waiting' THEN 0 ELSE 1 END, created_at DESC, id DESC
-               LIMIT 1`,
-              [jobName, backpressureQueue, bpSourceId]
-            );
-            if (existingPending.length > 0) {
-              return coalesceReturn(tx, existingPending[0], {
-                queue: backpressureQueue,
-                name: jobName,
-                pending_count: pendingCount,
-                max_pending: maxPending,
-              }, ev => { coalesceAudit = ev; }, authority);
-            }
-          }
-        }
-
-        if (opts?.maxWaiting !== undefined) {
-          const maxWaiting = Math.max(1, Math.floor(opts.maxWaiting));
-          const waitingCountRows = await tx.executeRaw<{ count: string }>(
-            `SELECT count(*)::text AS count
-             FROM minion_jobs
-             WHERE name = $1 AND queue = $2 AND status = 'waiting'
-               AND ${scopeWildcard}`,
-            [jobName, backpressureQueue, bpSourceId]
-          );
-          const waitingCount = parseInt(waitingCountRows[0]?.count ?? '0', 10);
-          if (waitingCount >= maxWaiting) {
-            const existingWaiting = await tx.executeRaw<Record<string, unknown>>(
-              `SELECT *, ${LEGACY_AUTHORITY_COLUMN} FROM minion_jobs
-               WHERE name = $1 AND queue = $2 AND status = 'waiting'
-                 AND ${scopeWildcard}
-               ORDER BY created_at DESC, id DESC
-               LIMIT 1`,
-              [jobName, backpressureQueue, bpSourceId]
-            );
-            if (existingWaiting.length > 0) {
-              return coalesceReturn(tx, existingWaiting[0], {
-                queue: backpressureQueue,
-                name: jobName,
-                waiting_count: waitingCount,
-                max_waiting: maxWaiting,
-              }, ev => { coalesceAudit = ev; }, authority);
-            }
-          }
-        }
-      }
-
-      // 2. Parent lock + depth/cap validation
-      let depth = 0;
-      if (opts?.parent_job_id) {
-        const parentRows = await tx.executeRaw<Record<string, unknown>>(
-          `SELECT * FROM minion_jobs WHERE id = $1 FOR UPDATE`,
-          [opts.parent_job_id]
-        );
-        if (parentRows.length === 0) {
-          throw new Error(`parent_job_id ${opts.parent_job_id} not found`);
-        }
-        const parent = rowToMinionJob(parentRows[0]);
-        if (parent.submission_authority && parent.submission_authority.kind !== 'application') throw new Error('Remote jobs cannot have descendants');
-
-        depth = parent.depth + 1;
-        if (depth > maxSpawnDepth) {
-          throw new Error(`spawn depth ${depth} exceeds maxSpawnDepth ${maxSpawnDepth}`);
-        }
-
-        if (parent.max_children !== null) {
-          const countRows = await tx.executeRaw<{ count: string }>(
-            `SELECT count(*)::text as count FROM minion_jobs
-             WHERE parent_job_id = $1 AND status NOT IN ('completed','failed','dead','cancelled')`,
-            [opts.parent_job_id]
-          );
-          const live = parseInt(countRows[0]?.count ?? '0', 10);
-          if (live >= parent.max_children) {
-            throw new Error(`parent ${opts.parent_job_id} already has ${live} live children (max_children=${parent.max_children})`);
-          }
-        }
-      }
-
-      // 3. Insert child. Use ON CONFLICT for idempotency; if a concurrent submit
-      //    raced past the fast-path SELECT, the unique index catches it here.
-      //    quiet_hours + stagger_key always present (null fallback; schema
-      //    stores NULL). max_stalled is conditional: provided values get
-      //    clamped to [1, 100] and included in the INSERT; omitted values
-      //    skip the column so the schema DEFAULT (5 as of v0.14.1) kicks in.
-      //    Keeps the app layer from hardcoding the schema default constant.
-      //
-      //    Footgun note (codex iter 3): threading max_stalled on INSERT only is
-      //    deliberate. An idempotency-key hit returns the EXISTING row via the
-      //    fast-path SELECT above — we do NOT UPDATE max_stalled on a re-submit,
-      //    because letting a second submitter mutate the first submitter's
-      //    durability semantics is a nasty surprise.
-      const hasMaxStalled = opts?.max_stalled !== undefined && opts.max_stalled !== null;
-      const clampedMaxStalled = hasMaxStalled
-        ? Math.max(1, Math.min(100, Math.floor(opts!.max_stalled as number)))
-        : null;
-
-      const privateQueueLeaseUntil = opts?.private_queue_lease_ms != null
-        ? new Date(Date.now() + Math.max(1, Math.floor(opts.private_queue_lease_ms))).toISOString()
-        : null;
-
-      const baseCols = `name, queue, status, priority, data, max_attempts, backoff_type,
-            backoff_delay, backoff_jitter, delay_until, parent_job_id, on_child_fail,
-            depth, max_children, timeout_ms, lock_duration_ms, remove_on_complete, remove_on_fail, idempotency_key,
-            quiet_hours, stagger_key, private_queue_owner_job_id, private_queue_owner_token, private_queue_lease_until, submission_authority, spend_authorization`;
-      const baseVals = `$1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20::jsonb, $21`;
-      const baseValsWithOwner = `${baseVals}, $22, $23, $24, $25::jsonb, $26::text::jsonb`;
-      const cols = hasMaxStalled ? `${baseCols}, max_stalled` : baseCols;
-      const vals = hasMaxStalled ? `${baseValsWithOwner}, $27` : baseValsWithOwner;
-
-      const insertSql = opts?.idempotency_key
-        ? `INSERT INTO minion_jobs (${cols})
-           VALUES (${vals})
-           ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
-           RETURNING *`
-        : `INSERT INTO minion_jobs (${cols})
-           VALUES (${vals})
-           RETURNING *`;
-
-      const params: unknown[] = [
-        jobName,
-        opts?.queue ?? 'default',
-        childStatus,
-        opts?.priority ?? 0,
-        data ?? {},
-        opts?.max_attempts ?? 3,
-        opts?.backoff_type ?? 'exponential',
-        opts?.backoff_delay ?? 1000,
-        opts?.backoff_jitter ?? 0.2,
-        delayUntil?.toISOString() ?? null,
-        opts?.parent_job_id ?? null,
-        opts?.on_child_fail ?? 'fail_parent',
-        depth,
-        opts?.max_children ?? null,
-        // #1737: long handlers (subagent, embed-backfill, autopilot-cycle) get a
-        // sane long wall-clock default stamped at submit when the caller didn't
-        // pass one, so they aren't killed mid-progress by the short null-default.
-        opts?.timeout_ms ?? defaultTimeoutMsFor(jobName),
-        // #4145: same three-layer pattern for the lock lease. Explicit input
-        // is clamped to [5s,1h]; absent → handler map default; NULL row =
-        // worker-global lockDuration at claim. INSERT-only (see the
-        // max_stalled footgun note above): an idempotency-key re-submit
-        // never mutates the first submitter's lease.
-        opts?.lock_duration_ms != null
-          ? clampLockDurationMs(opts.lock_duration_ms)
-          : defaultLockDurationMsFor(jobName),
-        opts?.remove_on_complete ?? false,
-        opts?.remove_on_fail ?? false,
-        opts?.idempotency_key ?? null,
-        opts?.quiet_hours ?? null,
-        opts?.stagger_key ?? null,
-        opts?.private_queue_owner_job_id ?? null,
-        opts?.private_queue_owner_token ?? null,
-        privateQueueLeaseUntil,
-        authority,
-        trusted?.spendAuthorization ? JSON.stringify(trusted.spendAuthorization) : null,
-      ];
-      if (hasMaxStalled) params.push(clampedMaxStalled);
-
-      // ON CONFLICT DO NOTHING returns 0 rows: a concurrent submit won the
-      // race, and its row goes through the same coalesce rule (third path).
-      const outcome = await insertOrCoalesce(tx, insertSql, params, opts?.idempotency_key, authority);
-      if ('coalesced' in outcome) return outcome.coalesced;
-
-      const child = rowToMinionJob(outcome.inserted);
-
-      // 4. Flip parent to waiting-children if this is a fresh child insert.
-      //    Only transition from non-terminal, non-already-waiting-children states.
-      if (opts?.parent_job_id) {
-        await tx.executeRaw(
-          `UPDATE minion_jobs SET status = 'waiting-children', updated_at = now()
-           WHERE id = $1 AND status IN ('waiting','active','delayed')`,
-          [opts.parent_job_id]
-        );
-      }
-
-      return child;
+        : null,
+      maxSpawnDepth,
+    }, {
+      ...(delegatedClientId ? {
+        // Client lock spans grant validation, capacity check and insertion.
+        lock: (tx: BrainEngine) => lockDelegatedSubmission(tx, delegatedClientId, jobName, data),
+        checkCapacity: (tx: BrainEngine, limit: number | null) => checkDelegatedCapacity(tx, delegatedClientId, limit),
+      } : {}),
+      decide: (tx, row) => decideCoalesce(tx, row, authority),
+      parentAuthorityKind: raw => parseSubmissionAuthority(raw)?.kind ?? null,
     });
-
+    const result = rowToMinionJob(admitted.row);
+    if (admitted.coalesced) result.coalesced = true;
+    const coalesceAudit: CoalesceAuditEvent | null = admitted.audit;
     // Deferred audit flush — after commit, advisory lock released, connection
     // returned to the pool. A hung/slow audit volume degrades only this one
     // submission's latency, never the queue.
@@ -743,11 +462,12 @@ export class MinionQueue {
 
   /** Remove a job. Only terminal statuses can be removed. */
   async removeJob(id: number): Promise<boolean> {
-    const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `DELETE FROM minion_jobs WHERE id = $1 AND status IN ('completed', 'dead', 'cancelled', 'failed') RETURNING id`,
-      [id]
-    );
-    return rows.length > 0;
+    return this.engine.transaction(async tx => {
+      const [row] = await tx.executeRaw<{ backfill: Record<string, unknown> | null }>(
+        `DELETE FROM minion_jobs WHERE id = $1 AND status IN ('completed', 'dead', 'cancelled', 'failed') RETURNING ${REMOVED_BACKFILL_SPEND}`, [id]);
+      if (row?.backfill) await keepRemovedBackfillSpend(tx, [row.backfill]);
+      return !!row;
+    });
   }
 
   /**
@@ -765,8 +485,8 @@ export class MinionQueue {
    *
    * Returns the *root* (the job matching id), not an arbitrary descendant.
    */
-  async cancelJob(id: number, opts?: { ownerClientId?: string }): Promise<MinionJob | null> {
-    const cancelled = await this.cancelJobs([id], opts?.ownerClientId ? { ownerClientId: opts.ownerClientId } : undefined);
+  async cancelJob(id: number, opts?: { owner?: JobOwner; ownerClientId?: string; ownerActor?: JobActor }): Promise<MinionJob | null> {
+    const cancelled = await this.cancelJobs([id], { rootStatuses: NON_TERMINAL_STATUSES, ...opts });
     const root = cancelled.find(j => j.id === id);
     return root ?? null;
   }
@@ -782,6 +502,7 @@ export class MinionQueue {
    * retain the queue's normal bookkeeping semantics.
    */
   async reconcilePrivateQueue(queueName: string, reason: string): Promise<MinionJob[]> {
+    requireLegacyPart5Sql(this.engine, 'listOpenJobIdsInQueue');
     if (!isDreamInlinePrivateQueue(queueName)) {
       throw new Error(`refusing to reconcile non-private queue '${queueName}'`);
     }
@@ -878,6 +599,7 @@ export class MinionQueue {
     reason?: string;
     maxQueues?: number;
   } = {}): Promise<PrivateQueueRecoveryResult> {
+    requireLegacyPart5Sql(this.engine, 'listOwnedPrivateQueues');
     await assertNoUnreviewedJobs(this.engine);
     const result: PrivateQueueRecoveryResult = {
       scanned_queues: 0,
@@ -949,6 +671,7 @@ export class MinionQueue {
   async classifyPrivateQueueForRecovery(
     queueName: string,
   ): Promise<'orphan' | 'live' | 'unowned' | 'not_orphan'> {
+    requireLegacyPart5Sql(this.engine, 'readPrivateQueueState');
     const rows = await this.engine.executeRaw<{
       active_healthy: string | number;
       owner_ids: unknown;
@@ -1025,7 +748,7 @@ export class MinionQueue {
    * every surface keyed on a reason prefix (jobs stats, doctor) would
    * silently report zero without this parameter.
    */
-  async cancelJobs(ids: number[], opts?: { reason?: string; rootStatuses?: MinionJobStatus[]; ownerClientId?: string }): Promise<MinionJob[]> {
+  async cancelJobs(ids: number[], opts?: { reason?: string; rootStatuses?: MinionJobStatus[]; owner?: JobOwner; ownerClientId?: string; ownerActor?: JobActor }): Promise<MinionJob[]> {
     if (ids.length === 0) return [];
     // opts.rootStatuses re-checks each ROOT id's status ATOMICALLY inside the
     // cancel UPDATE's CTE seed. The waiting-TTL sweep passes ['waiting'] to
@@ -1035,20 +758,19 @@ export class MinionQueue {
     // NULLed under the running handler). Operator cancels omit it — killing
     // an active job is exactly what `jobs cancel` means.
     //
-    // opts.ownerClientId (#4098) fences the CTE SEED on
-    // `data->>'__owner_client_id'`: an agent-scoped caller can cancel only
-    // roots it owns. Descendants of an owned root cascade regardless of their
-    // own data payload — the recursion follows the owned root, which is the
-    // semantic the delegating agent expects (its job tree, not per-row tags).
+    // opts.owner (#4098, GST-4010) fences the CTE SEED on jobOwnedSql: a fenced remote caller can cancel only roots it
+    // owns; the older ownerClientId / ownerActor pair still fences, as that OAuth client. Descendants of an owned root
+    // cascade regardless of their own data payload: the recursion follows the owned root, the delegating agent's job tree.
     const rootStatuses = opts?.rootStatuses ?? null;
-    const ownerClientId = opts?.ownerClientId ?? null;
+    const owner: JobOwner | undefined = opts?.owner ?? (opts?.ownerClientId
+      ? { principal: { kind: 'oauth_client', id: opts.ownerClientId }, clientId: opts.ownerClientId, actor: opts.ownerActor ?? NO_JOB_ACTOR } : undefined);
     return this.engine.transaction(async (tx) => {
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `WITH RECURSIVE descendants AS (
           SELECT id, 0 AS d FROM minion_jobs
            WHERE id = ANY($1::int[])
              AND ($3::text[] IS NULL OR status = ANY($3::text[]))
-             AND ($4::text IS NULL OR data->>'__owner_client_id' = $4::text)
+             ${owner ? `AND ${jobOwnedSql(4)}` : ''}
           UNION ALL
           SELECT m.id, descendants.d + 1
             FROM minion_jobs m
@@ -1070,10 +792,10 @@ export class MinionQueue {
          WHERE id IN (SELECT id FROM descendants)
            AND status IN ('waiting','active','delayed','waiting-children','paused')
          RETURNING *`,
-        [ids, opts?.reason ?? null, rootStatuses, ownerClientId]
+        [ids, opts?.reason ?? null, rootStatuses, ...(owner ? jobOwnerParams(owner) : [])]
       );
       if (rows.length === 0) return [];
-
+      await interruptBackfills(tx, rows);
       // v0.15: emit child_done(outcome='cancelled') for every cancelled row
       // that had a parent. Without this, an aggregator waiting for N
       // child_done messages hangs forever when a child is cancelled (codex
@@ -1145,6 +867,7 @@ export class MinionQueue {
    * (the channel where the notice prints); this method just sweeps.
    */
   async handleWaitingTTL(opts?: { maxPerTick?: number }): Promise<{ cancelled: number; by_name: Record<string, number> }> {
+    requireLegacyPart5Sql(this.engine, 'listStaleWaitingJobIds');
     await assertNoUnreviewedJobs(this.engine);
     const maxPerTick = Math.max(1, Math.floor(opts?.maxPerTick ?? 500));
     const ttlNames = await resolveTtlNames(this.engine);
@@ -1216,6 +939,7 @@ export class MinionQueue {
       if (!prior) return null;
       await authorizeJobExecution(tx, rowToMinionJob(prior));
       if (!await admitDelegatedRetry(tx, id)) return null;
+      if (prior.status === 'failed' || prior.status === 'dead') await interruptBackfills(tx, [prior]);
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET status = 'waiting', error_text = NULL,
           lock_token = NULL, lock_until = NULL, delay_until = NULL,
@@ -1231,6 +955,7 @@ export class MinionQueue {
 
   /** Prune old jobs in terminal statuses. Returns count of deleted rows. */
   async prune(opts?: { olderThan?: Date; status?: MinionJobStatus[]; dryRun?: boolean }): Promise<number> {
+    requireLegacyPart5Sql(this.engine, 'pruneJobs');
     const statuses = opts?.status ?? ['completed', 'dead', 'cancelled'];
     const olderThan = opts?.olderThan ?? new Date(Date.now() - 30 * 86400000);
 
@@ -1238,21 +963,18 @@ export class MinionQueue {
     // Silent-ignoring a safety flag on a delete path is data loss.
     if (opts?.dryRun) {
       const rows = await this.engine.executeRaw<{ count: string }>(
-        `SELECT count(*)::text as count FROM minion_jobs
-         WHERE status = ANY($1) AND updated_at < $2`,
-        [statuses, olderThan.toISOString()]
-      );
+        `SELECT count(*)::text as count FROM minion_jobs WHERE status = ANY($1) AND updated_at < $2`, [statuses, olderThan.toISOString()]);
       return parseInt(rows[0]?.count ?? '0', 10);
     }
 
     // A completed dream synthesis child is the record that its transcript was
     // synthesized. Archive the key before the row goes, or the next cycle
     // pays to synthesize the transcript again.
-    const rows = await this.engine.executeRaw<{ count: string }>(
-      `WITH pruned AS (
+    return this.engine.transaction(async tx => {
+      const [row] = await tx.executeRaw<{ count: number; backfills: Record<string, unknown>[] | null }>(`WITH pruned AS (
          DELETE FROM minion_jobs
          WHERE status = ANY($1) AND updated_at < $2
-         RETURNING name, status, data, idempotency_key, finished_at
+         RETURNING name, status, data, idempotency_key, finished_at, ${REMOVED_BACKFILL_SPEND}
        ), archived AS (
          INSERT INTO dream_synthesis_completions (source_id, idempotency_key, completed_at)
          SELECT COALESCE(NULLIF(data->>'source_id', ''), 'default'), idempotency_key, COALESCE(finished_at, now())
@@ -1260,10 +982,10 @@ export class MinionQueue {
           WHERE name = 'subagent' AND status = 'completed' AND idempotency_key LIKE 'dream:synth%'
          ON CONFLICT DO NOTHING
        )
-       SELECT count(*)::text as count FROM pruned`,
-      [statuses, olderThan.toISOString()]
-    );
-    return parseInt(rows[0]?.count ?? '0', 10);
+       SELECT count(*)::int AS count, jsonb_agg(backfill) FILTER (WHERE backfill IS NOT NULL) AS backfills FROM pruned`, [statuses, olderThan.toISOString()]);
+      await keepRemovedBackfillSpend(tx, row.backfills ?? []);
+      return row.count;
+    });
   }
 
   /** Get job statistics. */
@@ -1283,6 +1005,7 @@ export class MinionQueue {
       drained_completed: number; drained_failed: number; drained_dead: number; drained_cancelled: number;
       waiting_now: number; oldest_waiting_minutes: number | null }>;
     queue_health: { waiting: number; active: number; stalled: number };
+    by_queue: QueueFamilyStats[];
     /**
      * issue #1801 — QUEUE-SCOPED wedge signature for the `jobs stats` WEDGED
      * line. by_status/by_type/queue_health above stay GLOBAL (dashboard
@@ -1299,6 +1022,7 @@ export class MinionQueue {
       minutes_since_completion: number | null;
     };
   }> {
+    requireLegacyPart5Sql(this.engine, 'readJobStats');
     const since = opts?.since ?? new Date(Date.now() - 86400000);
     const wedgeQueue = opts?.queue ?? 'default';
 
@@ -1410,6 +1134,7 @@ export class MinionQueue {
         active: by_status['active'] ?? 0,
         stalled,
       },
+      by_queue: await (await import('./queue-families.ts')).queueFamilyStats(this.engine, since),
       wedge: {
         queue: wedgeQueue,
         active_healthy: parseInt(wr.active_healthy ?? '0', 10),
@@ -1440,7 +1165,11 @@ export class MinionQueue {
    * The map binds as a RAW object (never JSON.stringify into ::jsonb — the
    * postgres.js double-encode trap; PGLite hides it, real PG does not).
    */
-  async claim(lockToken: string, lockDurationMs: number, queue: string, registeredNames: string[]): Promise<MinionJob | null> {
+  /** `excludeWatchdogSuspects`: a worker with jobs in flight never claims a job marked by a shared watchdog drain (watchdog-attribution.ts).
+   *  `suspectWaitMs` (GST-2529): once a marked job this worker could claim has waited that long since its requeue, a worker with
+   *  jobs in flight claims nothing, so it drains, and one with nothing in flight takes that job first, so it runs alone and soon.
+   *  `excludeNames`: skip these job names (the worker's long-job lane reservation, lanes.ts). */
+  async claim(lockToken: string, lockDurationMs: number, queue: string, registeredNames: string[], opts: { excludeWatchdogSuspects?: boolean; suspectWaitMs?: number; excludeNames?: string[] } = {}): Promise<MinionJob | null> {
     if (registeredNames.length === 0) return null;
     await assertNoUnreviewedJobs(this.engine);
 
@@ -1459,6 +1188,14 @@ export class MinionQueue {
     // submit surfaces clamp already, but a bypass-written row (direct SQL
     // repair, foreign tooling) must not grant a ~24-day lease to a worker
     // that crashes before its first renewal (or a 1ms one that thrashes).
+    const excludeNames = opts.excludeNames?.length ? opts.excludeNames : null;
+    const params: unknown[] = [lockToken, lockDurationMs, queue, registeredNames, HANDLER_DEFAULT_TIMEOUT_MS, HANDLER_DEFAULT_LOCK_DURATION_MS, ...legacyDefaultClaimParams()];
+    const param = (value: unknown) => `$${params.push(value)}`;
+    const mark = opts.excludeWatchdogSuspects || opts.suspectWaitMs !== undefined ? param(WATCHDOG_SUSPECT_MARK) : '';
+    const overdue = opts.suspectWaitMs === undefined ? null : overdueSuspectSql(mark, param(opts.suspectWaitMs));
+    const suspects = !opts.excludeWatchdogSuspects ? '' : ` AND ${unmarkedJobSql(mark)}${overdue ? ` AND NOT EXISTS (SELECT 1 FROM minion_jobs s WHERE s.queue = $3
+           AND s.status = 'waiting' AND s.submission_authority IS NOT NULL AND s.name = ANY($4) AND ${overdue})` : ''}`;
+    const names = excludeNames ? ` AND NOT (name = ANY(${param(excludeNames)}))` : '';
     const rows = await this.engine.executeRawDirect<Record<string, unknown>>(
       `UPDATE minion_jobs SET
         status = 'active',
@@ -1478,16 +1215,31 @@ export class MinionQueue {
         updated_at = now()
        WHERE id = (
          SELECT id FROM minion_jobs
-         WHERE queue = $3 AND status = 'waiting' AND submission_authority IS NOT NULL AND name = ANY($4)
-         ORDER BY priority ASC, created_at ASC
+         WHERE queue = $3 AND status = 'waiting' AND submission_authority IS NOT NULL AND name = ANY($4)${suspects}${names}
+         ORDER BY ${overdue && !opts.excludeWatchdogSuspects ? `${overdue} DESC, ` : ''}priority ASC, created_at ASC
          FOR UPDATE SKIP LOCKED
          LIMIT 1
        )
        RETURNING *`,
-      [lockToken, lockDurationMs, queue, registeredNames, HANDLER_DEFAULT_TIMEOUT_MS, HANDLER_DEFAULT_LOCK_DURATION_MS, ...legacyDefaultClaimParams()]
+      params,
     );
     return rows.length > 0 ? rowToMinionJob(rows[0]) : null;
   }
+
+  /** GST-2529: whether a marked job this worker could claim has waited `suspectWaitMs` since its requeue. The worker asks at most every
+   *  few seconds and passes `suspectWaitMs` to `claim` only when one has, so a claim with no such job keeps the claim index's order. */
+  async hasOverdueWatchdogSuspect(queue: string, registeredNames: string[], suspectWaitMs: number): Promise<boolean> {
+    if (registeredNames.length === 0) return false;
+    const rows = await this.engine.executeRaw<{ overdue: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM minion_jobs WHERE queue = $1 AND status = 'waiting' AND submission_authority IS NOT NULL AND name = ANY($2)
+         AND ${overdueSuspectSql('$3', '$4')}) AS overdue`,
+      [queue, registeredNames, WATCHDOG_SUSPECT_MARK, suspectWaitMs],
+    );
+    return rows[0]?.overdue === true;
+  }
+
+  /** A co-runner of a watchdog drain back to waiting, marked, no attempt burned (token-fenced). */
+  releaseWatchdogClaim(id: number, lockToken: string, errorText: string): Promise<boolean> { return releaseWatchdogClaim(this.engine, id, lockToken, errorText); }
 
   /**
    * Dead-letter active jobs whose timeout_at has passed.
@@ -1502,6 +1254,7 @@ export class MinionQueue {
    * but will be caught the next one (after re-claim). Never double-handled.
    */
   async handleTimeouts(): Promise<MinionJob[]> {
+    requireLegacyPart5Sql(this.engine, 'killTimedOutJobs');
     await assertNoUnreviewedJobs(this.engine);
     return this.engine.transaction(async (tx) => {
       // #1737: count the timed-out run as a spent attempt (terminal, no retry).
@@ -1516,7 +1269,7 @@ export class MinionQueue {
       // SKIP LOCKED subselect — see killJobs() for the shared tail.
       const candidates = await tx.executeRaw<{ id: number; parent_job_id: number | null }>(
         `SELECT id, parent_job_id FROM minion_jobs
-          WHERE status = 'active'
+          WHERE status = 'active' AND queue <> '${LEASE_BEACON_QUEUE}'
             AND timeout_at IS NOT NULL
             AND timeout_at < now()
             AND lock_until > now()`
@@ -1574,6 +1327,7 @@ export class MinionQueue {
     outcome: ChildOutcome,
     errorText: string,
   ): Promise<void> {
+    await interruptBackfills(tx, rows);
     const parentIds = new Set<number>();
     for (const r of rows) {
       const parentJobId = r.parent_job_id as number | null;
@@ -1642,13 +1396,14 @@ export class MinionQueue {
    *   timeout_ms null  -> 2 * lockDurationMs * max_stalled
    */
   async handleWallClockTimeouts(lockDurationMs: number): Promise<MinionJob[]> {
+    requireLegacyPart5Sql(this.engine, 'killWallClockJobs');
     await assertNoUnreviewedJobs(this.engine);
     return this.engine.transaction(async (tx) => {
       // W0 (D5.12): same parents-first discover/lock/kill shape as
       // handleTimeouts; shared tail in killJobs().
       const candidates = await tx.executeRaw<{ id: number; parent_job_id: number | null }>(
         `SELECT id, parent_job_id FROM minion_jobs
-          WHERE status = 'active'
+          WHERE status = 'active' AND queue <> '${LEASE_BEACON_QUEUE}'
             AND started_at IS NOT NULL
             AND EXTRACT(EPOCH FROM (now() - started_at)) * 1000 > ${WALL_CLOCK_THRESHOLD_MS_SQL}`,
         [lockDurationMs]
@@ -1700,7 +1455,7 @@ export class MinionQueue {
    * stranding the parent in waiting-children forever.
    */
   async completeJob(id: number, lockToken: string, result?: Record<string, unknown>): Promise<MinionJob | null> {
-    return this.engine.transaction(async (tx) => {
+    return retryOnStalePlan(() => this.engine.transaction(async (tx) => {
       // Peek at parent_job_id before the UPDATE so we can lock the parent row
       // FIRST. Without this SELECT FOR UPDATE, two siblings completing
       // concurrently each see the other as still active (pre-commit snapshot
@@ -1726,7 +1481,7 @@ export class MinionQueue {
         [result ?? null, id, lockToken]
       );
       if (rows.length === 0) return null;
-
+      await interruptBackfills(tx, rows);
       const completed = rowToMinionJob(rows[0]);
 
       if (completed.parent_job_id) {
@@ -1783,19 +1538,17 @@ export class MinionQueue {
       // The child_done we just inserted lives in the *parent's* inbox row,
       // so it survives the child cascade-delete.
       if (completed.remove_on_complete) {
-        await tx.executeRaw(
-          `DELETE FROM minion_jobs WHERE id = $1`,
-          [completed.id]
-        );
+        await keepRemovedBackfillSpend(tx, rows);
+        await tx.executeRaw(`DELETE FROM minion_jobs WHERE id = $1`, [completed.id]);
       }
 
       return completed;
-    });
+    }));
   }
 
   /**
    * Fail a job (token-fenced). All side effects atomic in one transaction:
-   *   1. UPDATE child to 'delayed' (retry) | 'failed' | 'dead'
+   *   1. UPDATE child to 'delayed' (retry) | 'failed' | 'dead'; `result` (a handler result that reported a failure, #7188) is kept
    *   2. If terminal AND parent_job_id, run on_child_fail policy:
    *      - 'fail_parent' → mark parent 'failed' (via failParent SQL)
    *      - 'remove_dep'  → null out parent_job_id (via removeChildDependency SQL)
@@ -1812,9 +1565,10 @@ export class MinionQueue {
     lockToken: string,
     errorText: string,
     newStatus: 'delayed' | 'failed' | 'dead',
-    backoffMs?: number
+    backoffMs?: number,
+    result?: Record<string, unknown>,
   ): Promise<MinionJob | null> {
-    return this.engine.transaction(async (tx) => {
+    return retryOnStalePlan(() => this.engine.transaction(async (tx) => {
       // Lock the parent row first so concurrent sibling completions/failures
       // serialize on the parent — same race fix as completeJob.
       const peek = await tx.executeRaw<{ parent_job_id: number | null }>(
@@ -1836,13 +1590,14 @@ export class MinionQueue {
           delay_until = CASE WHEN $1 = 'delayed' THEN now() + ($4::double precision * interval '1 millisecond') ELSE NULL END,
           finished_at = CASE WHEN $1 IN ('failed', 'dead') THEN now() ELSE NULL END,
           started_at = CASE WHEN $1 = 'delayed' THEN NULL ELSE started_at END,
+          result = COALESCE($7::jsonb, result),
           lock_token = NULL, lock_until = NULL, updated_at = now()
          WHERE id = $5 AND status = 'active' AND lock_token = $6
          RETURNING *`,
-        [newStatus, errorText, errorText, backoffMs ?? 0, id, lockToken]
+        [newStatus, errorText, errorText, backoffMs ?? 0, id, lockToken, result ?? null]
       );
       if (rows.length === 0) return null;
-
+      await interruptBackfills(tx, rows);
       const failed = rowToMinionJob(rows[0]);
       const terminal = newStatus === 'failed' || newStatus === 'dead';
 
@@ -1873,7 +1628,7 @@ export class MinionQueue {
 
         if (failed.on_child_fail === 'fail_parent') {
           await tx.executeRaw(
-            `UPDATE minion_jobs SET status = 'failed',
+            `UPDATE minion_jobs SET status = 'failed', lock_token = NULL, lock_until = NULL,
               error_text = $1, finished_at = now(), updated_at = now()
              WHERE id = $2 AND status = 'waiting-children'`,
             [`child job ${failed.id} failed: ${errorText}`, failed.parent_job_id]
@@ -1918,14 +1673,12 @@ export class MinionQueue {
 
       // remove_on_fail cleanup AFTER parent hook.
       if (terminal && failed.remove_on_fail) {
-        await tx.executeRaw(
-          `DELETE FROM minion_jobs WHERE id = $1`,
-          [failed.id]
-        );
+        await keepRemovedBackfillSpend(tx, rows);
+        await tx.executeRaw(`DELETE FROM minion_jobs WHERE id = $1`, [failed.id]);
       }
 
       return failed;
-    });
+    }));
   }
 
   /**
@@ -1980,6 +1733,7 @@ export class MinionQueue {
    * a key for weeks must not accumulate one stack entry per retry).
    */
   async deferJob(id: number, lockToken: string, note: string, delayMs: number): Promise<MinionJob | null> {
+    requireLegacyPart5Sql(this.engine, 'delayActiveJob');
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET
         status = 'delayed', error_text = $1,
@@ -2119,6 +1873,7 @@ export class MinionQueue {
 
   /** Detect and handle stalled jobs. Single CTE, no off-by-one. Returns affected jobs. */
   async handleStalled(graceMsOverride?: number): Promise<{ requeued: MinionJob[]; dead: MinionJob[] }> {
+    requireLegacyPart5Sql(this.engine, 'resolveStrandedParents');
     await assertNoUnreviewedJobs(this.engine);
     // W0 fix-wave (Tier-1 #4): the dead-letter branch previously emitted NO
     // child_done and never unblocked aggregator parents — a child that died
@@ -2132,19 +1887,24 @@ export class MinionQueue {
     // override; the worker sweep resolves from env/default.
     const graceMs = graceMsOverride ?? resolveStallReclaimGraceMs();
     return this.engine.transaction(async (tx) => {
+      // GBRA-133: a drain-lease holder record whose lease lock is gone or expired outlived a killed holder; nothing else removes it.
+      await tx.executeRaw(`DELETE FROM minion_jobs b WHERE b.queue = '${LEASE_BEACON_QUEUE}' AND b.status = 'active' AND b.lock_until < now()
+        AND NOT EXISTS (SELECT 1 FROM gbrain_cycle_locks l WHERE l.acquisition_token::text = b.lock_token AND l.ttl_expires_at > now())`);
       const candidates = await tx.executeRaw<{ id: number; parent_job_id: number | null; stalled_counter: number; max_stalled: number }>(
         `SELECT id, parent_job_id, stalled_counter, max_stalled
            FROM minion_jobs
-          WHERE status = 'active'
+          WHERE status = 'active' AND queue <> '${LEASE_BEACON_QUEUE}'
             AND lock_until < now() - ($1::double precision * interval '1 millisecond')`,
         [graceMs]
       );
       if (candidates.length === 0) return { requeued: [], dead: [] };
-      const ids = candidates.map(c => c.id);
+      // GBRA-130 A-30: the claims of a worker that held several (a kernel OOM kill) requeue marked, no stall counted.
+      const coRunners = await requeueCoRunnerStalls(tx, candidates, graceMs);
+      const ids = coRunners.rest.map(c => c.id);
       // Only the dead-letter branch touches parents; lock just those, sorted.
       await this.lockParentsOrdered(
         tx,
-        candidates.filter(c => Number(c.stalled_counter) + 1 >= Number(c.max_stalled)),
+        coRunners.rest.filter(c => Number(c.stalled_counter) + 1 >= Number(c.max_stalled)),
       );
 
       const requeuedRows = await tx.executeRaw<Record<string, unknown>>(
@@ -2183,8 +1943,9 @@ export class MinionQueue {
       // THE FIX: stall-death now notifies + unblocks parents like every
       // other terminal kill. Outcome 'dead' (not 'timeout') so consumers can
       // distinguish "died via max-stall" from "timed out during run".
+      await interruptBackfills(tx, [...coRunners.requeued, ...requeuedRows]);
       await this.killJobs(tx, deadRows, 'dead', 'max stalled count exceeded');
-      return { requeued: requeuedRows.map(rowToMinionJob), dead: deadRows.map(rowToMinionJob) };
+      return { requeued: [...coRunners.requeued, ...requeuedRows].map(rowToMinionJob), dead: deadRows.map(rowToMinionJob) };
     }).then(async (result) => {
       // W0 ship-review (data-migration): the per-kill unblock above is
       // forward-only — parents stranded in 'waiting-children' by PRE-upgrade
@@ -2217,6 +1978,7 @@ export class MinionQueue {
    * on_child_fail='continue'/'ignore' doesn't strand the parent.
    */
   async resolveParent(parentId: number): Promise<MinionJob | null> {
+    requireLegacyPart5Sql(this.engine, 'resolveParentJob');
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `UPDATE minion_jobs SET status = 'waiting', started_at = NULL, updated_at = now()
        WHERE id = $1 AND status = 'waiting-children'
@@ -2233,8 +1995,9 @@ export class MinionQueue {
 
   /** Fail the parent when a child fails with fail_parent policy. */
   async failParent(parentId: number, childId: number, errorText: string): Promise<MinionJob | null> {
+    requireLegacyPart5Sql(this.engine, 'failParentJob');
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `UPDATE minion_jobs SET status = 'failed',
+      `UPDATE minion_jobs SET status = 'failed', lock_token = NULL, lock_until = NULL,
         error_text = $1, finished_at = now(), updated_at = now()
        WHERE id = $2 AND status = 'waiting-children'
        RETURNING *`,
@@ -2294,6 +2057,7 @@ export class MinionQueue {
 
   /** Read unread inbox messages for a job. Token-fenced. Marks messages as read. */
   async readInbox(jobId: number, lockToken: string): Promise<InboxMessage[]> {
+    requireLegacyPart5Sql(this.engine, 'readJobInbox');
     // Verify lock ownership
     const lockCheck = await this.engine.executeRaw<{ id: number }>(
       `SELECT id FROM minion_jobs WHERE id = $1 AND lock_token = $2 AND status = 'active'`,
@@ -2348,6 +2112,7 @@ export class MinionQueue {
 
   /** Remove a child's dependency on its parent. */
   async removeChildDependency(childId: number): Promise<void> {
+    requireLegacyPart5Sql(this.engine, 'detachChildJob');
     await this.engine.executeRaw(
       `UPDATE minion_jobs SET parent_job_id = NULL, updated_at = now() WHERE id = $1`,
       [childId]
@@ -2403,6 +2168,7 @@ export class MinionQueue {
    * fence; the in-memory check just gives a faster error.
    */
   async addAttachment(jobId: number, input: AttachmentInput): Promise<Attachment> {
+    requireLegacyPart5Sql(this.engine, 'listJobAttachmentNames');
     await this.ensureSchema();
 
     // Verify job exists (FK guarantees this on insert too, but explicit error is clearer)
@@ -2440,6 +2206,7 @@ export class MinionQueue {
 
   /** List attachments for a job (metadata only, no bytes). */
   async listAttachments(jobId: number): Promise<Attachment[]> {
+    requireLegacyPart5Sql(this.engine, 'listJobAttachments');
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `SELECT id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at
        FROM minion_attachments
@@ -2455,6 +2222,7 @@ export class MinionQueue {
    * The bytes are returned as a Buffer (Uint8Array under the hood).
    */
   async getAttachment(jobId: number, filename: string): Promise<{ meta: Attachment; bytes: Buffer } | null> {
+    requireLegacyPart5Sql(this.engine, 'getJobAttachment');
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
       `SELECT id, job_id, filename, content_type, storage_uri, size_bytes, sha256, created_at, content
        FROM minion_attachments
@@ -2480,45 +2248,11 @@ export class MinionQueue {
 
   /** Delete an attachment by job + filename. Returns true if a row was removed. */
   async deleteAttachment(jobId: number, filename: string): Promise<boolean> {
+    requireLegacyPart5Sql(this.engine, 'deleteJobAttachment');
     const rows = await this.engine.executeRaw<{ id: number }>(
       `DELETE FROM minion_attachments WHERE job_id = $1 AND filename = $2 RETURNING id`,
       [jobId, filename]
     );
     return rows.length > 0;
   }
-}
-
-/**
- * issue #1801 / CLI→MCP gap-closure wave (CEO-F7) — derive the wedged-queue
- * boolean from getStats().wedge, shared by `gbrain jobs stats` and the
- * get_job_stats op so the two surfaces can never disagree. A queue is wedged
- * when a worker is alive but claiming nothing while work waits:
- * zero live-lock active rows, waiting > 0, and the last completion is older
- * than the threshold (or absent). Threshold matches the doctor wedged_queue
- * check: GBRAIN_WEDGED_QUEUE_WARN_MINUTES (server-side env), default 15.
- *
- * Queue honesty (agent-first operator wave E5): when the caller knows no
- * worker is running for the queue (`workerAlive: false` — always on PGLite
- * unless a `gbrain jobs work` drain is live), waiting work is `no_worker`, not
- * wedged: nothing is stuck, nothing is running it. Omitted liveness keeps the
- * pre-E5 derivation (doctor's wedged_queue check).
- */
-export function deriveWedgeSignal(wedge: {
-  queue?: string;
-  active_healthy: number;
-  waiting: number;
-  minutes_since_completion: number | null;
-}, liveness: { workerAlive?: boolean } = {}): { wedged: boolean; no_worker: boolean; wedge_threshold_minutes: number; private_queue: boolean } {
-  const raw = parseInt(process.env.GBRAIN_WEDGED_QUEUE_WARN_MINUTES ?? '', 10);
-  const wedge_threshold_minutes = Number.isFinite(raw) && raw > 0 ? raw : 15;
-  // A dream-inline private queue is parent-owned: no shared worker will ever
-  // claim it, so "wedged — restart the worker" is impossible advice (the
-  // incident bug class). Surface it as private_queue instead so every consumer
-  // (jobs stats, get_job_stats op, doctor) points at reconciliation.
-  const private_queue = wedge.queue !== undefined && isDreamInlinePrivateQueue(wedge.queue);
-  const mins = wedge.minutes_since_completion;
-  const no_worker = !private_queue && liveness.workerAlive === false && wedge.waiting > 0;
-  const wedged = !private_queue && !no_worker && wedge.active_healthy === 0 && wedge.waiting > 0
-    && (mins === null || mins > wedge_threshold_minutes);
-  return { wedged, no_worker, wedge_threshold_minutes, private_queue };
 }

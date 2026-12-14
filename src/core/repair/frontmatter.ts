@@ -25,7 +25,9 @@
  * exact bytes plus the page fields an import would store, bound to the page
  * revision) is hashed; a file whose import would need a canonical overlay,
  * or that no rule fixes, is `needs_review` with the exact manual fix and is
- * never written.
+ * never written. LC-2: so is a file held for something other than its
+ * frontmatter (its hold's own fix decides it) and a file whose import would
+ * restore a deleted page or re-create a purged one.
  *
  * Explicit-only and preview-bound: `--apply --expect <hash>` (destructive
  * consent: `--yes`) re-derives each approved change from the file as it is
@@ -37,15 +39,16 @@
  * step. An apply refuses while an unfinished managed sync cursor still names
  * a selected file.
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync } from '../spawn.ts';
 import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { maintenanceTransaction } from '../persistence/attribution.ts';
 import { join } from 'node:path';
+import { scannerSlugRootMode, scannerSourcePath } from '../write-through.ts';
 import type { BrainEngine } from '../engine.ts';
 import { opError, OperationError, type OperationContext } from '../ops/contract.ts';
 import { shellQuote, type Action } from '../agent-output.ts';
 import { autoFixFrontmatter, createFrontmatterBackup, makeFrontmatterBackupRunId, repairRecoverableFrontmatter } from '../brain-writer.ts';
-import { classifyImportHold, parseMarkdown, type ContentHold, type ParsedMarkdown } from '../markdown.ts';
+import { classifyImportHold, HOLD_CODES, parseMarkdown, type ContentHold, type ParsedMarkdown } from '../markdown.ts';
 import { dataFrontmatter as matter } from '../data-frontmatter.ts';
 import { MAX_FILE_SIZE, type ContentRefusal } from '../import-screen.ts';
 import { importFromFile } from '../import-file.ts';
@@ -53,14 +56,20 @@ import { resolveSlugForPath, slugifyPath } from '../sync.ts';
 import { isReservedSkillBundlePath } from '../skill-reserved-paths.ts';
 import { digest, sha256 } from '../persistence/digest.ts';
 import { managedPersistenceEnabled } from '../persistence/ownership.ts';
-import { clearGitHold, readGitSourceHolds, type GitHoldRecord } from '../persistence/sync-holds.ts';
+import { clearGitHold, fileDriftSide, gitHoldFix, readGitSourceHolds, type GitHoldRecord } from '../persistence/sync-holds.ts';
+import { readOriginDeletedMarker } from '../persistence/sync-markers.ts';
+import { loadRepairBusySet, repairBusy, repairBusyMessage, type RepairBusySet } from '../persistence/repair-busy.ts';
 import { fenceWhere } from '../fence-repair/refusal.ts';
 import type { SyncRename } from '../persistence/sync-discovery.ts';
 import { canonicalRepairFields, confinedRepairTarget, managedRepairRoot, prepareRepairPublication, repairScreenConfig, submitManagedFileRepair } from '../persistence/file-repair.ts';
-import { clearApprovedSet, loadApprovedSet, previewChangedError, previewHash, saveApprovedSet } from '../persistence/preview-approval.ts';
+import { loadApprovedSet, previewChangedError, previewHash, retireAfterLastItem, saveApprovedSet } from '../persistence/preview-approval.ts';
 import type { PageSnapshot } from '../page-state/types.ts';
+import { materializedSnapshot, segmentedOverCeiling } from '../persistence/segmented-apply.ts';
+import { pageBodyOverCeilingError } from '../page-body/page-shape.ts';
 import { afterCursor, repairRequestId, type RepairHandler, type RepairItem, type RepairItemOutcome, type RepairListing, type RepairPlan, type RepairScope } from './core.ts';
 import { gitChildEnv } from '../git-env.ts';
+import { commitPushCommand } from '../git/commit-push.ts';
+import { bindOrigin, originConflictMessage, pickCanonicalOrigin } from '../persistence/origin-guard.ts';
 
 type Mode = 'managed' | 'legacy';
 type RepairClass = 'safe' | 'interpretive';
@@ -92,6 +101,25 @@ export interface FrontmatterPreviewDetails {
 }
 
 const REPAIRABLE = new Set(['YAML_PARSE', 'NULL_BYTES', 'NESTED_QUOTES', 'MISSING_CLOSE']);
+
+/**
+ * LC-2 (decision E1): the hold codes a frontmatter repair settles, the content refusals a file causes by itself, which a
+ * clean read of the file answers. Every other hold (a `file_drift` of a deleted or purged page, a page identity or origin
+ * conflict, a write that raced the database, ...) is a decision its own fix puts to the user: importing the file "as it is
+ * now" would make that decision for them, so such a file is `needs_review` with the hold's own fix, never a proposal.
+ */
+const FRONTMATTER_HOLD_CODES: ReadonlySet<string> = new Set<string>([...HOLD_CODES, 'invalid_fence', 'content_rejected', 'purged_content', 'write_gate_rejected',
+  'visibility_noncanonical', 'frontmatter_alias_limit', 'content_null_bytes']);
+
+/** The `needs_review` text of a hold another decision owns: its own fix (`gitHoldFix`), which the repair never applies. */
+function heldElsewhere(hold: GitHoldRecord): string {
+  const fix = gitHoldFix(hold);
+  const side = hold.code === 'file_drift' ? fileDriftSide(hold.meta) : undefined;
+  const what = `${hold.code}${side ? ` (side ${side}${hold.meta.state ? `, state ${hold.meta.state}` : ''})` : ''}`;
+  return `${hold.path} is held ${what}, which is not a frontmatter problem, so frontmatter repair does not import it (that would decide the hold without the user). `
+    + `${fix.user_message ? `${fix.user_message} ` : ''}${fix.argv ? `Next: ${shellQuote(fix.argv)}. ` : ''}${fix.why}`;
+}
+
 const RESCUE_KEYS = new Set(['title', 'name', 'description', 'summary']);
 
 function previewArgv(scope: RepairScope, selection: Pick<Selection, 'only' | 'skip'>, includeAmbiguous: boolean): string[] {
@@ -173,13 +201,17 @@ function resolution(hold: Pick<ContentRefusal, 'code' | 'reason' | 'key' | 'line
     // #6188: frontmatter repair never rewrites a fence; the fence repair does.
     case 'invalid_fence': return `${path}: ${fenceWhere(hold.fence)} is malformed (${hold.fence?.reason ?? hold.reason ?? 'invalid_fence'}), and frontmatter repair does not change fences. `
       + `Preview its repair with gbrain repair fences --source ${sourceId} --only ${path} (read-only; it names the exact edit when gbrain will not repair it).`;
-    case 'file_too_large': return `Split ${path} into files under ${MAX_FILE_SIZE} bytes and commit, or leave it out of the source with sync.exclude.`;
+    case 'file_too_large': return `${path} is over the ${MAX_FILE_SIZE}-byte page limit, which no repair changes; every page under it imports and is searchable. Leave it out of the source with sync.exclude, or split it into files under the limit and commit.`;
     case 'frontmatter_slug_conflict': return `Remove the slug: line of ${path} (the path decides the slug), or move the file to the path its slug names.`;
     case 'content_rejected': return `Remove the junk the content-sanity gate matched in ${path}, or ask the user whether junk_disposition should stay reject.`;
     case 'purged_content': return `${path} carries purged page content; delete or edit it and commit, or the owner clears the tombstone with gbrain pages unpurge.`;
-    case 'write_gate_rejected': return `The write gate refused ${path} as external instruction-like content; ask the user whether to edit it or whether write_gate.external_mode should stay reject.`;
+    case 'write_gate_rejected': return `The write gate refused ${path} as external instruction-like content; ask the user whether to edit it, to allow it (gbrain trust allow --source ${sourceId} --uri-prefix ${path}), or whether write_gate.external_mode should stay reject.`;
     case 'rename_held': return `Re-run the preview with --include-ambiguous to re-bind the rename of ${path} to the current page, or restore the old file name.`;
-    case 'parser_regression': return `This is a gbrain bug: report the gbrain version, ${path} and the code; upgrade or pin the last good version.`;
+    case 'tag_too_long': return `${path} has a frontmatter tag over the tag size limit, which no repair shortens; shorten it or split it into shorter tags and commit.`;
+    case 'slug_too_long': return `${path} gives its page a slug over 255 characters, which no repair shortens; move it to a shorter path (or give it a shorter slug: line) and commit.`;
+    case 'visibility_noncanonical': return `${path} asks for visibility: private in a spelling page privacy does not read, which no repair rewrites; write visibility: private on its own frontmatter line (lowercase) and commit.`;
+    case 'readers_noncanonical': return `${path} names its readers with a key page access does not read, which no repair rewrites; write the key as readable_by (lowercase, with an underscore) on its own frontmatter line and commit.`;
+    case 'parser_regression': return `This is a gbrain bug: report the gbrain version, ${path} and the code; upgrade, or keep GBRAIN_SYNC_PARSER_REGRESSION=hold set for the process that syncs; never pin a release older than 0.60.305.0.`;
     default: return hold.reason === 'ambiguous_protected_key' ? `Write ${where} on one line with one quoted value; gbrain never guesses who may read a page or where it came from.`
       : hold.reason === 'ambiguous_identity_key' ? `Keep exactly one line for ${where}; gbrain never guesses which page a file is.`
       : `Fix ${where} by hand: one line per key, the whole value quoted on that line.`;
@@ -222,10 +254,36 @@ function markdownFiles(root: string): string[] {
 
 interface PageRow { id: number; slug: string; source_path: string; revision: string; title: string; head: string }
 
-async function pagesByOrigin(engine: BrainEngine, sourceId: string): Promise<Map<string, PageRow>> {
-  const rows = await engine.executeRaw<PageRow>(`SELECT id, slug, source_path, knowledge_revision::text AS revision, title, left(compiled_truth, 400) AS head
-    FROM pages WHERE source_id=$1 AND deleted_at IS NULL AND source_path IS NOT NULL`, [sourceId]);
-  return new Map(rows.map(row => [row.source_path, { ...row, id: Number(row.id) }]));
+/**
+ * Each recorded origin's canonical live page (#6948: twins resolve to the page whose slug the file derives, else stay ambiguous),
+ * and each recorded origin's soft-deleted page slugs, from one read.
+ */
+async function pagesByOrigin(engine: BrainEngine, sourceId: string): Promise<{ live: Map<string, PageRow | { ambiguous: string[] }>; deleted: Map<string, string[]> }> {
+  const rows = await engine.executeRaw<PageRow & { gone: boolean }>(`SELECT id, slug, source_path, knowledge_revision::text AS revision, title,
+      CASE WHEN deleted_at IS NULL THEN left(compiled_truth, 400) ELSE '' END AS head, deleted_at IS NOT NULL AS gone
+    FROM pages WHERE source_id=$1 AND source_path IS NOT NULL ORDER BY slug`, [sourceId]);
+  const grouped = new Map<string, PageRow[]>();
+  const deleted = new Map<string, string[]>();
+  for (const { gone, ...row } of rows) {
+    if (gone) deleted.set(row.source_path, [...deleted.get(row.source_path) ?? [], row.slug]);
+    else grouped.set(row.source_path, [...grouped.get(row.source_path) ?? [], { ...row, id: Number(row.id) }]);
+  }
+  return { live: new Map([...grouped].map(([path, pages]) => [path, pickCanonicalOrigin(pages, path)!])), deleted };
+}
+
+/**
+ * Wave B decision #10: a page stored in segments has no stored head (its body
+ * columns are NULL), so the database-side embedded-block check does not read
+ * it. The preview and the apply report how many (`skipped_segmented`).
+ */
+async function reportSkippedSegmented(engine: BrainEngine, sourceIds: string[], residuals: Record<string, number>, warnings: string[]): Promise<void> {
+  const [row] = await engine.executeRaw<{ n: number }>(`SELECT COUNT(*)::int AS n FROM pages
+    WHERE source_id=ANY($1::text[]) AND deleted_at IS NULL AND source_path IS NOT NULL AND body_storage='segmented'`, [sourceIds]);
+  const n = Number(row?.n ?? 0);
+  if (!n) return;
+  residuals.skipped_segmented = n;
+  warnings.push(`skipped (segmented): ${n} page(s) store their body in segments, so the database-side check for a stored body that begins with its own frontmatter block `
+    + 'did not read them; their files were checked.');
 }
 
 /** #4526: a body that begins with its own frontmatter block. */
@@ -272,13 +330,41 @@ interface Analysis {
   review?: NeedsReview;
 }
 
-interface FileContext { engine: BrainEngine; src: SourceRoot; includeAmbiguous: boolean; pages: Map<string, PageRow> }
+interface FileContext {
+  engine: BrainEngine; src: SourceRoot; includeAmbiguous: boolean; pages: Map<string, PageRow | { ambiguous: string[] }>;
+  /** Each recorded origin's soft-deleted page slugs. */
+  deleted: Map<string, string[]>;
+  /** Each file's other spellings that differ only by case and name the same page (sync holds them page_identity_changed). */
+  twins: Map<string, string[]>;
+}
+
+async function fileContext(engine: BrainEngine, src: SourceRoot, includeAmbiguous: boolean): Promise<FileContext> {
+  const { live: pages, deleted } = await pagesByOrigin(engine, src.sourceId);
+  return { engine, src, includeAmbiguous, pages, deleted, twins: spellingTwins(markdownFiles(src.root), pages) };
+}
+
+/** Files whose paths fold to one spelling and name one page: a live origin's page slug, else the slug the path names. */
+function spellingTwins(files: string[], pages: FileContext['pages']): Map<string, string[]> {
+  const byFold = new Map<string, string[]>();
+  for (const path of files) byFold.set(path.toLowerCase(), [...byFold.get(path.toLowerCase()) ?? [], path]);
+  const twins = new Map<string, string[]>();
+  for (const group of byFold.values()) {
+    if (group.length < 2) continue;
+    const slugOf = (path: string) => { const page = pages.get(path); return page && !('ambiguous' in page) ? page.slug : resolveSlugForPath(path); };
+    for (const path of group) {
+      const others = group.filter(other => other !== path && slugOf(other) === slugOf(path));
+      if (others.length) twins.set(path, others);
+    }
+  }
+  return twins;
+}
 
 /** One file's proposal, pending interpretation, or manual fix; null when it needs nothing. */
 async function analyzeFile(ctx: FileContext, path: string, hold: GitHoldRecord | undefined): Promise<Analysis | null> {
   const { src, includeAmbiguous } = ctx;
   const abs = join(src.root, path);
   const review = (code: string, text: string, extra: Partial<NeedsReview> = {}): Analysis => ({ review: { source_id: src.sourceId, path, code, resolution: text, ...extra } });
+  if (hold && !FRONTMATTER_HOLD_CODES.has(hold.code)) return review(hold.code, heldElsewhere(hold), hold.meta.reason ? { reason: hold.meta.reason } : {});
   if (!existsSync(abs)) return hold ? review(hold.code, `${path} is gone; the next gbrain sync --source ${src.sourceId} --no-pull clears its hold.`) : null;
   try { confinedRepairTarget(src.root, path, src.sourceId); } catch (error) {
     if (!(error instanceof OperationError)) throw error;
@@ -291,6 +377,7 @@ async function analyzeFile(ctx: FileContext, path: string, hold: GitHoldRecord |
   if (!Buffer.from(content, 'utf8').equals(bytes)) return review(hold?.code ?? 'invalid_frontmatter', `${path} is not valid UTF-8, so gbrain will not rewrite it; re-save it as UTF-8, then preview again.`);
   const sourcePath = hold?.source_path ?? path;
   const page = ctx.pages.get(sourcePath);
+  if (page && 'ambiguous' in page) return review('origin_conflict', originConflictMessage(src.sourceId, sourcePath, page.ambiguous));
   const slugCtx: SlugContext = { expectedSlug: resolveSlugForPath(sourcePath), slugExempt: declared => page?.source_path === sourcePath && declared === page.slug };
   const found = inspect(content, path, slugCtx, size);
   const heldBefore = hold && hold.page_id !== null && ['ambiguous_protected_key', 'ambiguous_identity_key'].includes(hold.meta.reason ?? '')
@@ -341,8 +428,21 @@ async function bindProposal(ctx: FileContext, path: string, hold: GitHoldRecord 
   const { engine, src } = ctx;
   const sourcePath = hold?.source_path ?? path;
   const page = ctx.pages.get(sourcePath);
+  const twins = ctx.twins.get(path);
+  if (twins) {
+    return { source_id: src.sourceId, path, code: 'page_identity_changed', reason: 'spelling', resolution: `${path} and ${twins.join(', ')} differ only by case and name one page, so importing one would pick a spelling, `
+      + `which frontmatter repair never does. Keep one spelling, rename or remove the others and commit, then run gbrain sync --source ${src.sourceId} --no-pull.` };
+  }
+  if (page && 'ambiguous' in page) return { source_id: src.sourceId, path, code: 'origin_conflict', resolution: originConflictMessage(src.sourceId, sourcePath, page.ambiguous) };
   const slug = page?.slug ?? (proposal.rename_from ? resolveSlugForPath(sourcePath) : hold?.slug ?? resolveSlugForPath(sourcePath));
   const snapshot = await engine.readPageSnapshot(slug, { sourceId: src.sourceId, includeDeleted: true });
+  const revives = await revivesDeletedPage(ctx, { path, sourcePath, slug, snapshot, content: proposal.content, bound: !!page });
+  if (revives) return revives;
+  // Wave B decision #1: the re-import compares the stored body whole, which a page stored in segments allows up to 24 MiB.
+  if (proposal.reimport && snapshot && segmentedOverCeiling(snapshot.page)) {
+    const refusal = pageBodyOverCeilingError(snapshot.page, `gbrain repair frontmatter (re-import of ${path})`);
+    return { source_id: src.sourceId, path, code: refusal.code, resolution: `${refusal.message} ${refusal.suggestion}` };
+  }
   const base: PageSnapshot | null = proposal.rename_from ? await engine.readPageSnapshot(proposal.rename_from.slug, { sourceId: src.sourceId, includeDeleted: true }) : snapshot;
   const publication = await prepareRepairPublication(engine, { sourceId: src.sourceId, slug, sourcePath, path, root: src.root, content: proposal.content,
     snapshot, base, ...screenConfig });
@@ -350,13 +450,56 @@ async function bindProposal(ctx: FileContext, path: string, hold: GitHoldRecord 
     ...(publication.refusal.line !== undefined ? { line: publication.refusal.line } : {}), resolution: resolution(publication.refusal, path, src.sourceId) };
   if (publication.status === 'overlay') return { source_id: src.sourceId, path, code: 'canonical_overlay',
     resolution: `Importing the repaired ${path} would keep page data the file does not carry (tags added outside the file, a withdrawal or sanitized text), so it is not written. Edit the file by hand to carry them (gbrain get --source ${src.sourceId} -- ${slug} shows the page), then preview again.` };
-  if (proposal.reimport && snapshot && digest(canonicalRepairFields(snapshot.page, snapshot.tags)) === publication.digest) {
+  const stored = proposal.reimport ? await materializedSnapshot(engine, snapshot) : null;
+  if (stored && digest(canonicalRepairFields(stored.page, stored.tags)) === publication.digest) {
     return { source_id: src.sourceId, path, code: 'embedded_frontmatter', resolution: `The page of ${path} already matches its file; nothing to re-import.` };
   }
   const original = readFileSync(join(src.root, path));
   return { content: proposal.content, original: original.toString('utf8'), approved: { source_id: src.sourceId, mode: src.mode, path, source_path: sourcePath, slug, class: proposal.class, fixes: proposal.fixes,
     before: sha256(original), after: sha256(Buffer.from(proposal.content, 'utf8')), chars: proposal.content.length, page_id: snapshot?.page.id ?? null, revision: snapshot?.revision ?? null,
     result_digest: publication.digest, ...(proposal.rename_from ? { rename_from: proposal.rename_from } : {}) } };
+}
+
+/**
+ * LC-2 (decision E1): an import that would bring a deleted page back. A soft-deleted page at the slug would be restored,
+ * and on a managed source a deletion marker at the origin (its page was purged) would come back as a new page. Either is
+ * the user's decision, made through the file-drift consent step (or `gbrain restore`), never by a frontmatter repair.
+ */
+async function revivesDeletedPage(ctx: FileContext,
+  target: { path: string; sourcePath: string; slug: string; snapshot: PageSnapshot | null; content: string; bound: boolean }): Promise<NeedsReview | null> {
+  const { engine, src } = ctx;
+  const { path, sourcePath, slug, snapshot } = target;
+  const managed = src.mode === 'managed';
+  // With no hold naming it, the origin sync records is the Git-root spelling when the source pins slug_root_mode git-root.
+  const origins = [...new Set([sourcePath, managed && sourcePath === path
+    ? scannerSourcePath(src.root, join(src.root, path), await scannerSlugRootMode(engine, src.sourceId, src.root)) : sourcePath])];
+  // With no live page at the origin, the import may write another slug: the origin's, or a deleted page that records the origin.
+  // Legacy apply runs importFromFile, which writes the file's own `slug:` when it is a spelling of the path's, bound page or not.
+  const slugs = [...new Set([slug, ...(target.bound ? [] : origins.flatMap(origin => [resolveSlugForPath(origin), ...ctx.deleted.get(origin) ?? []])),
+    ...(target.bound && managed ? [] : declaredImportSlug(target.content, path))])];
+  const drift = (state: 'tombstone_edited' | 'purged_differs') => `gbrain sync --source ${src.sourceId} --no-pull holds the file file_drift when it differs from the deleted page, and `
+    + `${shellQuote(['gbrain', 'repair', 'file-drift', '--source', src.sourceId, '--held', '--side', 'deleted', '--state', state, '--only', path, '--prefer', 'file'])} previews `
+    + `${state === 'tombstone_edited' ? 'restoring the page' : 'importing it as a new page'} (--prefer database keeps the deletion and removes the file); decide with the user.`;
+  for (const candidate of slugs) {
+    const found = candidate === slug ? snapshot : await engine.readPageSnapshot(candidate, { sourceId: src.sourceId, includeDeleted: true });
+    if (!found?.page.deleted_at) continue;
+    return { source_id: src.sourceId, path, code: 'page_deleted', resolution: `Page ${candidate} is deleted, so importing ${path} would restore it, and that is the user's decision, which frontmatter repair never makes. `
+      + `${managed ? `${drift('tombstone_edited')} ` : ''}If the user wants the page back, restore it with gbrain restore ${candidate} --source-id ${src.sourceId} --force, then preview again; to keep the deletion, remove ${path}.` };
+  }
+  if (snapshot || !managed) return null;
+  for (const origin of origins) {
+    if (!await readOriginDeletedMarker(engine, src.sourceId, src.incarnation, origin)) continue;
+    return { source_id: src.sourceId, path, code: 'page_purged', resolution: `The page of ${path} was purged, so importing it would bring purged content back as a new page, and only the user decides that. ${drift('purged_differs')}` };
+  }
+  return null;
+}
+
+/** The frontmatter `slug:` importFromFile writes instead of the path's slug: a normalization-equivalent spelling, or any slug when the path has none. */
+function declaredImportSlug(content: string, path: string): string[] {
+  const expected = slugifyPath(path);
+  let declared: string;
+  try { declared = parseMarkdown(content, path).slug; } catch { return []; }
+  return declared && declared !== expected && (expected === '' || slugifyPath(declared) === expected) ? [declared] : [];
 }
 
 interface ScanResult { prepared: Prepared[]; pending: FileDiff[]; review: NeedsReview[]; unknownOnly: string[] }
@@ -367,7 +510,7 @@ async function scan(engine: BrainEngine, scope: RepairScope, selection: Selectio
   const seen = new Set<string>();
   for (const src of await sourceRoots(engine, scope, residuals, warnings)) {
     const holds = new Map(((await readGitSourceHolds(engine, { sourceIds: [src.sourceId] }))[0]?.holds ?? []).map(hold => [hold.path, hold]));
-    const ctx: FileContext = { engine, src, includeAmbiguous: selection.include_ambiguous, pages: await pagesByOrigin(engine, src.sourceId) };
+    const ctx = await fileContext(engine, src, selection.include_ambiguous);
     const screenConfig = await repairScreenConfig(engine, src.sourceId);
     const paths = [...new Set([...markdownFiles(src.root), ...holds.keys()])].sort()
       .filter(path => (!selection.only.length || selection.only.includes(path)) && !selection.skip.includes(path));
@@ -391,17 +534,15 @@ async function scan(engine: BrainEngine, scope: RepairScope, selection: Selectio
   return out;
 }
 
-/** E9: an unfinished managed sync cursor that still names one of these paths. */
-async function unfinishedSyncPath(engine: BrainEngine, sourceId: string, paths: Set<string>): Promise<string | null> {
-  const cursors = await engine.executeRaw<{ run_id: string; index: number | string | null }>(`SELECT completed_keys->0->>'runId' AS run_id, completed_keys->0->>'index' AS index
-    FROM op_checkpoints WHERE op='managed-sync' AND COALESCE(completed_keys->0->>'done','false')<>'true' AND completed_keys->0->>'sourceId'=$1`, [sourceId]);
-  for (const cursor of cursors) {
-    const [manifest] = await engine.executeRaw<{ completed_keys: Array<{ path?: string; sourcePath?: string }> }>(
-      "SELECT completed_keys FROM op_checkpoints WHERE op='managed-sync-manifest' AND fingerprint=$1", [cursor.run_id]);
-    const named = (manifest?.completed_keys ?? []).slice(Number(cursor.index ?? 0)).find(entry => paths.has(entry.path ?? '') || paths.has(entry.sourcePath ?? ''));
-    if (named) return named.path ?? named.sourcePath ?? null;
-  }
-  return null;
+/**
+ * E9: the first approved file a sync or write of the source still names, read through the repair busy set (#6712 PR 4b,
+ * design v3.2 §3.7: one interlock for every repair; an unreadable set names the first file).
+ */
+async function busySyncPath(engine: BrainEngine, sourceId: string, items: Array<{ path: string; source_path?: string | null; slug?: string | null }>): Promise<{ path: string; busy: RepairBusySet } | null> {
+  const [source] = await engine.executeRaw<{ incarnation: string }>('SELECT incarnation::text AS incarnation FROM sources WHERE id=$1', [sourceId]);
+  const busy = await loadRepairBusySet(engine, sourceId, source?.incarnation ?? '');
+  const named = items.find(entry => repairBusy(busy, { path: entry.path, sourcePath: entry.source_path, slug: entry.slug }));
+  return named ? { path: named.path, busy } : null;
 }
 
 function item(repair: ApprovedRepair, selection: Selection, hash: string, index: number, last: boolean): FrontmatterItem {
@@ -427,18 +568,23 @@ export const frontmatterRepair: RepairHandler = {
         emptyHash: async () => previewHash({ kind: 'frontmatter-v1', brain_id: scope.brain_id, sources: (await engine.executeRaw<{ id: string; incarnation: string }>('SELECT id, incarnation::text AS incarnation FROM sources WHERE id=ANY($1::text[]) ORDER BY id', [scope.source_ids])), selection, items: [] }) });
       if (approved.items.some(entry => !sameSelection(entry.selection, selection))) throw previewChangedError(opts.expect, shellQuote(preview));
       for (const sourceId of new Set(approved.items.map(entry => entry.source_id))) {
-        const named = await unfinishedSyncPath(engine, sourceId, new Set(approved.items.filter(entry => entry.source_id === sourceId).flatMap(entry => [entry.path, entry.source_path])));
-        if (named) throw opError('sync_in_progress', `Source ${sourceId} has an unfinished managed sync that still names ${named}, so the repair wrote nothing.`,
+        const named = await busySyncPath(engine, sourceId, approved.items.filter(entry => entry.source_id === sourceId));
+        if (named) throw opError('sync_in_progress', named.busy.unknown !== null ? `${repairBusyMessage(named.busy, sourceId, named.path)} The repair wrote nothing.`
+          : `Source ${sourceId} has an unfinished managed sync or write that still names ${named.path}, so the repair wrote nothing.`,
           `Finish that sync first: gbrain sync --source ${sourceId} --no-pull — then preview the repair again (${shellQuote(preview)}) and approve its new hash.`,
           { fix: { argv: ['gbrain', 'sync', '--source', sourceId, '--no-pull'], consent: [], actor: 'agent', requires_exclusive: false,
             why: `Finishes source ${sourceId}'s unfinished sync cursor, which would otherwise race the repair of a file it still names.` } });
       }
       const items = approved.items.map(({ selection: chosen, ...repair }, index) => item(repair, chosen, opts.expect!, index, index === approved.items.length - 1));
-      return { items: items.filter(entry => afterCursor(entry.cursor, after)), preview_hash: opts.expect, residuals: {} };
+      const residuals: Record<string, number> = {};
+      const warnings: string[] = [];
+      await reportSkippedSegmented(engine, scope.source_ids, residuals, warnings);
+      return { items: items.filter(entry => afterCursor(entry.cursor, after)), preview_hash: opts.expect, residuals, ...(warnings.length ? { warnings } : {}) };
     }
     const residuals: Record<string, number> = {};
     const warnings: string[] = [];
     const found = await scan(engine, scope, selection, residuals, warnings);
+    await reportSkippedSegmented(engine, scope.source_ids, residuals, warnings);
     for (const path of found.unknownOnly) warnings.push(`--only ${path}: no such Markdown file or hold in scope; check the source-relative path.`);
     const sources = await engine.executeRaw<{ id: string; incarnation: string }>('SELECT id, incarnation::text AS incarnation FROM sources WHERE id=ANY($1::text[]) ORDER BY id', [scope.source_ids]);
     const approvedItems = found.prepared.map(entry => entry.approved);
@@ -474,8 +620,7 @@ export const frontmatterRepair: RepairHandler = {
   },
   async apply(ctx, entry, opts): Promise<RepairItemOutcome> {
     const { repair, selection, hash, last } = entry as FrontmatterItem;
-    try { return await applyRepair(ctx, repair, selection, opts?.embed === true); }
-    finally { if (last) await clearApprovedSet(ctx.engine, { command: 'frontmatter', hash }); }
+    return retireAfterLastItem(ctx.engine, 'frontmatter', hash, last, () => applyRepair(ctx, repair, selection, opts?.embed === true));
   },
   render(details, opts) {
     const d = details as unknown as FrontmatterPreviewDetails;
@@ -489,24 +634,23 @@ export const frontmatterRepair: RepairHandler = {
   },
 };
 
-async function rootFor(engine: BrainEngine, repair: ApprovedRepair): Promise<string> {
-  if (repair.mode === 'managed') return (await managedRepairRoot(engine, repair.source_id)).root;
-  const [row] = await engine.executeRaw<{ local_path: string | null }>('SELECT local_path FROM sources WHERE id=$1', [repair.source_id]);
-  const root = row?.local_path ?? (repair.source_id === 'default' ? await engine.getConfig('sync.repo_path') : null);
+async function rootFor(engine: BrainEngine, repair: ApprovedRepair): Promise<{ root: string; incarnation: string }> {
+  if (repair.mode === 'managed') return managedRepairRoot(engine, repair.source_id);
+  const root = await engine.readSourceLocalPath(repair.source_id) ?? (repair.source_id === 'default' ? await engine.getConfig('sync.repo_path') : null);
   if (!root) throw opError('source_changed', `Source ${repair.source_id} has no local checkout any more, so nothing was written.`, 'Preview the repair again on the host that holds the checkout.');
-  return root;
+  return { root, incarnation: '' };
 }
 
 /** Re-derives one approved change from the file as it is and applies it only when everything still matches. */
 async function applyRepair(ctx: OperationContext, repair: ApprovedRepair, selection: Selection, embed: boolean): Promise<RepairItemOutcome> {
   const changed = (reason: string): RepairItemOutcome => ({ applied: false, outcome: 'changed_since_preview', reason, detail: { path: repair.path } });
-  const root = await rootFor(ctx.engine, repair);
+  const { root, incarnation } = await rootFor(ctx.engine, repair);
   const target = join(root, repair.path);
   if (!existsSync(target) || sha256(readFileSync(target)) !== repair.before) return changed(`${repair.path} changed on disk since the preview`);
-  const src: SourceRoot = { sourceId: repair.source_id, incarnation: '', mode: repair.mode, root };
+  const src: SourceRoot = { sourceId: repair.source_id, incarnation, mode: repair.mode, root };
   const holds = (await readGitSourceHolds(ctx.engine, { sourceIds: [repair.source_id] }))[0]?.holds ?? [];
   const hold = holds.find(entry => entry.path === repair.path);
-  const fileCtx: FileContext = { engine: ctx.engine, src, includeAmbiguous: selection.include_ambiguous, pages: await pagesByOrigin(ctx.engine, repair.source_id) };
+  const fileCtx = await fileContext(ctx.engine, src, selection.include_ambiguous);
   const analysis = await analyzeFile(fileCtx, repair.path, hold);
   if (!analysis?.proposal) return changed('the file no longer needs this change');
   const bound = await bindProposal(fileCtx, repair.path, hold, analysis.proposal, await repairScreenConfig(ctx.engine, repair.source_id));
@@ -540,7 +684,7 @@ async function applyRepair(ctx: OperationContext, repair: ApprovedRepair, select
     const from = repair.rename_from;
     await maintenanceTransaction(ctx.engine, async tx => {
       if (await tx.updateSlug(from.slug, repair.slug, { sourceId: repair.source_id }) === 1) {
-        await tx.executeRaw('UPDATE pages SET source_path=$1 WHERE id=$2 AND source_id=$3', [repair.source_path, from.pageId, repair.source_id]);
+        await bindOrigin(tx, { sourceId: repair.source_id, pageId: from.pageId, sourcePath: repair.source_path });
       }
     });
   }
@@ -550,5 +694,5 @@ async function applyRepair(ctx: OperationContext, repair: ApprovedRepair, select
     'SELECT incarnation::text AS incarnation FROM sources WHERE id=$1', [repair.source_id]))[0]!.incarnation, path: repair.path, observedAt: new Date().toISOString() });
   return { applied: ok, outcome: ok ? 'repaired' : 'import_refused', ...(ok ? {} : { reason: imported.error ?? 'the import refused the repaired file' }),
     detail: { path: repair.path, written: repair.before !== repair.after, ...(backup ? { backup } : {}), imported: imported.status, hold_cleared: holdCleared,
-      committed: 'commit_step', commit_step: `git -C ${shellQuote([root])} add -- ${shellQuote([repair.path])} && git -C ${shellQuote([root])} commit -m ${shellQuote([`fix(frontmatter): repair ${repair.path}`])}` } };
+      committed: 'commit_step', commit_step: commitPushCommand(root, [repair.path], [`fix(frontmatter): repair ${repair.path}`]) } };
 }

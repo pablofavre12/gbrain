@@ -19,6 +19,8 @@ import type { OperationContext } from '../src/core/operations.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
 import { recordFactWithdrawal } from '../src/core/facts/withdrawal.ts';
+import { importFromContent } from '../src/core/import-file.ts';
+import { clearPolicyInvalid, markPolicyInvalid, proposeRevision } from '../src/core/access/policy.ts';
 import {
   getBrainHotMemoryMeta, invalidateHotMemoryForEngine, __hotMemoryCacheForTests, __resetHotMemoryCacheForTests,
 } from '../src/core/facts/meta-hook.ts';
@@ -55,7 +57,7 @@ async function seed(engine: BrainEngine): Promise<{ id: number; marker: string }
   return { id, marker };
 }
 const call = (engine: BrainEngine, name: string, params: Record<string, unknown>, remote: boolean) =>
-  dispatchToolCall(engine, name, params, { remote, sourceId: 'default', transport: remote ? 'stdio' : undefined, metaHook: getBrainHotMemoryMeta });
+  dispatchToolCall(engine, name, params, { remote, sourceId: 'default', transport: remote ? 'stdio' : undefined, metaHook: getBrainHotMemoryMeta, includeMeta: true });
 const metaCarries = async (engine: BrainEngine, marker: string, remote: boolean) =>
   JSON.stringify((await call(engine, 'get_stats', {}, remote))._meta ?? null).includes(marker);
 const packCarries = async (engine: BrainEngine, marker: string, remote: boolean) =>
@@ -113,5 +115,34 @@ test('a build that raced an invalidation is not cached', async () => {
     };
     expect(await getBrainHotMemoryMeta('get_stats', ctx(racing, false))).toBeDefined();
     expect(__hotMemoryCacheForTests().size).toBe(0);
+  }
+});
+
+test('GBRA-218: a folder narrowing installed outside this dispatcher is not served from the cache', async () => {
+  for (const engine of engines) {
+    const { id, marker } = await seed(engine);
+    const slug = `team/plan-${marker}`;
+    await importFromContent(engine, slug, '---\ntype: note\ntitle: Team plan\n---\n# Team plan\n\nPlan.', { sourceId: 'default', noEmbed: true });
+    await engine.executeRaw('UPDATE facts SET source_markdown_slug = $2 WHERE id = $1', [id, slug]);
+    await engine.executeRaw('INSERT INTO access_members (id) VALUES ($1) ON CONFLICT DO NOTHING', ['alice-example']);
+    expect(await metaCarries(engine, marker, true)).toBe(true);
+    await proposeRevision(engine, 'default', [{ id: `team-${marker}`, prefix: 'team/', readable_by: ['member:alice-example'] }], { origin: 'cli', store: 'database' });
+    expect(await metaCarries(engine, marker, true)).toBe(false);
+    await proposeRevision(engine, 'default', [], { origin: 'cli', store: 'database', approved: true });
+  }
+});
+
+
+test('GBRA-218: coverage replaced by the same number of rows is not served from the cache', async () => {
+  for (const engine of engines) {
+    const { id, marker } = await seed(engine);
+    const slug = `team/cover-${marker}`;
+    await importFromContent(engine, slug, '---\ntype: note\ntitle: Team cover\n---\n# Team cover\n\nCover.', { sourceId: 'default', noEmbed: true });
+    await engine.executeRaw('UPDATE facts SET source_markdown_slug = $2 WHERE id = $1', [id, slug]);
+    await markPolicyInvalid(engine, 'default', ['elsewhere/'], { test: 'GBRA-218' });
+    expect(await metaCarries(engine, marker, true)).toBe(true);
+    await markPolicyInvalid(engine, 'default', ['team/'], { test: 'GBRA-218' });
+    expect(await metaCarries(engine, marker, true)).toBe(false);
+    await clearPolicyInvalid(engine, 'default');
   }
 });

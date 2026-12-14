@@ -1,6 +1,9 @@
 import type { BrainEngine } from '../engine.ts';
 import { opError, OperationError } from '../ops/contract.ts';
 import type { SqlEngine, WriteRequest } from './model.ts';
+import { managedPersistenceEnabled } from './ownership.ts';
+import { isConnectorSourceKind } from './connector-identity.ts';
+import { detachRestoredPage } from './detached-pages.ts';
 
 /**
  * #5254: a Postgres page write to a filesystem source with no canonical owner
@@ -98,6 +101,55 @@ export function unboundSourceError(sourceId: string, path: string | null, scope:
   return error;
 }
 
+/**
+ * #10067: forget on a read-only mirror with no canonical owner, of a claim a page file in the mirror carries. Refused
+ * like any unbound write (a database-only withdrawal would come back on a rebuild from Git), named for what it is: the
+ * mirror's upstream repository is authoritative and gbrain never writes its checkout. `path` only for trusted local callers.
+ */
+export function readOnlyMirrorForgetError(sourceId: string, factId: number, why: 'mirror_read_only' | 'url_clone', path: string | null): OperationError {
+  const writable = why === 'mirror_read_only'
+    ? ` If this checkout should publish instead, make the source writable (preview: gbrain sources mirror-writable ${sourceId} --dry-run, then run it without --dry-run), ${unboundBindCommand(sourceId, path)}, and forget fact ${factId} again.`
+    : '';
+  const error = new OperationError('owner_unavailable',
+    `Source '${sourceId}' is a read-only mirror with no canonical owner, so forget cannot withdraw fact ${factId}: a page file in the mirror carries it, and gbrain never writes the mirror's checkout.`,
+    `Nothing was withdrawn. Remove the claim at the authoritative source: edit the page in the upstream repository this mirror follows, then update the mirror from it: on a brain that is not managed, gbrain sync --source ${sourceId} pulls and reindexes it; a managed brain needs the source bound first (${unboundBindCommand(sourceId, path)}), then gbrain sources refresh ${sourceId}.${writable}`,
+    UNBOUND_SOURCE_DOCS);
+  error.detail = 'read_only_mirror';
+  error.retryable = false;
+  error.fix = {
+    ask_user: true,
+    consent: [],
+    actor: 'user',
+    why: `Source '${sourceId}' copies another repository, which is the authoritative copy of the claim; withdrawing it here only would not last.`,
+    user_message: `Source '${sourceId}' is a read-only copy of another repository, so I can't forget this fact here: it lives in a page file that comes from upstream. You can remove it in the upstream repository and refresh the mirror${why === 'mirror_read_only' ? ', or make this source writable first' : ''}; I can explain either.`,
+    docs: UNBOUND_SOURCE_DOCS,
+    requires_exclusive: false,
+  };
+  return error;
+}
+
+export type UnboundWriteDecision = { kind: 'claim' } | { kind: 'database_only'; reason: 'connector_database' | 'unbound_source' };
+
+/**
+ * The one rule for a write-through write to a source with a checkout root but
+ * no worktree binding, shared by page writers and fact writers (#6608):
+ * a connector source is database-only by design and never claimed; PGLite
+ * claims the source automatically unless activation listed it database-only
+ * (#6449); otherwise a target with a recorded canonical file, or any
+ * `persistence.unbound_write` other than `database_only`, refuses with
+ * `unboundSourceError`, and the rest is written database-only (`unbound_source`).
+ * `path` names the checkout in the refusal; pass it only for trusted local callers.
+ */
+export async function decideUnboundWrite(engine: BrainEngine,
+  input: { sourceId: string; sourceKind: string | null; fileBacked: boolean; path: string | null }): Promise<UnboundWriteDecision> {
+  if (isConnectorSourceKind(input.sourceKind)) return { kind: 'database_only', reason: 'connector_database' };
+  if (engine.kind === 'pglite' && !(await readDatabaseOnlyActivatedSources(engine)).includes(input.sourceId)) return { kind: 'claim' };
+  if (input.fileBacked || await readUnboundWritePolicy(engine) !== 'database_only') {
+    throw unboundSourceError(input.sourceId, input.path, input.fileBacked ? 'file_backed' : 'database_only_eligible', !await managedPersistenceEnabled(engine));
+  }
+  return { kind: 'database_only', reason: 'unbound_source' };
+}
+
 export function unboundPublicationHint(sourceId: string): string {
   return `Source '${sourceId}' gained a canonical owner, or the page gained a canonical file, after this database-only write was accepted, so nothing was written. `
     + 'Read the page again and submit the write with a new request_id; a bound source publishes it to its canonical file.';
@@ -125,16 +177,20 @@ export async function assertUnboundPublication(tx: SqlEngine, row: Pick<WriteReq
   throw error;
 }
 
-export async function classifyUnboundPage(tx: SqlEngine, row: Pick<WriteRequest, 'authority' | 'source_id' | 'slug'>): Promise<void> {
+/**
+ * The publication's database-only stamp of the page it wrote: `unbound_source`
+ * for a write admitted that way, and `detached` (forgetting the recorded file)
+ * for a `restore_page` with `detach` (#6609, `detached-pages.ts`).
+ */
+export async function classifyUnboundPage(tx: SqlEngine, row: Pick<WriteRequest, 'authority' | 'source_id' | 'slug' | 'operation' | 'intent'>): Promise<void> {
+  await detachRestoredPage(tx, row);
   if (row.authority.databaseOnlyReason !== 'unbound_source') return;
   await tx.executeRaw("UPDATE pages SET database_only_reason='unbound_source' WHERE source_id=$1 AND slug=$2 AND database_only_reason IS NULL",
     [row.source_id, row.slug]);
 }
 
 export async function isUnboundSourcePage(engine: SqlEngine, sourceId: string, slug: string): Promise<boolean> {
-  const [row] = await engine.executeRaw<{ database_only_reason: string | null }>(
-    'SELECT database_only_reason FROM pages WHERE source_id=$1 AND slug=$2', [sourceId, slug]);
-  return row?.database_only_reason === 'unbound_source';
+  return await (engine as unknown as Pick<BrainEngine, 'readPageDatabaseOnlyReason'>).readPageDatabaseOnlyReason(sourceId, slug) === 'unbound_source';
 }
 
 export function unboundWriteWarning(operation: string, sourceId: string, admittedUnbound: boolean): string {

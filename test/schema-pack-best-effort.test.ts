@@ -33,9 +33,7 @@ afterEach(() => {
 
 function fakeCtx(remote = false): OperationContext {
   return {
-    engine: {
-      getConfig: async () => null,
-    } as never,
+    engine: null as never,
     config: {},
     logger: { info: () => {}, warn: () => {}, error: () => {} } as never,
     dryRun: false,

@@ -104,8 +104,8 @@ export function classifyPath(path: string): 'test' | 'doc' | 'product' {
 }
 
 export function parseCounts(output: string): { pass: number; fail: number } {
-  const last = (re: RegExp) => { const all = [...output.matchAll(re)]; return all.length ? Number(all[all.length - 1][1]) : 0; };
-  return { pass: last(/^\s*(\d+) pass\b/gm), fail: last(/^\s*(\d+) fail\b/gm) };
+  const passes = [...output.matchAll(/^\s*(\d+) pass\b/gm)];
+  return { pass: Number(passes.at(-1)?.[1] ?? 0), fail: output.match(/^\(fail\) .+/gm)?.length ?? 0 };
 }
 
 /** The discrimination verdict for the run with the product hunks reversed. */
@@ -242,7 +242,7 @@ export function parseArgs(argv: string[]): Options {
   if (o.postgres && !isTestShapedDatabaseUrl(o.postgres)) {
     throw opError('invalid_params', '--postgres must name a test-shaped database', 'Point --postgres at a throwaway database whose name has "test" as a segment (e.g. gbrain_test).', {
       why: 'The audited tests are untrusted and run destructive SQL against whatever database they are given.',
-      fix: action(['docker', 'run', '-d', '--name', 'gbrain-audit-pg', '-p', '5435:5432', '-e', 'POSTGRES_PASSWORD=postgres', '-e', 'POSTGRES_DB=gbrain_test', 'pgvector/pgvector:pg16'], 'Starts a disposable test-shaped database at postgres://postgres:postgres@localhost:5435/gbrain_test.', { consent: ['persistent_install'] }),
+      fix: action(['docker', 'run', '-d', '--name', 'gbrain-audit-pg', '-p', '127.0.0.1:5435:5432', '-e', 'POSTGRES_PASSWORD=postgres', '-e', 'POSTGRES_DB=gbrain_test', 'pgvector/pgvector:pg16'], 'Starts a disposable test-shaped database at postgres://postgres:postgres@localhost:5435/gbrain_test.', { consent: ['persistent_install'] }),
     });
   }
   return o;
@@ -388,6 +388,9 @@ async function runTests(ctx: Ctx, wt: string, tests: string[], log: string): Pro
     const r = await runStep([process.execPath, '--no-env-file', 'test', '--timeout=60000', `./${test}`], { cwd: wt, env, log: fileLog, timeoutMs: ctx.timeoutMs });
     rmSync(home, { recursive: true, force: true });
     const counts = parseCounts(r.output);
+    if (/^# Unhandled error between tests/m.test(r.output)) {
+      progress(`${test}: Bun reported an unhandled error outside a test; check for an import that no longer resolves after reversal.`);
+    }
     total.pass += counts.pass;
     total.fail += counts.fail;
     total.timedOut ||= r.timedOut;
@@ -639,4 +642,3 @@ export async function main(argv: string[]): Promise<number> {
 }
 
 if (import.meta.main) process.exit(await main(process.argv.slice(2)));
-

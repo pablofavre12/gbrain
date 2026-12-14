@@ -17,8 +17,20 @@ to host authorization. Local PGLite launchers retain their host/source binding.
 The generic `gbrain call` dispatcher is host-only and refuses before opening a
 local engine; use the named CLI command or an authorized MCP tool instead.
 
+**Requester scope:** on a host brain that serves several people (two or more
+enabled members, or `access.serves = several`), every remote read op except the
+identity and health calls (`src/core/access/requester-scope.ts`) must come from a
+connection bound to a member, naming an audience, or attested; a thin client's
+unbound OAuth client is refused `requester_scope_required` with a host-side fix
+(`gbrain auth rescope --client <id> --member <id>`), after a 14-day grace for
+clients older than the brain's `access.serves_since`. The gate runs in
+`dispatchToolCall` after access resolves and inside agent jobs; it reads only the
+request's config snapshot and the verifier's AuthInfo (`readsUnscoped`,
+`createdAt`). `access.requester_scope_enforce false` (hosted) turns it into the
+`_meta.access.requester_scope` notice.
+
 **Surface posture:** thin CLI clients use the full MCP surface for remote
-command compatibility. Bootstrap pins `--surface full`; managed thin CLI grants
+command compatibility. Bootstrap pins `--surface starter --advertise verbs`; managed thin CLI grants
 for OpenClaw, Grok Bot, and Muse also select `full`. Surface visibility does not
 grant authority: profiles, token scopes, operation snapshots, sources, and write
 fences still restrict requests. A `memory-writer` thin client gains neither
@@ -48,6 +60,15 @@ Keep general-purpose thin-client OAuth rows at `full` (or NULL). Native MCP
 configurations can deliberately use starter/verbs to expose fewer tools. Stdio
 serves the server-resolved surface directly, without a client row; per-client
 surface ceilings (`effectiveSurfaceForClient`) apply only to OAuth HTTP.
+
+**Writes to a strict source:** a thin client's write is an ordinary remote
+journal request. On a source in git-canonical mode (`canonical: git`) the
+brain owner's door commits it to Git before the database row commits, and the
+receipt names the commit (`outcome.persistence.git_commit`). While the owner
+is down the call ends `write_pending` (exit 10) with its request id, and
+`gbrain write-request <id>` follows it; nothing is written to the
+database first. Design: `docs/designs/GIT_CANONICAL_MEMORY.md`, "Remote and
+hosted writes".
 
 Key files (per-file detail lives in each file's `KEY_FILES.md` entry; this doc
 carries the routing-seam picture):
@@ -80,15 +101,14 @@ carries the routing-seam picture):
   `RemoteMcpErrorReason` union the dispatcher's `never` switch keys off.
   Full symbol-level detail: the `src/core/mcp-client.ts` entry in
   [`KEY_FILES.md`](./KEY_FILES.md).
-- `src/commands/recall.ts` — explicit `--budget-policy` calls bypass the local
-  engine in the CLI dispatcher and use the remote recall operation, as do the
-  fact-list forms (no `--query`/`--budget-tokens`). An in-process `--query` or
-  `--budget-tokens` call without a policy is refused with a hint naming the
-  policy flag. The dispatcher reuses the command's parser, so a query value that
-  resembles a policy flag does not activate this route. An explicit `--brain` is
-  rejected as on the shared thin route. `--source`/`--source-id`, environment and dotfile scope use the
-  engine-free resolver; an explicit `default` is forwarded, not dropped.
-  The host's declared `recall.source_id` narrows both arms through the existing
+- `src/commands/recall.ts` — every `recall` form (fact-list reads, `--question`,
+  `--query`, `--budget-tokens`, and explicit `--budget-policy`) bypasses the
+  local engine in the CLI dispatcher and calls remote `recall`, forwarding
+  `query` and `budget_tokens` unchanged without manufacturing `budget_policy`.
+  An explicit `--brain` is rejected as on the shared thin route.
+  `--source`/`--source-id`, environment and dotfile scope use the engine-free
+  resolver; an explicit `default` is forwarded, not dropped. The host's
+  declared `recall.source_id` narrows both arms through the existing
   authorization resolver. On a local install, a call without a policy runs locally.
 - `src/core/cli-options.ts` — `parseGlobalFlags` supports `--timeout=Ns`
   (accepts `30s`, `2m`, `500ms`, plain ms). Default `null` = per-command
@@ -106,6 +126,23 @@ carries the routing-seam picture):
   chunk_count, last_sync_iso}` for the thin-client identity banner. Reuses
   `engine.getStats()`; the banner's 60s client-side TTL bounds frequency to
   ≤1/60s per CLI process.
+- `src/cli/commands/waiting.ts` + `src/cli/commands/loops.ts` + `src/commands/loops.ts` — Thin-client
+  `waiting` and `loops` (`list`, `show`, `done`, `drop`, and scoped
+  `mute`/`unmute`) route over remote `open_loops`/`loops_close`/`loops_mute`/
+  `loops_unmute` without opening a local engine, omitting the local
+  `ALL_SOURCES` sentinel and rendering redacted `waiting` payloads client-side
+  with host-operator stale sync hints. Host-only `loops drop sender` and
+  sourceless `loops mute`/`unmute` refuse with Agent Operator v1
+  `requires_local_engine` (`fix.actor = "host_admin"`, `fix.next = "tell_user_to_run"`).
+- `src/cli/edit-file-args.ts` + `src/commands/takes-format.ts` — `gbrain edit`
+  (`edit_page`) and `gbrain capabilities` route through `runThinClientRouted`;
+  `edit` explicitly JSON-decodes `--edits-file`/`--section-file` (accepting
+  `-` for stdin and resolving relative paths via `resolveCallerPath`, as
+  `query --image` also does), enforces `edits`/`section` XOR before RPC, and
+  preserves `request_id` minting, write-wait replay, and exit-10 pending
+  receipts. Thin-client `takes search` renders human output through pure
+  `takes-format.ts` and rejects unsupported `--who`/`--holder`/`--semantic`
+  flags before RPC.
 - `src/commands/{salience,anomalies,graph-query,think}.ts` — Per-command
   thin-client routing branches. These commands bypass the operation-layer
   dispatch in cli.ts (call `engine.foo()` directly), so each gets its own
@@ -115,6 +152,52 @@ carries the routing-seam picture):
   remote callers (the `safeSave`/`safeTake` trust-boundary gate in the `think`
   handler in `operations.ts`); thin-client `think` warns loudly when those
   flags are set.
+
+## stdio bridge
+
+On a thin client, bare `gbrain serve` is a stdio MCP server that relays to
+the brain host instead of refusing (#8543). A harness that only speaks stdio
+(OpenClaw, a desktop app, a gateway) can then use a remote brain with the
+same entry it would use for a local one.
+
+- **What it relays.** `tools/list` returns the host's tool list for the
+  stored OAuth client; every `tools/call` goes to the host with that
+  client's token, `_meta` included, and comes back unchanged, refusals
+  included. The bridge opens no local database, writes no page text, and
+  never marks a call as the trusted local CLI. Its client name is
+  `gbrain-stdio-bridge`, so the host serves the lean rows and windowed pages
+  any remote agent gets.
+- **What it accepts.** `--surface`, `--advertise` and `--source-guard` (the
+  argv gbrain's plugins register). `--surface` and `--advertise` narrow the
+  local listing only; `request_tools {surface}` widens this session locally
+  and writes nothing on the host. `serve --http`, `--access` and every other
+  host flag still refuse with `requires_local_engine`: the host enforces
+  what a client may do, so a restriction belongs on a narrower client
+  (`gbrain auth register-client <name> --grant-types client_credentials
+  --scopes read`) used from its own `GBRAIN_HOME`.
+- **Failures.** A transport failure becomes the v1 agent envelope with a
+  bounded `recovery` and a `fix` that never adds a scope. A write that may
+  have reached the host keeps its `request_id` with
+  `submission_status: "unknown"` (`write_outcome_unknown`): read the receipt
+  with `get_write_request` or `gbrain write-request -- <id>`, or resend with
+  the same `request_id`. One HTTP 401 re-mints the token and resends once with
+  the same `request_id`. URLs in every envelope and stderr line lose their
+  userinfo, query and fragment. An unexpected fault writes a 0600 trace under
+  `<GBRAIN_HOME>/.gbrain/bridge-traces/`, answers `internal_error`, and the
+  bridge keeps serving.
+- **Audience.** A call carrying `_meta.on_behalf_of` is relayed only to a host
+  at gbrain 0.60.543.0 or newer, and a read answer must report
+  `_meta.access.audience`; otherwise the bridge answers
+  `host_upgrade_required` instead of the credential's whole view.
+- **Lifecycle.** Same as local stdio serve: signals, the parent watchdog,
+  `MCP_STDIO=1` (stdin EOF is not a disconnect), and a stdin-EOF drain whose
+  bound is the call timeout (`gbrain --timeout=Ns serve`, default 180 s). A
+  write still in flight when the drain expires is logged with its
+  `request_id` and the exit code is 1.
+
+Code: `src/mcp/remote-bridge.ts`, `src/mcp/remote-bridge-errors.ts`,
+`src/mcp/remote-bridge-args.ts`, `src/mcp/stdio-lifecycle.ts`, and
+`forwardRemoteToolCall` in `src/core/mcp-client.ts`.
 
 Cross-modal search files (image query, SSRF-guarded image loading, spend
 tracking, multimodal reindex) are indexed per-file in

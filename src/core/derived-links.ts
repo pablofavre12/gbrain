@@ -1,13 +1,20 @@
 import type { BrainEngine, LinkBatchInput } from './engine.ts';
 import { assertPageRevision, PageRevisionConflictError, RevisionBackfillPendingError, type PageSnapshot } from './page-state/types.ts';
 import { pipelined } from './page-state/transactions.ts';
+import { PageSourceMissingError } from './page-state/guards.ts';
+import { abortableSleep, computeNextDelay, resolveBulkRetryOpts } from './retry.ts';
+import { getCode, isRetryableConnError } from './retry-matcher.ts';
+import { beliefCoveredSources, unmanagedBeliefPoint } from './belief/projection-point.ts';
 import { executeRawJsonb } from './sql-query.ts';
 import { pageSnapshotKey } from './page-snapshot-batch.ts';
 import { sanitizeForJsonb } from './batch-rows.ts';
-import { replaceWantedLinks, type WantedLinksReplacement } from './wanted-links-store.ts';
-import { applyTemporalEvidence, relationshipKeysForOrigin } from './link-temporal-apply.ts';
+import { replaceWantedLinks, resolveWantedRowsBatch, type WantedLinkInput, type WantedLinksReplacement } from './wanted-links-store.ts';
+import { applyTemporalEvidence, relationshipKeysForOrigin, type TemporalBody } from './link-temporal-apply.ts';
 import { primeRelationSemantics } from './link-semantics-pack.ts';
 import { effectiveRangesEnabled, LINK_EXTRACTION_GENERATION_KEY, type LineGrammarSettings } from './line-grammar.ts';
+import { isAttendanceOriginPage } from './attendance-extraction.ts';
+import { isRetiredPageFrontmatter } from './entities/resolve.ts';
+import { DerivedLinkLockBusyError, withDerivedLinkLockTimeout } from './derived-link-lock.ts';
 
 export interface DerivedLinkOrigin {
   slug: string;
@@ -23,6 +30,8 @@ export interface DerivedLinkOrigin {
 }
 
 export interface DerivedLinkReplacementOptions {
+  /** Optional page-guard acquisition bound (Postgres); a busy guard rolls back before per-page replay. */
+  lockTimeoutMs?: number;
   includeFrontmatter?: boolean;
   preserveExisting?: boolean;
   includeLegacyNullProducer?: boolean;
@@ -38,6 +47,8 @@ export interface DerivedLinkReplacementOptions {
    * so a page is never published from one setting and ranged from another.
    */
   lineGrammar?: LineGrammarSettings;
+  /** The origin body's temporal inputs, read at preparation; a segmented origin's body is never read inside the publication. */
+  temporalBody?: TemporalBody;
 }
 
 export class DerivedLinkRepairRequiredError extends Error {
@@ -73,14 +84,34 @@ export function isConcurrentLinkWriteConflict(error: unknown): boolean {
     || (error instanceof PageRevisionConflictError && !(error instanceof RevisionBackfillPendingError));
 }
 
-/** A deferring caller's outcome for one origin: written, left stale by a settings change, or by a concurrent write. */
-export type DeferredDerivedLinkOutcome = { created: number; removed: number } | 'settings_changed' | 'concurrent_write';
+/**
+ * A deferring caller's outcome for one origin: written, left stale by a settings change or a concurrent write, or
+ * (#6808) refused because the origin's source or a link target's source has no sources row (the missing source id).
+ */
+export type DeferredDerivedLinkOutcome = { created: number; removed: number } | 'settings_changed' | 'concurrent_write' | 'lock_busy' | { unknownSource: string };
 
-/** replaceDerivedLinksUnlessSettingsChanged for a run that defers (and counts) pages a concurrent writer moved. */
+/** replaceDerivedLinksUnlessSettingsChanged for a run that defers (and counts) pages a concurrent writer moved or whose source is gone. */
 export async function replaceDerivedLinksDeferringConflicts(engine: Pick<BrainEngine, 'replaceDerivedLinks'>,
   ...args: Parameters<BrainEngine['replaceDerivedLinks']>): Promise<DeferredDerivedLinkOutcome> {
   try { return await replaceDerivedLinksUnlessSettingsChanged(engine, ...args) ?? 'settings_changed'; }
-  catch (error) { if (isConcurrentLinkWriteConflict(error)) return 'concurrent_write'; throw error; }
+  catch (error) {
+    if (error instanceof DerivedLinkLockBusyError) return 'lock_busy';
+    if (error instanceof PageSourceMissingError) return { unknownSource: error.sourceId };
+    if (isConcurrentLinkWriteConflict(error)) return 'concurrent_write';
+    throw error;
+  }
+}
+
+/** #6808: a page a DB link drain deferred because a source it writes through has no sources row. */
+export interface UnknownSourceSkip { slug: string; source_id: string; missing_source: string }
+
+/** The operator line for unknown-source deferrals: unlike the lines above, re-running extraction does not clear them. */
+export function unknownSourceSkipLine(skips: readonly UnknownSourceSkip[]): string {
+  const missing = [...new Set(skips.map(s => s.missing_source))].sort();
+  const sample = skips.slice(0, 5).map(s => `${s.source_id}:${s.slug}`).join(', ');
+  return `Skipped ${skips.length} page(s) because source(s) ${missing.join(', ')} have no sources row (unknown_source; e.g. ${sample}); ` +
+    'their links and watermark were kept and the run is incomplete for them. Re-running extract does not fix this: re-register the source ' +
+    '(`gbrain sources list` shows the registered ones) or remove its pages.';
 }
 
 /** The operator line for pages a settings change left stale mid-run. */
@@ -92,8 +123,9 @@ export const concurrentWriteSkipLine = (n: number) =>
   `Skipped ${n} page(s) another writer changed during this run (the page or a link target); their links and watermark were kept, so they stay stale. Run \`gbrain extract --stale\` to finish them.`;
 
 export async function applyAttendanceDelta(tx: Pick<BrainEngine, 'executeRaw' | 'addLinksBatch'>,
-  origin: { id: string; slug: string; source_id: string; type: string }, remove: string[], additions: LinkBatchInput[]) {
-  if (origin.type !== 'meeting' || remove.length > 512 || additions.length > 256
+  origin: { id: string; slug: string; source_id: string; type: string; legacy_meeting?: boolean }, remove: string[], additions: LinkBatchInput[]) {
+  const validOrigin = origin.type === 'meeting' || (origin.type === 'note' && origin.legacy_meeting === true);
+  if (!validOrigin || remove.length > 512 || additions.length > 256
     || additions.some(row => row.link_type !== 'attended' || row.to_slug !== origin.slug
       || row.to_source_id !== origin.source_id || row.from_source_id !== origin.source_id
       || row.origin_slug !== origin.slug || row.origin_source_id !== origin.source_id
@@ -137,29 +169,53 @@ function derivedLinkRows(origin: DerivedLinkOrigin, links: LinkBatchInput[], opt
   return { producers, rows: [...unique.values()] };
 }
 
-const derivedLinkLockKeys = (origin: DerivedLinkOrigin, rows: LinkBatchInput[]) => [{ sourceId: origin.sourceId, slug: origin.slug },
-  ...rows.flatMap(row => [{ sourceId: row.from_source_id!, slug: row.from_slug }, { sourceId: row.to_source_id!, slug: row.to_slug }])];
+const wantedSlugKeys = (resolved: readonly WantedLinkInput[] | undefined) =>
+  (resolved ?? []).filter(w => w.ref_kind === 'slug').map(w => ({ sourceId: w.target_source_id, slug: w.target_ref }));
+
+const derivedLinkLockKeys = (origin: DerivedLinkOrigin, rows: LinkBatchInput[], resolvedWanted?: readonly WantedLinkInput[]) => [
+  { sourceId: origin.sourceId, slug: origin.slug },
+  ...rows.flatMap(row => [{ sourceId: row.from_source_id!, slug: row.from_slug }, { sourceId: row.to_source_id!, slug: row.to_slug }]),
+  ...wantedSlugKeys(resolvedWanted),
+];
+
+const withResolvedWanted = (opts: DerivedLinkReplacementOptions, resolvedRows: readonly WantedLinkInput[] | undefined): DerivedLinkReplacementOptions =>
+  opts.wanted && resolvedRows !== undefined ? { ...opts, wanted: { ...opts.wanted, resolvedRows } } : opts;
 
 /** FOR SHARE: a concurrent setting change (which updates this row) waits for this publication, or this one sees it. */
 const lockedExtractionGeneration = async (tx: BrainEngine) => (await tx.executeRaw<{ value: string }>(
   'SELECT value FROM config WHERE key = $1 FOR SHARE', [LINK_EXTRACTION_GENERATION_KEY]))[0]?.value ?? null;
 
 export async function replaceDerivedLinks(
-  engine: Pick<BrainEngine, 'transaction'>,
+  engine: Pick<BrainEngine, 'transaction' | 'executeRaw' | 'markBeliefCommits'>,
   origin: DerivedLinkOrigin,
   links: LinkBatchInput[],
   opts: DerivedLinkReplacementOptions = {},
 ): Promise<{ created: number; removed: number }> {
   const { producers, rows } = derivedLinkRows(origin, links, opts);
-  return engine.transaction(async tx => {
-    await pipelined(tx, [
-      async () => { if (!opts.semanticsPrimed) await primeRelationSemantics(tx); },
-      () => tx.lockPageKeys(derivedLinkLockKeys(origin, rows)),
-    ]);
+  const beliefs = unmanagedBeliefPoint(origin.sourceId, [origin.slug], 'derived_links');
+  const result = await engine.transaction(async tx => {
+    let resolvedWanted: WantedLinkInput[] | undefined;
+    if (opts.lockTimeoutMs === undefined) {
+      [resolvedWanted] = await resolveWantedRowsBatch(tx, [{ originSourceId: origin.sourceId, wanted: opts.wanted }]);
+      const keys = derivedLinkLockKeys(origin, rows, resolvedWanted);
+      await pipelined(tx, [
+        async () => { if (!opts.semanticsPrimed) await primeRelationSemantics(tx); },
+        () => tx.lockPageKeys(keys),
+      ]);
+    } else {
+      if (!opts.semanticsPrimed) await primeRelationSemantics(tx);
+      resolvedWanted = await withDerivedLinkLockTimeout(tx, opts.lockTimeoutMs, async () => {
+        const [resolved] = await resolveWantedRowsBatch(tx, [{ originSourceId: origin.sourceId, wanted: opts.wanted }]);
+        await tx.lockPageKeys(derivedLinkLockKeys(origin, rows, resolved));
+        return resolved;
+      });
+    }
     if (opts.lineGrammar && await lockedExtractionGeneration(tx) !== opts.lineGrammar.generation) throw new DerivedLinkSettingsChangedError();
     const snapshot = origin.snapshot !== undefined ? origin.snapshot : await tx.readPageSnapshot(origin.slug, { sourceId: origin.sourceId });
-    return publishDerivedLinks(tx, origin, producers, rows, opts, snapshot);
+    return beliefs.run(tx, () => publishDerivedLinks(tx, origin, producers, rows, withResolvedWanted(opts, resolvedWanted), snapshot));
   });
+  await beliefs.commit(engine);
+  return result;
 }
 
 export interface DerivedLinkBatchItem { origin: DerivedLinkOrigin; links: LinkBatchInput[]; opts?: DerivedLinkReplacementOptions }
@@ -174,46 +230,94 @@ export interface DerivedLinkBatchItem { origin: DerivedLinkOrigin; links: LinkBa
  * one by one through replaceDerivedLinks.
  */
 export async function replaceDerivedLinksBatch(
-  engine: Pick<BrainEngine, 'transaction'>,
+  engine: Pick<BrainEngine, 'transaction' | 'executeRaw' | 'markBeliefCommits'>,
   items: readonly DerivedLinkBatchItem[],
 ): Promise<Array<{ created: number; removed: number }>> {
   const prepared = items.map(item => ({ origin: item.origin, opts: item.opts ?? {}, ...derivedLinkRows(item.origin, item.links, item.opts ?? {}) }));
   if (!prepared.length) return [];
-  return engine.transaction(async tx => {
-    await pipelined(tx, [
-      async () => { if (prepared.some(item => !item.opts.semanticsPrimed)) await primeRelationSemantics(tx); },
-      () => tx.lockPageKeys(prepared.flatMap(item => derivedLinkLockKeys(item.origin, item.rows))),
-    ]);
+  const beliefs = prepared.map(item => unmanagedBeliefPoint(item.origin.sourceId, [item.origin.slug], 'derived_links'));
+  const results = await engine.transaction(async tx => {
+    const bounds = prepared.flatMap(item => item.opts.lockTimeoutMs === undefined ? [] : [item.opts.lockTimeoutMs]);
+    const wantedItems = prepared.map(item => ({ originSourceId: item.origin.sourceId, wanted: item.opts.wanted }));
+    let resolvedBatch: Array<WantedLinkInput[] | undefined>;
+    if (!bounds.length) {
+      resolvedBatch = await resolveWantedRowsBatch(tx, wantedItems);
+      const keys = prepared.flatMap((item, i) => derivedLinkLockKeys(item.origin, item.rows, resolvedBatch[i]));
+      await pipelined(tx, [
+        async () => { if (prepared.some(item => !item.opts.semanticsPrimed)) await primeRelationSemantics(tx); },
+        () => tx.lockPageKeys(keys),
+      ]);
+    } else {
+      if (prepared.some(item => !item.opts.semanticsPrimed)) await primeRelationSemantics(tx);
+      resolvedBatch = await withDerivedLinkLockTimeout(tx, Math.min(...bounds), async () => {
+        const resolved = await resolveWantedRowsBatch(tx, wantedItems);
+        const keys = prepared.flatMap((item, i) => derivedLinkLockKeys(item.origin, item.rows, resolved[i]));
+        await tx.lockPageKeys(keys);
+        return resolved;
+      });
+    }
     if (prepared.some(item => item.opts.lineGrammar)) {
       const generation = await lockedExtractionGeneration(tx);
       if (prepared.some(item => item.opts.lineGrammar && item.opts.lineGrammar.generation !== generation)) throw new DerivedLinkSettingsChangedError();
     }
     const { snapshots } = await tx.readPageSnapshotsBatch(prepared.filter(item => item.origin.snapshot === undefined)
       .map(item => ({ slug: item.origin.slug, sourceId: item.origin.sourceId })), { maxBytes: Number.MAX_SAFE_INTEGER });
+    const covered = await beliefCoveredSources(tx, prepared.map(item => item.origin.sourceId));
     const results: Array<{ created: number; removed: number }> = [];
-    for (const { origin, producers, rows, opts } of prepared) {
+    for (const [i, { origin, producers, rows, opts }] of prepared.entries()) {
       const snapshot = origin.snapshot !== undefined ? origin.snapshot : snapshots.get(pageSnapshotKey(origin.sourceId, origin.slug)) ?? null;
-      results.push(await publishDerivedLinks(tx, origin, producers, rows, opts, snapshot));
+      const itemOpts = withResolvedWanted(opts, resolvedBatch[i]);
+      const publish = () => publishDerivedLinks(tx, origin, producers, rows, itemOpts, snapshot);
+      results.push(await (covered.has(origin.sourceId) ? beliefs[i]!.run(tx, publish) : publish()));
     }
     return results;
   });
+  for (const point of beliefs) await point.commit(engine);
+  return results;
 }
 
 /**
  * Publish through replaceDerivedLinksBatch; when that transaction fails,
  * replay the origins one by one so every outcome is the unbatched one:
  * `settings_changed` for a settings-changed skip, `concurrent_write` for an
- * origin a concurrent writer moved (#6272), and any other failing origin's
+ * origin a concurrent writer moved (#6272), `{ unknownSource }` for a missing source (#6808), and any other failing origin's
  * error thrown (after `onError`) with the origins before it committed.
  */
+const LOST_LOOKUP_CODES: ReadonlySet<string> = new Set(['ENOTFOUND', 'EAI_AGAIN']);
+
+const isTransientLinkConnError = (error: unknown): boolean =>
+  isRetryableConnError(error) || LOST_LOOKUP_CODES.has(getCode(error) ?? '');
+
+async function replayWithConnectionRetry<T>(run: () => Promise<T>): Promise<T> {
+  const { maxRetries, delayMs, delayMaxMs } = resolveBulkRetryOpts();
+  let prev = 0;
+  for (let attempt = 0; ; attempt++) {
+    try { return await run(); }
+    catch (error) {
+      if (attempt >= maxRetries || !isTransientLinkConnError(error)) throw error;
+      prev = computeNextDelay(attempt, prev, delayMs, delayMaxMs, 'decorrelated');
+      await abortableSleep(prev);
+    }
+  }
+}
+
 export async function replaceDerivedLinksBatchOrReplay(engine: Pick<BrainEngine, 'replaceDerivedLinks' | 'replaceDerivedLinksBatch'>,
   items: readonly DerivedLinkBatchItem[], onError?: (item: DerivedLinkBatchItem) => void): Promise<DeferredDerivedLinkOutcome[]> {
   if (!items.length) return [];
   try { return await engine.replaceDerivedLinksBatch(items); }
-  catch {
+  catch (batchError) {
+    // #10477: retry a transient connection drop once at batch level before falling back to 1-by-1 replay.
+    if (isTransientLinkConnError(batchError)) {
+      const { maxRetries, delayMs, delayMaxMs } = resolveBulkRetryOpts();
+      if (maxRetries > 0) {
+        await abortableSleep(computeNextDelay(0, 0, delayMs, delayMaxMs, 'decorrelated'));
+        try { return await engine.replaceDerivedLinksBatch(items); }
+        catch { /* fall through to per-origin replay with bounded connection retries */ }
+      }
+    }
     const results: DeferredDerivedLinkOutcome[] = [];
     for (const item of items) {
-      try { results.push(await replaceDerivedLinksDeferringConflicts(engine, item.origin, item.links, item.opts)); }
+      try { results.push(await replayWithConnectionRetry(() => replaceDerivedLinksDeferringConflicts(engine, item.origin, item.links, item.opts))); }
       catch (error) { onError?.(item); throw error; }
     }
     return results;
@@ -258,17 +362,21 @@ async function publishDerivedLinks(tx: BrainEngine, origin: DerivedLinkOrigin, p
     () => opts.lineGrammar ? Promise.resolve(opts.lineGrammar.effectiveRanges) : effectiveRangesEnabled(tx),
   ]) as [unknown, Awaited<ReturnType<typeof relationshipKeysForOrigin>>, unknown[], unknown[], unknown[], Existing[], boolean];
   const withTemporal = async (result: { created: number; removed: number }) => {
-    await applyTemporalEvidence(tx, snapshot.page, rows, temporalKeysBefore, { inlineRanges });
+    await applyTemporalEvidence(tx, snapshot.page, rows, temporalKeysBefore, { inlineRanges, body: opts.temporalBody });
     return result;
   };
   if (ambiguous.length) throw new DerivedLinkRepairRequiredError();
   if (missing.length) throw new DerivedLinkEndpointChangedError('A derived link endpoint changed or was deleted');
   if (changed.length) throw new DerivedLinkEndpointChangedError('A derived link endpoint changed after type resolution');
+  if (isRetiredPageFrontmatter(snapshot.page.frontmatter) && rows.some(row => row.link_type === 'attended')) {
+    throw new TypeError('Canonical attendance requires a live non-retired origin');
+  }
   const reversed = rows.filter(row => row.link_type === 'attended' && row.origin_slug
     && row.to_slug === origin.slug && row.to_source_id === origin.sourceId
     && (row.from_slug !== origin.slug || row.from_source_id !== origin.sourceId));
   if (reversed.length) {
-    if (snapshot.page.type !== 'meeting' || reversed.some(row => row.link_source !== 'frontmatter' && !opts.expectedEndpoints?.some(endpoint =>
+    if (!isAttendanceOriginPage({ type: snapshot.page.type, slug: snapshot.page.slug, frontmatter: snapshot.page.frontmatter })
+      || reversed.some(row => row.link_source !== 'frontmatter' && !opts.expectedEndpoints?.some(endpoint =>
       endpoint.slug === row.from_slug && endpoint.sourceId === row.from_source_id))) {
       throw new TypeError('Canonical attendance requires a meeting origin and revision-bound person endpoints');
     }

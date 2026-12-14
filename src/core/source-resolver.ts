@@ -14,13 +14,20 @@
  */
 
 import { readFileSync, lstatSync, type Stats } from 'fs';
-import { join, dirname, resolve } from 'path';
+import { syncDispatchRow } from './sync-dispatch-read.ts';
+import { join, dirname, isAbsolute, resolve } from 'path';
 import type { BrainEngine } from './engine.ts';
+import { requestSnapshotRead } from './config-snapshot.ts';
+import { rethrowCapabilityRefusal } from './engine-capability-refusal.ts';
 import type { ExplicitReadBinding } from './ops/contract.ts';
 import { isSourceFederated, parseSourceConfig } from './sources-load.ts';
 import { SOURCE_ID_RE, isValidSourceId, ALL_SOURCES } from './source-id.ts';
 import { isTrustedDotfile, realpathOrResolve, realpathOrResolveAsync } from './path-confine.ts';
 import { noteResolvedSource } from './fix-routing.ts';
+import { hookSessionCwd } from './session-cwd.ts';
+import { sortSourcesById, sourceConfigText } from './source-rows.ts';
+import { countDefaultSourceSplit } from './engine-sql/sources.ts';
+import { isMissingSchemaObject } from './utils.ts';
 
 // Re-export so scope-resolution call sites can import the sentinel from
 // either module (#1712).
@@ -45,7 +52,12 @@ const DOTFILE = '.gbrain-source';
 //     Tier-specific messages are clearer than the generic assertValidSourceId
 //     error, so the throws stay inline.
 
-function readDotfileWalk(startDir: string): string | null {
+/** GBRAIN_SOURCE for this resolution: a caller-supplied value (even unset) wins over this process's env. */
+function ambientSourceEnv(opts: { env?: string }): string | undefined {
+  return Object.hasOwn(opts, 'env') ? opts.env : process.env.GBRAIN_SOURCE;
+}
+
+export function readDotfileWalk(startDir: string): string | null {
   let dir = resolve(startDir);
   // Guard against infinite loops on malformed paths.
   for (let i = 0; i < 50; i++) {
@@ -115,10 +127,10 @@ function readDotfileWalk(startDir: string): string | null {
  * `pickSoleNonDefaultSource` is already shared for tier 5.5).
  */
 async function resolveRegisteredPathMatch(
-  engine: BrainEngine,
+  registered: RegisteredSource[],
   cwd: string,
 ): Promise<{ id: string; path: string; pathLen: number } | null> {
-  const registered = await listRegisteredLocalPathSources(engine);
+  registered = registered.filter(r => isAbsolute(r.local_path));
   if (registered.length === 0) return null;
   const [cwdResolved, resolvedPaths] = await Promise.all([
     realpathOrResolveAsync(cwd),
@@ -145,24 +157,38 @@ async function resolveRegisteredPathMatch(
   return null;
 }
 
+/**
+ * Tier 4 alone: the active registered source whose local_path contains `cwd` (deepest wins, an archived registration
+ * never shadows an active parent), or null. The deferred corpus-session resolution accepts only this evidence (#7868).
+ */
+export async function resolveRegisteredLocalPathSource(engine: BrainEngine, cwd: string): Promise<string | null> {
+  const registered = await listRegisteredLocalPathSources(engine);
+  const best = await resolveRegisteredPathMatch(registered, cwd);
+  return best && registered.find(r => r.id === best.id)?.archived !== true ? best.id : null;
+}
+
 export async function resolveSourceId(
   engine: BrainEngine,
   explicit: string | null | undefined,
-  cwd: string = process.cwd(),
+  cwd: string = hookSessionCwd(),
   // Local IPC already evaluated the client's flag/env/dotfile tiers. The
   // owner's environment must never redirect that client's unscoped request.
-  opts: { skipLocalSignals?: boolean } = {},
+  // `env` stands in for GBRAIN_SOURCE when a resident serve resolves for a
+  // CLI caller (the warm CLI socket): the caller's value, never the serve's.
+  opts: { skipLocalSignals?: boolean; env?: string } = {},
 ): Promise<string> {
   const id = await resolveSourceIdChain(engine, explicit, cwd, opts);
   if (!opts.skipLocalSignals) noteResolvedSource(id);
   return id;
 }
 
+/** GBRA-133: `seen.registered` receives the tier-4 listing when the chain reached it, so a caller needs no second read of it. */
 async function resolveSourceIdChain(
   engine: BrainEngine,
   explicit: string | null | undefined,
   cwd: string,
-  opts: { skipLocalSignals?: boolean },
+  opts: { skipLocalSignals?: boolean; env?: string },
+  seen: { registered?: RegisteredSource[] } = {},
 ): Promise<string> {
   // 1. Explicit flag wins. The __all__ sentinel passes through verbatim
   //    (#1712) — it is not a source id, so it skips both the regex and
@@ -177,7 +203,7 @@ async function resolveSourceIdChain(
   }
 
   // 2. Env var. Same __all__ pass-through (#2140).
-  const env = opts.skipLocalSignals ? undefined : process.env.GBRAIN_SOURCE;
+  const env = opts.skipLocalSignals ? undefined : ambientSourceEnv(opts);
   if (env && env.length > 0) {
     if (env === ALL_SOURCES) return ALL_SOURCES;
     if (!SOURCE_ID_RE.test(env)) {
@@ -199,7 +225,11 @@ async function resolveSourceIdChain(
   //    gstack at ~/gstack + plans at ~/gstack/plans) pick the deepest.
   //    #3880 active-over-archived tiering + parallel realpath both live in
   //    the shared resolveRegisteredPathMatch helper.
-  const best = await resolveRegisteredPathMatch(engine, cwd);
+  // GBRA-133: tier 5's config read is independent of the listing, so it is sent with it (unused when tier 4 wins).
+  const defaultRead = engine.getConfig('sources.default');
+  defaultRead.catch(() => {});
+  const registered = seen.registered = await listRegisteredLocalPathSources(engine);
+  const best = await resolveRegisteredPathMatch(registered, cwd);
   if (best) {
     // A local_path registration can outlive source archival. Treat landing in
     // that tree as an explicit unavailable target, never as permission to
@@ -212,7 +242,7 @@ async function resolveSourceIdChain(
   // Silent-fallback tier per codex P1-F: an invalid `sources.default` config
   // value (operator hand-edit gone wrong, legacy underscore id) falls through
   // to tier 6 rather than throwing. Resolver stays robust to bad config.
-  const globalDefault = await engine.getConfig('sources.default');
+  const globalDefault = await defaultRead;
   if (globalDefault && isValidSourceId(globalDefault)) {
     await assertSourceExists(engine, globalDefault);
     return globalDefault;
@@ -247,7 +277,8 @@ async function resolveSourceIdChain(
  */
 export function resolveSourceIdEngineFree(
   explicit: string | null | undefined,
-  cwd: string = process.cwd(),
+  cwd: string = hookSessionCwd(),
+  opts: { env?: string } = {},
 ): string | null {
   if (explicit) {
     if (explicit === ALL_SOURCES) return ALL_SOURCES; // #1712 sentinel pass-through
@@ -256,7 +287,7 @@ export function resolveSourceIdEngineFree(
     }
     return explicit;
   }
-  const env = process.env.GBRAIN_SOURCE;
+  const env = ambientSourceEnv(opts);
   if (env && env.length > 0) {
     if (env === ALL_SOURCES) return ALL_SOURCES; // #2140 sentinel pass-through
     if (!SOURCE_ID_RE.test(env)) {
@@ -284,7 +315,7 @@ export function resolveSourceIdEngineFree(
  *     GBRAIN_NO_SOLE_NON_DEFAULT_NUDGE=1) so the reroute is diagnosable.
  *
  * Excludes archived sources (`archived = false`) so a soft-deleted source
- * doesn't auto-resolve. Shared by `resolveSourceId` and `resolveSourceWithTier`
+ * doesn't auto-resolve, and the storage manifest (GST-1943), which only the storage verbs write. Shared by `resolveSourceId` and `resolveSourceWithTier`
  * so the heuristic can't drift between the two entry points.
  *
  * NOTE (#2928): this tier deliberately does NOT consult config.federated —
@@ -299,52 +330,89 @@ export function resolveSourceIdEngineFree(
  * v34+ — fall back to the column-less query on older brains (rows then carry
  * no `archived` key and are treated as active, the pre-v34 behavior).
  */
+type RegisteredSource = { id: string; local_path: string; archived?: boolean };
+
 async function listRegisteredLocalPathSources(
   engine: BrainEngine,
-): Promise<Array<{ id: string; local_path: string; archived?: boolean }>> {
+): Promise<RegisteredSource[]> {
+  const pending = requestSourceRows(engine);
+  const request = pending && await pending;
+  if (request) return request.filter(row => row.local_path !== null).map(({ id, local_path, archived }) => ({ id, local_path: local_path!, archived }));
   try {
-    return await engine.executeRaw<{ id: string; local_path: string; archived?: boolean }>(
-      `SELECT id, local_path, archived FROM sources WHERE local_path IS NOT NULL`,
-    );
-  } catch {
-    return engine.executeRaw<{ id: string; local_path: string }>(
-      `SELECT id, local_path FROM sources WHERE local_path IS NOT NULL`,
-    );
+    return await engine.listLocalPathSources();
+  } catch (err) {
+    rethrowCapabilityRefusal(err);
+    // A brain older than the `archived` column: every source with a path, without the flag (all treated as active).
+    return (await legacySourceRows(engine)).filter(row => row.local_path !== null).map(({ id, local_path, archived }) => ({ id, local_path: local_path!, archived }));
   }
+}
+
+/**
+ * Every source row through `listSourceRecords`, which re-reads a brain older than the `archived` column with the
+ * columns it has. The resolver's fallback after the routing read fails (an old schema, or any other failure such as a
+ * timeout): rows carry the archived flag whenever the brain has the column, and every caller drops an archived source.
+ */
+async function legacySourceRows(engine: BrainEngine): Promise<Array<{ id: string; local_path: string | null; config: unknown; archived?: boolean }>> {
+  return (await engine.listSourceRecords()).map(({ id, local_path, config, archived }) => ({ id, local_path, config, archived }));
+}
+
+/**
+ * Every source row in one statement, once per request config snapshot (#7147): a CLI read or an MCP request resolves
+ * its source through tier 4, tier 5.5 and the federated set, three reads of a table that does not change under one
+ * read. Each row also carries tier 5.5's emptiness guard (`default_has_pages`), so the request pays one round trip.
+ * Undefined without an open snapshot (no await, so a live read keeps its timing) and null on a brain older than
+ * the `archived` column; the callers then read live.
+ */
+function requestSourceRows(
+  engine: BrainEngine,
+): Promise<Array<{ id: string; local_path: string | null; archived: boolean; config: unknown; default_has_pages: boolean }> | null> | undefined {
+  // A capability refusal is not an old brain: it propagates instead of turning into a silent live-read fallback.
+  return requestSnapshotRead(engine, 'sources', () => engine.listSourceRoutingRows().catch((err: unknown) => {
+    rethrowCapabilityRefusal(err);
+    return null;
+  }));
 }
 
 async function pickSoleNonDefaultSource(
   engine: BrainEngine,
   opts: { quiet?: boolean } = {},
 ): Promise<string | null> {
-  // archived column was added in v34 (v0.26.5). Older brains may not have
-  // it — fall back to the un-archived query in that case via try/catch.
-  let rows: Array<{ id: string }>;
-  try {
-    rows = await engine.executeRaw<{ id: string }>(
-      `SELECT id FROM sources WHERE local_path IS NOT NULL AND id != 'default' AND archived = false`,
-    );
-  } catch {
-    rows = await engine.executeRaw<{ id: string }>(
-      `SELECT id FROM sources WHERE local_path IS NOT NULL AND id != 'default'`,
-    );
+  // GBRA-133: one statement lists the sources and carries the emptiness guard's answer (`default_has_pages`), from the
+  // request snapshot when one is open, else read live. A brain older than the `archived` column (v34, v0.26.5) falls
+  // back to every source with a path, as the pre-v34 query did, and reads the guard from the page split.
+  const pending = requestSourceRows(engine);
+  let routing = pending && await pending;
+  // The snapshot rows were filtered on the parsed config; the live read filtered on `config->>'role'`, which is
+  // null for a config stored as a JSON string. Each path keeps its own filter.
+  const fromSnapshot = !!routing;
+  if (!routing) {
+    try {
+      routing = await engine.listSourceRoutingRows();
+    } catch (err) {
+      rethrowCapabilityRefusal(err);
+    }
   }
+  const rows: Array<{ id: string; config?: unknown }> = routing
+    ? routing.filter(row => row.local_path !== null && row.id !== 'default' && row.archived === false
+      && (fromSnapshot ? parseSourceConfig(row.config).role : sourceConfigText(row.config, 'role')) !== 'storage_manifest')
+    : (await legacySourceRows(engine)).filter(row => row.local_path !== null && row.id !== 'default' && row.archived !== true
+      && sourceConfigText(row.config, 'role') !== 'storage_manifest').map(({ id }) => ({ id }));
+  const listed = routing;
+  const defaultHasPages = (): Promise<boolean> => listed
+    ? Promise.resolve(listed.some(row => row.default_has_pages))
+    : engine.countDefaultSourceSplit().then(split => split.defaultPages > 0);
   if (rows.length !== 1) return null;
   // #3070 emptiness guard: fire only when 'default' holds no active pages.
   try {
-    const defaultPages = await engine.executeRaw<{ one: number }>(
-      `SELECT 1 AS one FROM pages WHERE source_id = 'default' AND deleted_at IS NULL LIMIT 1`,
-    );
-    if (defaultPages.length > 0) {
+    if (await defaultHasPages()) {
       // The flip must not be silent: one stray page in 'default' reroutes
       // every bare command away from the sole side-source, and the user
       // hunts for "lost" writes. One stderr line names both sides so the
       // misroute is diagnosable; same suppression knob as the routing nudge.
-      if (!opts.quiet && process.env.GBRAIN_NO_SOLE_NON_DEFAULT_NUDGE !== '1') {
-        console.error(
-          `[gbrain] sole non-default source '${rows[0].id}' exists, but 'default' is non-empty — routing to 'default' (#3070 emptiness guard). Pass --source ${rows[0].id} or set sources.default to target it.`,
-        );
-      }
+      // GST-2732: a federated side source is in default search already, so the routing loses nothing and stays quiet.
+      const federated = (parseSourceConfig(rows[0].config) as { federated?: unknown }).federated === true;
+      const flip = formatSoleNonDefaultFlip(rows[0].id);
+      if (!opts.quiet && !federated && flip !== null) console.error(flip);
       return null;
     }
   } catch {
@@ -394,6 +462,17 @@ export async function resolveImplicitDefaultSourceId(engine: BrainEngine): Promi
     }
   }
   return pickSoleNonDefaultSource(engine, { quiet: true });
+}
+
+/**
+ * The one-line stderr notice for the #3070 flip: the sole non-default source
+ * exists, but 'default' holds pages, so an unsourced command goes to 'default'.
+ * Null under GBRAIN_NO_SOLE_NON_DEFAULT_NUDGE=1. Printed by the resolver, and
+ * by an unsourced put_page when the resolver stayed quiet (a federated source).
+ */
+export function formatSoleNonDefaultFlip(sourceId: string): string | null {
+  if (process.env.GBRAIN_NO_SOLE_NON_DEFAULT_NUDGE === '1') return null;
+  return `[gbrain] sole non-default source '${sourceId}' exists, but 'default' is non-empty — routing to 'default' (#3070 emptiness guard). Pass --source ${sourceId} or set sources.default to target it.`;
 }
 
 /**
@@ -471,28 +550,15 @@ export async function assessDefaultWriteGuard(
     nonDefaultSources: 0,
   };
   try {
-    const rows = await engine.executeRaw<{
-      default_pages: number | string | bigint | null;
-      non_default_pages: number | string | bigint | null;
-      non_default_sources: number | string | bigint | null;
-    }>(
-      // deleted_at IS NULL (review fix): soft-deleted pages skewed the
-      // distribution both directions — a graveyard outside 'default' could
-      // fire the guard on a live default-dominant brain, and a graveyard in
-      // 'default' could mask a live non-default-dominant one. Every sibling
-      // predicate in this module filters live rows; so does this.
-      `SELECT
-         COALESCE(SUM(CASE WHEN source_id = 'default' THEN 1 ELSE 0 END), 0) AS default_pages,
-         COALESCE(SUM(CASE WHEN source_id <> 'default' THEN 1 ELSE 0 END), 0) AS non_default_pages,
-         COUNT(DISTINCT source_id) FILTER (WHERE source_id <> 'default') AS non_default_sources
-       FROM pages
-       WHERE deleted_at IS NULL`,
-    );
-    const r = rows[0];
-    if (!r) return empty;
-    const defaultPages = Number(r.default_pages) || 0;
-    const nonDefaultPages = Number(r.non_default_pages) || 0;
-    const nonDefaultSources = Number(r.non_default_sources) || 0;
+    // Live pages only (review fix): soft-deleted pages skewed the
+    // distribution both directions — a graveyard outside 'default' could
+    // fire the guard on a live default-dominant brain, and a graveyard in
+    // 'default' could mask a live non-default-dominant one. Every sibling
+    // predicate in this module filters live rows; so does this.
+    // An engine object with no typed member (a hermetic stub, an out-of-tree engine) is read the way master read it, through executeRaw.
+    const { defaultPages, nonDefaultPages, nonDefaultSources } = typeof engine.countDefaultSourceSplit === 'function'
+      ? await engine.countDefaultSourceSplit()
+      : await countDefaultSourceSplit(engine);
     // Strict `>` keeps a default-dominant (fresh / legacy) brain un-guarded:
     // with nonDefaultPages 0, the condition is false and 'default' stays valid.
     const shouldGuard = nonDefaultSources >= 1 && nonDefaultPages > defaultPages;
@@ -617,16 +683,41 @@ export async function assessUnscopedDefaultWrite(
 }
 
 async function assertSourceExists(engine: BrainEngine, id: string): Promise<void> {
-  const rows = await engine.executeRaw<{ id: string }>(
-    `SELECT id FROM sources WHERE id = $1 AND archived = false`,
-    [id],
-  );
+  // GBRA-133: inside a CLI sync's routing scope the source's routing row answers this (sync-dispatch-read.ts).
+  const routing = await syncDispatchRow(engine, id);
+  // GBRA-156: inside a request snapshot the request's source rows answer it.
+  const pending = routing ? undefined : requestSourceRows(engine);
+  const request = pending && await pending;
+  const rows = routing ? (routing.id !== null && routing.archived === false ? [routing] : [])
+    : request ? request.filter(row => row.id === id && row.archived === false)
+    : await engine.readSourceRow(id).then(row => (row && !row.archived ? [row] : []));
   if (rows.length === 0) {
+    const nearest = await nearestSourceId(engine, id);
     throw new SourceTargetError(
       `Source "${id}" not found or is archived. Available active sources: ` +
       `run \`gbrain sources list\` to see registered sources, ` +
-      `or create/restore "${id}" before retrying.`,
+      `or create/restore "${id}" before retrying.${nearest ? ` Did you mean "${nearest}"?` : ''}`,
     );
+  }
+}
+
+/**
+ * #7193: the active source an unknown id most likely meant: the one whose id or name it names exactly or is the only
+ * prefix of (`notes` for `notes-brain`), else the nearest id by edit distance (levenshtein.ts). Never throws.
+ */
+async function nearestSourceId(engine: BrainEngine, id: string): Promise<string | null> {
+  try {
+    // listSourceRecords is a bounded typed read (statement-deadline.ts): inside a doctor check it ends at the deadline, as master's statement did.
+    const sources = sortSourcesById((await engine.listSourceRecords()).filter(row => row.archived === false))
+      .map(({ id: sourceId, name }) => ({ id: sourceId, name: name as string | null }));
+    const named = sources.filter(s => s.name === id);
+    if (named.length === 1) return named[0]!.id;
+    const prefixed = sources.filter(s => s.id.startsWith(id) || (s.name ?? '').startsWith(id));
+    if (prefixed.length === 1) return prefixed[0]!.id;
+    const { suggestNearest } = await import('./levenshtein.ts');
+    return suggestNearest(id, sources.map(s => s.id));
+  } catch {
+    return null;
   }
 }
 
@@ -681,12 +772,11 @@ export async function resolveSourceForRepoPath(
   }
 
   // 2. Registered local_path containing the repo dir (longest prefix wins).
-  const registered = await engine.executeRaw<{ id: string; local_path: string }>(
-    `SELECT id, local_path FROM sources WHERE local_path IS NOT NULL`,
-  );
+  const registered = await listRegisteredLocalPathSources(engine);
   const dirResolved = realpathOrResolve(dir);
   let best: { id: string; path: string; pathLen: number } | null = null;
   for (const r of registered) {
+    if (!isAbsolute(r.local_path)) continue;
     const p = realpathOrResolve(r.local_path);
     if (dirResolved === p || dirResolved.startsWith(p + '/')) {
       if (!best || p.length > best.pathLen) {
@@ -720,14 +810,17 @@ export async function resolveSourceForRepoPath(
  */
 export async function getDefaultSourcePath(
   engine: BrainEngine,
-  cwd: string = process.cwd(),
+  cwd: string = hookSessionCwd(),
 ): Promise<string | null> {
-  const sourceId = await resolveSourceId(engine, null, cwd);
-  const rows = await engine.executeRaw<{ local_path: string | null }>(
-    `SELECT local_path FROM sources WHERE id = $1`,
-    [sourceId],
-  );
-  if (rows[0]?.local_path) return rows[0].local_path;
+  const seen: { registered?: RegisteredSource[] } = {};
+  const sourceId = await resolveSourceIdChain(engine, null, cwd, {}, seen);
+  noteResolvedSource(sourceId);
+  // GBRA-133: when the chain listed every source with a local_path, the resolved source's path is in that listing
+  // (absent means NULL), so it is not read again.
+  const localPath = seen.registered
+    ? seen.registered.find(r => r.id === sourceId)?.local_path ?? null
+    : (await engine.readSourceRow(sourceId))?.local_path ?? null; // the row the source checks read: `getSource` also selects columns a brain older than v90 lacks
+  if (localPath) return localPath;
 
   // Legacy fallback: pre-v0.18 brains stored the repo path in the global
   // config table under sync.repo_path. The sources table exists but its
@@ -769,17 +862,33 @@ export type SourceTier = typeof SOURCE_TIER_NAMES[number];
 export async function resolveSourceWithTier(
   engine: BrainEngine,
   explicit: string | null | undefined,
-  cwd: string = process.cwd(),
+  cwd: string = hookSessionCwd(),
+  opts: { env?: string } = {},
 ): Promise<{ source_id: string; tier: SourceTier; detail?: string }> {
-  const resolved = await resolveSourceWithTierChain(engine, explicit, cwd);
+  const resolved = await resolveSourceWithTierChain(engine, explicit, cwd, opts);
   noteResolvedSource(resolved.source_id);
   return resolved;
+}
+
+/**
+ * True when `err` is an engine capability refusal (a Rust store answering no raw SQL) and the lookup it stopped could
+ * have chosen a source other than `default`: the user selected one (GBRAIN_SOURCE, a .gbrain-source dotfile, the
+ * sources.default config) or the brain holds any other source (a registered local_path, the sole-non-default tier).
+ * The caller must then refuse rather than fall back to the cross-source view, which would read the wrong source.
+ */
+export async function refusedSourceTarget(engine: BrainEngine, err: unknown, cwd: string = hookSessionCwd()): Promise<boolean> {
+  if ((err as { code?: unknown } | null)?.code !== 'engine_capability_missing') return false;
+  if (ambientSourceEnv({}) || readDotfileWalk(cwd)) return true;
+  if (await engine.getConfig('sources.default').catch(() => 'unreadable')) return true;
+  const sources = await engine.listAllSources({ includeArchived: true }).catch(() => null);
+  return sources === null || sources.some((s) => s.id !== 'default');
 }
 
 async function resolveSourceWithTierChain(
   engine: BrainEngine,
   explicit: string | null | undefined,
   cwd: string,
+  opts: { env?: string },
 ): Promise<{ source_id: string; tier: SourceTier; detail?: string }> {
   // 1. Explicit flag wins. __all__ sentinel passes through verbatim (#1712).
   if (explicit) {
@@ -794,7 +903,7 @@ async function resolveSourceWithTierChain(
   }
 
   // 2. Env var. Same __all__ pass-through (#2140).
-  const env = process.env.GBRAIN_SOURCE;
+  const env = ambientSourceEnv(opts);
   if (env && env.length > 0) {
     if (env === ALL_SOURCES) {
       return { source_id: ALL_SOURCES, tier: 'env', detail: `GBRAIN_SOURCE=${ALL_SOURCES} (spans all sources)` };
@@ -816,14 +925,17 @@ async function resolveSourceWithTierChain(
   // 4. Registered source whose local_path contains CWD.
   //    #3880 active-over-archived tiering + parallel realpath both live in
   //    the shared resolveRegisteredPathMatch helper.
-  const best = await resolveRegisteredPathMatch(engine, cwd);
+  // GBRA-156: tier 5's config read is sent with the listing, as in resolveSourceIdChain.
+  const defaultRead = engine.getConfig('sources.default');
+  defaultRead.catch(() => {});
+  const best = await resolveRegisteredPathMatch(await listRegisteredLocalPathSources(engine), cwd);
   if (best) {
     await assertSourceExists(engine, best.id);
     return { source_id: best.id, tier: 'local_path', detail: best.path };
   }
 
   // 5. Brain-level default. Silent-fallback (P1-F) like tier 5 in resolveSourceId.
-  const globalDefault = await engine.getConfig('sources.default');
+  const globalDefault = await defaultRead;
   if (globalDefault && isValidSourceId(globalDefault)) {
     await assertSourceExists(engine, globalDefault);
     return { source_id: globalDefault, tier: 'brain_default', detail: 'sources.default config' };
@@ -872,6 +984,15 @@ export async function noGrantFederatedScope(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * #8982: whether a caller with no source grant reads `sourceId` unqualified: `default`, or a source in the federated
+ * set noGrantFederatedScope threads for that floor. Throws when the sources cannot be read, so a write policy keyed on
+ * it fails closed instead of treating an unreadable table as "not shared".
+ */
+export async function noGrantFloorReads(engine: BrainEngine, sourceId: string): Promise<boolean> {
+  return sourceId === 'default' || ((await localFederatedSourceIds(engine, 'default', 'seed_default'))?.includes(sourceId) ?? false);
 }
 
 /**
@@ -936,14 +1057,16 @@ export async function explicitReadBinding(
 }
 
 async function liveSourceRows(engine: BrainEngine): Promise<Array<{ id: string; config: unknown; archived?: boolean }>> {
+  const pending = requestSourceRows(engine);
+  const request = pending && await pending;
+  if (request) return request.filter(row => row.archived === false).map(({ id, config, archived }) => ({ id, config, archived }));
   try {
-    return await engine.executeRaw<{ id: string; config: unknown; archived?: boolean }>(
-      `SELECT id, config, archived FROM sources WHERE archived = false ORDER BY id`,
-    );
-  } catch {
-    return await engine.executeRaw<{ id: string; config: unknown }>(
-      `SELECT id, config FROM sources ORDER BY id`,
-    );
+    return sortSourcesById(await engine.listActiveSourceConfigs()).map(({ id, config }) => ({ id, config, archived: false }));
+  } catch (err) {
+    rethrowCapabilityRefusal(err);
+    // Only a brain older than the `archived` column falls back; any other failure (a timeout, an unreadable table) is the caller's to see.
+    if (!isMissingSchemaObject(err, 'column', 'archived')) throw err;
+    return sortSourcesById((await legacySourceRows(engine)).filter(row => row.archived !== true)).map(({ id, config }) => ({ id, config }));
   }
 }
 
@@ -1028,11 +1151,13 @@ let sourcesQueryShape: 'archived' | 'legacy' | null = null;
 async function otherSourceExists(engine: BrainEngine): Promise<boolean> {
   if (sourcesQueryShape !== 'legacy') {
     try {
-      const rows = await engine.executeRaw<{ id: string }>(
-        `SELECT id FROM sources WHERE id <> 'default' AND archived = false LIMIT 1`,
-      );
+      const rows = await engine.listAllSources().catch(async (err: unknown) => {
+        // listAllSources parses every config; one source whose config is not JSON must not decide this existence check, so ask for the rows with their config as stored.
+        if (!(err instanceof SyntaxError)) throw err;
+        return (await engine.listSourceRoutingRows()).filter(row => row.archived === false);
+      });
       sourcesQueryShape = 'archived';
-      return rows.length > 0;
+      return rows.some(row => row.id !== 'default');
     } catch (err) {
       // Cache 'legacy' ONLY for a genuine missing-column error; re-throw
       // anything else so a transient failure doesn't permanently degrade.
@@ -1042,10 +1167,7 @@ async function otherSourceExists(engine: BrainEngine): Promise<boolean> {
       sourcesQueryShape = 'legacy';
     }
   }
-  const rows = await engine.executeRaw<{ id: string }>(
-    `SELECT id FROM sources WHERE id <> 'default' LIMIT 1`,
-  );
-  return rows.length > 0;
+  return (await legacySourceRows(engine)).some(row => row.id !== 'default');
 }
 
 export async function sourceGuardBlocksWrite(

@@ -24,6 +24,9 @@ import { opError, type OperationError } from '../core/ops/contract.ts';
 import { PgliteBusyError } from '../core/pglite-lock.ts';
 import { connectMigrationEngine } from './migrations/run-engine.ts';
 import { DB_ACCESS_MARKER_PREFIX, shouldEmitDbAccessMarker } from '../core/pg-access-classify.ts';
+import { readMigrationTimeout, type MigrationTimeoutRecord } from '../core/migration-timeout.ts';
+import { migrationTimeoutAdvice } from '../core/migration-timeout-advice.ts';
+import { effectiveSchemaVersion } from '../core/migrate-pending.ts';
 
 export type SchemaPendingReason = 'not_applied' | 'still_behind' | 'schema_unreadable';
 
@@ -36,6 +39,8 @@ export interface SchemaPending {
   pending: number[];
   /** Redacted read error (`schema_unreadable` only). */
   read_error?: string;
+  /** #7108: the pending migration that last ran out of its statement budget (`still_behind` only). */
+  timeout?: MigrationTimeoutRecord;
 }
 
 /** Connect the configured brain and read its schema version. The caller disconnects; a failed read disconnects here. */
@@ -45,7 +50,7 @@ export async function connectAtSchemaVersion(cfg: GBrainConfig): Promise<{ engin
   const engine = await createEngine(toEngineConfig(cfg));
   try {
     await engine.connect(toEngineConfig(cfg));
-    return { engine, version: parseInt(await engine.getConfig('version') || '1', 10) };
+    return { engine, version: await effectiveSchemaVersion(engine) };
   } catch (err) {
     await engine.disconnect().catch(() => {});
     throw err;
@@ -65,9 +70,39 @@ async function pendingAbove(version: number | null): Promise<{ latest: number; p
   return { latest: LATEST_VERSION, pending };
 }
 
+/**
+ * #7776: `client_behind` when the brain's schema is newer than this binary, so an older binary runs no orchestrator (or
+ * its schema replay) there. Postgres reuses the pre-flight's version; PGLite is read here, before any orchestrator opens
+ * the datastore. An unreadable PGLite datastore is left to the orchestrators, as before.
+ */
+export async function schemaAheadRefusal(cfg: GBrainConfig, preflightVersion: number | null): Promise<OperationError | null> {
+  let version = preflightVersion;
+  if (version === null && cfg.engine === 'pglite' && cfg.database_path && existsSync(cfg.database_path)) {
+    try {
+      const { engine, close } = await connectMigrationEngine(cfg);
+      try { version = await effectiveSchemaVersion(engine, 0); } finally { await close(); }
+    } catch { return null; }
+  }
+  const { clientBehindError } = await import('../core/schema-client-behind.ts');
+  const { latest } = await pendingAbove(null);
+  return version !== null && version > latest ? clientBehindError(version) : null;
+}
+
+/**
+ * #7776: the connection for `--force-schema` / `--force-all`, whose runMigrations pass (under the lease) runs drift
+ * repairs that would rewrite a newer schema's objects. `behind` is client_behind, with the engine already closed, when
+ * the schema is newer than this binary, so the forced run refuses as the pre-flight does.
+ */
+export async function connectForForcedSchema(cfg: GBrainConfig): Promise<{ engine: BrainEngine; version: number; behind: OperationError | null }> {
+  const conn = await connectAtSchemaVersion(cfg);
+  const behind = await schemaAheadRefusal(cfg, conn.version);
+  if (behind) await conn.engine.disconnect();
+  return { ...conn, behind };
+}
+
 /** The pre-flight's finding when it saw the schema behind and did not bring it to head. */
-export async function schemaBehindAtPreflight(version: number, authorized: boolean): Promise<SchemaPending> {
-  return { reason: authorized ? 'still_behind' : 'not_applied', current: version, ...(await pendingAbove(version)) };
+export async function schemaBehindAtPreflight(version: number, authorized: boolean, timeout?: MigrationTimeoutRecord): Promise<SchemaPending> {
+  return { reason: authorized ? 'still_behind' : 'not_applied', current: version, ...(await pendingAbove(version)), ...(authorized && timeout ? { timeout } : {}) };
 }
 
 /**
@@ -90,21 +125,23 @@ export async function checkSchemaAfterOrchestrators(opts: {
   try {
     const { engine, close } = await connectMigrationEngine(cfg);
     let current: number;
+    let timeout: MigrationTimeoutRecord | null = null;
     try {
-      current = parseInt(await engine.getConfig('version') || '1', 10);
+      current = await effectiveSchemaVersion(engine);
       const { latest } = await pendingAbove(current);
       if (pglite && authorized && current < latest) {
         console.error(`Schema v${current} is behind v${latest}; applying schema migrations in-process...`);
         try { await opts.apply(engine, current); } catch (err) { console.error(`Schema migration failed: ${await redactDbError(err)}`); }
-        current = parseInt(await engine.getConfig('version') || '1', 10);
+        current = await effectiveSchemaVersion(engine);
       }
+      if (authorized && current < latest) timeout = await readMigrationTimeout(engine, current);
     } finally {
       await close();
     }
     lastRead = current;
     const { latest, pending } = await pendingAbove(current);
     if (current >= latest) return null;
-    return { reason: authorized ? 'still_behind' : 'not_applied', current, latest, pending };
+    return { reason: authorized ? 'still_behind' : 'not_applied', current, latest, pending, ...(timeout ? { timeout } : {}) };
   } catch (err) {
     if (err instanceof PgliteBusyError) throw err;
     // A PGLite datastore without the config table was never initialized: `gbrain init` creates a brain, not this run.
@@ -132,6 +169,13 @@ export function schemaPendingError(p: SchemaPending, rerunWithYes: Action): Oper
     return opError('migrations_pending', `Schema migrations are behind (${where}); this run did not apply them.`,
       'Apply them with `gbrain apply-migrations --yes` (or `--force-schema`).',
       { reason: p.reason, fix: rerunWithYes });
+  }
+  if (p.reason === 'still_behind' && p.timeout) {
+    const advice = migrationTimeoutAdvice(p.timeout, { argv: ['gbrain', 'doctor', '--only', 'schema_version', '--json'] });
+    return opError('migrations_pending', `Schema migrations are still behind after an authorized run (${where}). ${advice.message}`,
+      advice.fix.user_message ?? advice.fix.why,
+      { reason: p.reason, why: 'A schema migration ran out of its statement budget, so the run stopped below it; what helps depends on the release that ran it and on whether a session was blocking it.',
+        fix: advice.fix });
   }
   if (p.reason === 'still_behind') {
     return opError('migrations_pending', `Schema migrations are still behind after an authorized run (${where}); the schema migration did not apply, and running --yes again repeats that.`,

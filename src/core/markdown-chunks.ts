@@ -5,7 +5,6 @@ import { chunkCodeText, detectCodeLanguage } from './chunkers/code.ts';
 import { sanitizeRemoteBody } from './remote-body.ts';
 import { credentialSafeProjection } from './credential-projection.ts';
 import { scanFencedBlocks, MAX_FENCES_PER_PAGE } from './fence-scan.ts';
-import { isEmbedSkipped } from './embed-skip.ts';
 import { isQuarantined } from './quarantine.ts';
 import { resolveMaxChunkTokens } from './embedding-input-limit.ts';
 import { estimateEmbedTokens } from './chunkers/token-estimate.ts';
@@ -60,11 +59,24 @@ export const fenceParseTimeoutMs = () => positiveEnv('GBRAIN_FENCE_PARSE_TIMEOUT
 export const fenceParseBudgetMs = () => positiveEnv('GBRAIN_FENCE_PARSE_BUDGET_MS', 5_000);
 
 /** Sanitize the complete body before scanning any fenced code. */
-async function extractFencedChunks(
-  markdown: string,
-  startChunkIndex: number,
-): Promise<ChunkInput[]> {
-  markdown = credentialSafeProjection(sanitizeRemoteBody(markdown));
+function extractFencedChunks(markdown: string, startChunkIndex: number): Promise<ChunkInput[]> {
+  return fencedCodeChunks(credentialSafeProjection(sanitizeRemoteBody(markdown)), startChunkIndex);
+}
+
+/**
+ * The fence cap (MAX_FENCES_PER_PAGE) and parse budget one page shares. A
+ * segmented page passes one budget to every segment's fencedCodeChunks call,
+ * so the caps stay per page.
+ */
+export interface FenceChunkBudget { fences: number; spentMs: number }
+
+export function newFenceChunkBudget(): FenceChunkBudget {
+  return { fences: MAX_FENCES_PER_PAGE, spentMs: 0 };
+}
+
+/** Recognized code-fence chunks of an already projected (sanitized, credential-safe) text. */
+export async function fencedCodeChunks(markdown: string, startChunkIndex: number,
+  budget: FenceChunkBudget = newFenceChunkBudget()): Promise<ChunkInput[]> {
   const out: ChunkInput[] = [];
   // Fast path: most pages (prose, tables, converted docs) contain no code
   // fence at all, so there is nothing for this function to extract — skip
@@ -73,7 +85,8 @@ async function extractFencedChunks(
   // line splitting, so CR/CRLF-only documents don't lose a real fence.
   if (!/(^|[\r\n])[ \t]{0,3}(```|~~~)/.test(markdown)) return out;
 
-  const { fences, capped } = scanFencedBlocks(markdown);
+  const { fences, capped } = scanFencedBlocks(markdown, budget.fences);
+  budget.fences -= fences.length;
   if (capped) {
     console.warn(
       `[gbrain] markdown fence cap hit (${MAX_FENCES_PER_PAGE} fences/page); skipping additional fences. ` +
@@ -82,7 +95,7 @@ async function extractFencedChunks(
   }
 
   let indexOffset = 0;
-  const started = performance.now();
+  const started = performance.now() - budget.spentMs;
   for (const fence of fences) {
     const text = fence.text.trim();
     if (!text) continue;
@@ -120,6 +133,7 @@ async function extractFencedChunks(
       );
     }
   }
+  budget.spentMs = performance.now() - started;
   return out;
 }
 
@@ -167,8 +181,9 @@ export async function prepareMarkdownChunks(page: {
   timeline?: string;
   frontmatter?: Record<string, unknown> | null;
 }, maxChunkTokens?: number, overlay?: FenceChunkOverlay): Promise<ChunkInput[]> {
-  // Both dispositions intentionally have no live chunks, including code.
-  if (isEmbedSkipped(page.frontmatter) || isQuarantined(page.frontmatter)) return [];
+  // A quarantined page has no live chunks. An embed_skip page keeps its chunks (keyword search) and gets no vectors:
+  // every embedding path skips it (#6722), so a page under the ceiling never drops out of search for its size.
+  if (isQuarantined(page.frontmatter)) return [];
   return overlaidChunks(page, maxChunkTokens ?? resolveMaxChunkTokens(), overlay, extractFencedChunks);
 }
 
@@ -179,7 +194,7 @@ export function prepareProseChunks(page: { compiled_truth: string; timeline?: st
 }
 
 /** The importer's projection of one page: its fence overlay read in one query, then prepareMarkdownChunks. */
-export async function prepareFenceAwareMarkdownChunks(engine: Pick<BrainEngine, 'executeRaw'>, sourceId: string, slug: string,
+export async function prepareFenceAwareMarkdownChunks(engine: Pick<BrainEngine, 'readFenceOverlayRows'>, sourceId: string, slug: string,
   page: Parameters<typeof prepareMarkdownChunks>[0]): Promise<ChunkInput[]> {
   return prepareMarkdownChunks(page, undefined, await loadFenceChunkOverlay(engine, { sourceId, slug, compiled_truth: page.compiled_truth, timeline: page.timeline }));
 }

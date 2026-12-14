@@ -57,6 +57,7 @@ describe('copyPageToTarget — undefined-column normalization (#3194)', () => {
       // raw UPDATE right after putPage.
       executeRaw: async () => [],
       setPageAliases: async () => {}, // #6286: frontmatter aliases travel with the page
+      queuePageProjectionJob: async () => {}, // the copied page's projection is queued through the typed member
     } as unknown as BrainEngine;
     const source = {
       getChunksWithEmbeddings: async () => [],
@@ -104,6 +105,7 @@ describe('copyPageToTarget — undefined-column normalization (#3194)', () => {
       // raw UPDATE right after putPage.
       executeRaw: async () => [],
       setPageAliases: async () => {}, // #6286: frontmatter aliases travel with the page
+      queuePageProjectionJob: async () => {}, // the copied page's projection is queued through the typed member
     } as unknown as BrainEngine;
     const source = {
       getChunksWithEmbeddings: async () => [],
@@ -231,7 +233,7 @@ describe('runMigrateEngine — per-page failures are surfaced, not swallowed (#3
       if (source) await source.disconnect();
       if (verifyEngine) await verifyEngine.disconnect();
       _resetCliExitVerdictForTests();
-      process.exitCode = prevExitCode;
+      process.exitCode = prevExitCode ?? 0;
       if (prevGbrainHome !== undefined) process.env.GBRAIN_HOME = prevGbrainHome; else delete process.env.GBRAIN_HOME;
       if (prevDatabaseUrl !== undefined) process.env.DATABASE_URL = prevDatabaseUrl;
       if (prevGbrainDatabaseUrl !== undefined) process.env.GBRAIN_DATABASE_URL = prevGbrainDatabaseUrl;
@@ -311,7 +313,7 @@ describe('runMigrateEngine — per-page failures are surfaced, not swallowed (#3
       if (source) await source.disconnect();
       if (verifyEngine) await verifyEngine.disconnect();
       _resetCliExitVerdictForTests();
-      process.exitCode = prevExitCode;
+      process.exitCode = prevExitCode ?? 0;
       if (prevGbrainHome !== undefined) process.env.GBRAIN_HOME = prevGbrainHome; else delete process.env.GBRAIN_HOME;
       if (prevDatabaseUrl !== undefined) process.env.DATABASE_URL = prevDatabaseUrl;
       if (prevGbrainDatabaseUrl !== undefined) process.env.GBRAIN_DATABASE_URL = prevGbrainDatabaseUrl;
@@ -376,7 +378,7 @@ describe('runMigrateEngine — per-page failures are surfaced, not swallowed (#3
       if (source) await source.disconnect();
       if (verifyEngine) await verifyEngine.disconnect();
       _resetCliExitVerdictForTests();
-      process.exitCode = prevExitCode;
+      process.exitCode = prevExitCode ?? 0;
       if (prevGbrainHome !== undefined) process.env.GBRAIN_HOME = prevGbrainHome; else delete process.env.GBRAIN_HOME;
       if (prevDatabaseUrl !== undefined) process.env.DATABASE_URL = prevDatabaseUrl;
       if (prevGbrainDatabaseUrl !== undefined) process.env.GBRAIN_DATABASE_URL = prevGbrainDatabaseUrl;

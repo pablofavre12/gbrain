@@ -57,6 +57,9 @@ const CONN_PATTERNS = [
   /too many clients already/i,
   /max.*clients?.*in session mode/i,
   /remaining connection slots are reserved/i,
+  // Supavisor transaction-mode client cap: "(EMAXCONN) max client connections reached, limit: 200".
+  /(?:\(EMAXCONN\)|\bEMAXCONN\s*:)/i,
+  /max client connections reached/i,
 ];
 
 interface PgError {
@@ -76,6 +79,46 @@ export function getCode(err: unknown): string | undefined {
   return undefined;
 }
 
+/** Socket errnos and postgres.js library codes that mean an open connection went away: decided by the code, never the message. */
+const CONNECTION_CODES: ReadonlySet<string> = new Set(['ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'CONNECTION_CLOSED', 'CONNECTION_ENDED', 'CONNECTION_DESTROYED']);
+
+/** True for a socket errno or a postgres.js connection code. */
+export function isConnectionCode(code: string | undefined): boolean {
+  return code !== undefined && CONNECTION_CODES.has(code);
+}
+
+const FS_ERROR_CODES: ReadonlySet<string> = new Set([
+  'ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOTDIR', 'EEXIST',
+  'EMFILE', 'ENFILE', 'EROFS', 'ENOSPC', 'ENAMETOOLONG', 'ELOOP',
+]);
+
+/** True for a Node/OS filesystem error (even on a bare filename like EMAXCONN.md with no slash). */
+export function isFilesystemError(err: unknown): boolean {
+  const code = getCode(err);
+  if (code !== undefined && FS_ERROR_CODES.has(code)) return true;
+  return Boolean(
+    err && typeof err === 'object' &&
+    typeof (err as { path?: unknown }).path === 'string' &&
+    typeof (err as { syscall?: unknown }).syscall === 'string',
+  );
+}
+
+/** True for a 5-char Postgres SQLSTATE that cannot be a connection or pooler error (e.g. 22P02, 23505, 42601). */
+export function isNonConnectionSqlstate(code: string | undefined): boolean {
+  if (!code || !/^[0-9A-Z]{5}$/.test(code)) return false;
+  return !code.startsWith('08') && code !== '53300' && code !== 'XX000' && code !== '28P01'
+    && code !== '57P01' && code !== '57P02' && code !== '57P03';
+}
+
+/**
+ * GBRA-133 S-70: does this message name a path? Connection text is only read from a message that names none, so an
+ * unexpected error quoting a file such as `notes/connection closed.md` is never taken for a dropped connection.
+ * URLs (a connection string, an endpoint) are not paths.
+ */
+export function quotesPath(message: string): boolean {
+  return /[\\/]/.test(message.replace(/[a-z][a-z0-9+.-]*:\/\/\S*/gi, ''));
+}
+
 export function getMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (err && typeof err === 'object') {
@@ -86,6 +129,18 @@ export function getMessage(err: unknown): string {
 }
 
 /**
+ * GST-2314: a prepared statement whose cached plan went stale because a migration changed a table it reads (SQLSTATE
+ * 0A000 "cached plan must not change result type"). Outside a transaction the driver re-prepares it; inside one the
+ * transaction is already aborted, so the caller sees the error and a re-run on a fresh transaction succeeds. Every other
+ * 0A000 (feature_not_supported) stays a refusal. The C routine (RevalidateCachedQuery) is matched first because the
+ * server translates the message under a non-English lc_messages.
+ */
+export function isStalePlanError(err: unknown): boolean {
+  if (getCode(err) !== '0A000') return false;
+  return (err as { routine?: unknown }).routine === 'RevalidateCachedQuery' || /cached plan must not change result type/i.test(getMessage(err));
+}
+
+/**
  * SQLSTATE 57014: query_canceled / statement_timeout.
  * Postgres signals this when a statement exceeds `statement_timeout`.
  */
@@ -93,6 +148,20 @@ export function isStatementTimeoutError(err: unknown): boolean {
   if (getCode(err) === '57014') return true;
   const msg = getMessage(err);
   return /statement_timeout|canceling statement due to statement timeout/i.test(msg);
+}
+
+/**
+ * GST-2260: runs `transaction` once more when a stale plan aborted it. The abort rolled back every statement it ran, so
+ * the second run is safe only for a callback that does nothing but database work and in-memory computation: never wrap
+ * one that writes a file, calls the network or changes state that outlives the transaction.
+ */
+export async function retryOnStalePlan<T>(transaction: () => Promise<T>): Promise<T> {
+  try {
+    return await transaction();
+  } catch (error) {
+    if (!isStalePlanError(error)) throw error;
+    return transaction();
+  }
 }
 
 /**
@@ -133,6 +202,7 @@ export function isRetryableConnError(err: unknown): boolean {
   // The message form is already caught by /connection.*closed/i below; match
   // the code too for wrappers that rethrow with the code but a new message.
   if (code === 'CONNECTION_CLOSED') return true;
+  if (isConnectionCode(code)) return true;
   // v0.42.x (#1794): SQLSTATE 53300 too_many_connections — pool/pooler
   // exhaustion. Starts with 53 not 08, so the /^08/ test above misses it.
   // Transient: the spike clears as in-flight queries release connections.
@@ -142,12 +212,33 @@ export function isRetryableConnError(err: unknown): boolean {
   // when the error wrapper is gbrain-internal.
   if (
     err && typeof err === 'object' &&
-    (err as PgError).problem === 'No database connection'
+    ((err as PgError).problem === 'No database connection' ||
+      (err as PgError).problem === 'Cannot connect to database (pool exhausted)')
   ) {
     return true;
   }
+  if (isFilesystemError(err) || isNonConnectionSqlstate(code)) return false;
   const msg = getMessage(err);
-  return CONN_PATTERNS.some(p => p.test(msg));
+  return !quotesPath(msg) && CONN_PATTERNS.some(p => p.test(msg));
+}
+
+/**
+ * #9540: a connect to a local Unix socket that is gone, because the server shut down and removed it (`connect ENOENT
+ * <dir>/.s.PGSQL.<port>`). Kept out of `isRetryableConnError`: its first-connect callers would then wait out
+ * retries on a mistyped socket path. A long-running loop that already reached the server treats it as a lost connection.
+ */
+export function isVanishedSocketError(err: unknown): boolean {
+  return getCode(err) === 'ENOENT' && (err as { syscall?: unknown }).syscall === 'connect';
+}
+
+/**
+ * #9540 follow-up: a server that refuses new connections because it is shutting down (SQLSTATE 57P03) or has stopped
+ * listening on TCP (`connect ECONNREFUSED`). Kept out of `isRetryableConnError` for the reason
+ * `isVanishedSocketError` is: a long-running loop that already reached the server treats it as a lost connection.
+ */
+export function isServerRefusingConnections(err: unknown): boolean {
+  const code = getCode(err);
+  return code === '57P03' || (code === 'ECONNREFUSED' && (err as { syscall?: unknown }).syscall === 'connect');
 }
 
 /**
@@ -159,8 +250,9 @@ export function isRetryableConnError(err: unknown): boolean {
  */
 export function isConnectionLoss(err: unknown): boolean {
   const code = getCode(err);
-  if (code && (/^08/.test(code) || ['CONNECTION_CLOSED', 'CONNECTION_ENDED', 'CONNECTION_DESTROYED', '57P01', '57P02', '57P03'].includes(code))) return true;
-  return /\b(ECONNRESET|ECONNABORTED|ETIMEDOUT|EPIPE)\b|Connection terminated unexpectedly|server closed the connection|connection.*closed|terminating connection due to administrator command/i.test(getMessage(err));
+  if (code && (/^08/.test(code) || isConnectionCode(code) || ['57P01', '57P02', '57P03'].includes(code))) return true;
+  const msg = getMessage(err);
+  return !quotesPath(msg) && /\b(ECONNRESET|ECONNABORTED|ETIMEDOUT|EPIPE)\b|Connection terminated unexpectedly|server closed the connection|connection.*closed|terminating connection due to administrator command/i.test(msg);
 }
 
 /**

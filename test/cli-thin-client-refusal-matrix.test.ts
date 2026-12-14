@@ -7,12 +7,12 @@
  * answer engine-free, or fall through to connectEngine and fail. The routing
  * rows pin the route-then-refuse split (takes/cache/quarantine/jobs/search)
  * and the pre-connect subcommand rules (sources, capture, forget, call,
- * agent register, eval whoknows, doctor, status).
+ * agent register, eval whoknows, doctor, status, waiting).
  * Fails when: W4's command table loses a refusal (a command runs locally
  * against a remote brain), routes a host-bound subcommand, changes a hint or
  * exit code, or moves a check across the connectEngine terminator.
  * Why new: test/cli-dispatch-thin-client.test.ts asserts refusal for a
- * hand-picked subset by substring; nothing pins all 68 cases or the full
+ * hand-picked subset by substring; nothing pins all 70 cases or the full
  * text. Seam: none.
  *
  * Nothing leaves the machine: issuer and MCP URLs point at 127.0.0.1:1
@@ -57,10 +57,19 @@ const ROUTING_ROWS: string[][] = [
   ['agent', 'register', 'alice-example'],
   ['eval', 'whoknows'],
   ['doctor'],
+  ['waiting'],
+  ['onboard', '--propose'],
   ['think', 'q'],
   ['recall', 'q'],
   ['query', 'q'],
   ['get', 'alice-example'],
+  ['wakeshift', 'watch', 'job', '1'],
+  ['wakeshift', 'status'],
+  ['serve', '--http'],
+  ['serve', '--http', '--port', '3131'],
+  ['serve', '--access', 'read-only'],
+  ['serve', '--surface', 'Starter'],
+  ['serve', '--advertise=bogus'],
 ];
 
 const VOLATILE_ROWS: string[][] = [['status'], ['capture', 'hello']];
@@ -91,7 +100,22 @@ function run(rows: string[][]): Promise<CliResult[]> {
 
 function normalizerFor(rows: string[][]) {
   return defineNormalizer('cli-thin-client-v1', (results: CliResult[]) =>
-    rows.map((argv, i) => ({ argv: argv.join(' '), ...normalizeCliResult(results[i]!, home) })),
+    rows.map((argv, i) => {
+      const normalized = normalizeCliResult(results[i]!, home);
+      // Bun 1.4.3 adds the native error code to this exact loopback refusal.
+      // Keep the error class, message, fix, exit code and every other line pinned.
+      normalized.stderr = normalized.stderr.map(line => line ===
+        'Error [unavailable]: OAuth discovery failed: OAuth discovery network error: ECONNREFUSED: Unable to connect. Is the computer able to access the url?'
+        ? 'Error [unavailable]: OAuth discovery failed: OAuth discovery network error: Unable to connect. Is the computer able to access the url?'
+        : line);
+      normalized.stdout = normalized.stdout.map(line => line ===
+        '  ! remote snapshot failed: OAuth discovery failed: OAuth discovery network error: ECONNREFUSED: Unable to connect. Is the computer able to access the url?'
+        ? '  ! remote snapshot failed: OAuth discovery failed: OAuth discovery network error: Unable to connect. Is the computer able to access the url?'
+        : line === '  [✗] oauth_discovery: OAuth discovery network error: ECONNREFUSED: Unable to connect. Is the computer able to access the url?'
+        ? '  [✗] oauth_discovery: OAuth discovery network error: Unable to connect. Is the computer able to access the url?'
+        : line);
+      return { argv: argv.join(' '), ...normalized };
+    }),
   );
 }
 
@@ -104,8 +128,8 @@ describe('A16b thin-client refusal matrix', () => {
     routing = await run(ROUTING_ROWS);
   }, 300_000);
 
-  test('the matrix covers all 68 handleCliOnly cases', () => {
-    expect(CASES.length).toBe(68);
+  test('the matrix covers all 89 handleCliOnly cases', () => {
+    expect(CASES.length).toBe(89); // +1: gbrain ledger (L2 action ledger); +1: gbrain value (roadmap PR 3); +2: gbrain correct and gbrain rules (C2); +1: gbrain propose (lane 5 O2); +1: gbrain people (#9906); +1: gbrain works (GST-5495)
   });
 
   test('every handleCliOnly case, run bare on a thin client, matches the golden', () => {
@@ -118,6 +142,23 @@ describe('A16b thin-client refusal matrix', () => {
 
   test('the normalizer is stable over the rows with timestamps and request ids', async () => {
     await expectNormalizerStable(() => run(VOLATILE_ROWS), normalizerFor(VOLATILE_ROWS));
+    const row = { exitCode: 1, stdout: '', stderr: 'Error [unavailable]: OAuth discovery failed: OAuth discovery network error: Unable to connect. Is the computer able to access the url?\n' } as CliResult;
+    const native = { ...row, stderr: row.stderr.replace('network error: ', 'network error: ECONNREFUSED: ') };
+    const normalize = normalizerFor([['get', 'alice-example']]);
+    expect(normalize.apply([native])).toEqual(normalize.apply([row]));
+    expect(normalize.apply([{ ...native, exitCode: 0 }])).not.toEqual(normalize.apply([row]));
+    expect(normalize.apply([{ ...native, stderr: native.stderr.replace('ECONNREFUSED', 'ENOTFOUND') }])).not.toEqual(normalize.apply([row]));
+    for (const [command, prefix] of [
+      ['status', '  ! remote snapshot failed: OAuth discovery failed: '],
+      ['doctor', '  [✗] oauth_discovery: '],
+    ] as const) {
+      const status = { exitCode: 0, stderr: '', stdout: `${prefix}OAuth discovery network error: Unable to connect. Is the computer able to access the url?\n` } as CliResult;
+      const nativeStatus = { ...status, stdout: status.stdout.replace('network error: ', 'network error: ECONNREFUSED: ') };
+      const normalizeStatus = normalizerFor([[command]]);
+      expect(normalizeStatus.apply([nativeStatus])).toEqual(normalizeStatus.apply([status]));
+      expect(normalizeStatus.apply([{ ...nativeStatus, exitCode: 1 }])).not.toEqual(normalizeStatus.apply([status]));
+      expect(normalizeStatus.apply([{ ...nativeStatus, stdout: nativeStatus.stdout.replace('ECONNREFUSED', 'ENOTFOUND') }])).not.toEqual(normalizeStatus.apply([status]));
+    }
   }, 120_000);
 
   test('no scratch store was created in the thin-client home', () => {

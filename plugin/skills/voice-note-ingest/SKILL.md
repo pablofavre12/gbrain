@@ -37,13 +37,13 @@ up. The vivid, unpolished, stream-of-consciousness phrasing captures
 something that cleaned-up prose does not. Preserve it in block quotes.
 The Analysis section can interpret; the transcript section is sacred.
 
-- ✅ `"The ambition-to-lifespan ratio has never been more fucked"`
+- ✅ `"The ambition-to-lifespan ratio has never been more lopsided"`
 - ❌ `User noted the tension between ambition and mortality`
 
 ## When to invoke
 
-The user sends an audio or voice message via any channel (Telegram, voice
-memo upload, openclaw audio attachment). The host agent typically provides
+The user sends an audio or voice message via any channel (a chat app, a
+voice memo upload, an agent host's audio attachment). The host agent typically provides
 the transcript text. If not, transcribe it with your host's transcription
 tool (Groq Whisper is fast and cheap; OpenAI Whisper works too — segment
 audio > 25MB via ffmpeg first).
@@ -102,12 +102,16 @@ originals/ page AND update the person's timeline.
 
 ## Brain page format
 
-For ALL voice-note-derived pages, include this skeleton:
+Keep the voice-note metadata in this skeleton for every route. The shown type
+and subtype are for `originals/` on `gbrain-base-v2`; for `ideas/` on v2,
+keep `type: concept` and use `subtype: idea`. For other routes or packs, use
+the active source's declared type and the applicable subtype.
 
 ```markdown
 ---
 title: "[Title derived from content]"
-type: [original | concept | voice-note | ...]
+type: concept
+subtype: original
 created: YYYY-MM-DD
 updated: YYYY-MM-DD
 tags: [voice-note, relevant-tags]
@@ -146,65 +150,41 @@ analysis is the agent's interpretation; the transcript above is sacred.]
 - **YYYY-MM-DD** | voice note from <channel> — [Brief description]
 ```
 
-## Citation format
+## Hardening notes
 
-```
-[Source: voice note, <channel>, YYYY-MM-DD]
-```
+Read [hardening.md](hardening.md) for the full `#11257` eval-loop hardened operational workflow, safety gates, and verified CLI/MCP commands for this skill (kept past the 4,096-byte BM25F routing prefix so calibrated `v0.60.781.0` routing stays intact).
 
-Include timestamps when available:
+### Remote / Thin-Client Mode
 
-```
-[Source: voice note, <channel>, YYYY-MM-DD HH:MM PT]
-```
-
-## Naming convention
-
-- Audio files: `YYYY-MM-DD-<brief-slug>.<ext>` (e.g.,
-  `2026-04-13-rick-rubin-creative-philosophy.ogg`)
-- Brain pages: match the slug of the destination directory.
-
-## Bulk vs. single
-
-This skill handles ONE voice note at a time. Each is its own ingest cycle.
-No batching.
-
-## When it fails
-
-Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
-
-- Transcription is unavailable or the storage backend refuses the audio (`gbrain storage` shows no backend): file the note text you have and tell the user the audio was not stored.
-- The routed page write returns `revision_conflict` or `write_pending`: re-read and merge, or poll `gbrain write-request <request_id>`; never paraphrase to resolve a conflict.
-
-## Anti-Patterns
-
-- ❌ **Paraphrasing the transcript.** The exact words are the signal.
-- ❌ **Cleaning up hesitations or filler words** ("um", "like", "you
-  know"). The texture matters.
-- ❌ **Creating a page with no entity cross-links** when people/companies
-  were mentioned. Iron Law fail.
-- ❌ **Skipping the audio storage step.** Always upload the original; the
-  brain page has a `🔊 [Audio]` link back to it.
-
-## Related skills
-
-- `skills/signal-detector/SKILL.md` — same exact-phrasing pattern for
-  text-channel idea capture
-- `skills/idea-ingest/SKILL.md` — for typed-text idea ingestion
-- `skills/conventions/quality.md` — citation + back-link rules
-
+- **Bind discovery, filing, and read-back to one connection:** check transport once via `<root>/bin/gbrain whoami --json` (or MCP `whoami`), and run all reads, writes, and read-back checks on that **same** MCP connection or verified absolute `<root>/bin/gbrain` launcher — never mix MCP `whoami` with ambient `gbrain` on `PATH` (which can silently file a private voice note into a different local or shared brain). When `transport` is `"oauth"` or `"legacy"` (a `gbrain connect` thin client), treat the CLI like Hosted MCP for storage and config: `gbrain storage`, `gbrain files upload-raw`, and `gbrain config set` are **host-only** (`requires_local_engine`, `fix.actor: "host_admin"`).
+- **Degraded remote workflow & personal-visibility gate:** transcribe and redact locally in a `0700` temp dir (never touching `~/.gbrain`). Before filing private reflections (e.g. `personal/`), `whoami.shared === false` alone cannot guarantee personal-only access (a new team brain with no other members yet returns `shared: false`, `whoami.shared` omits unbound tokens/OAuth clients without a `member_id`, and path `personal/` adds no reader restriction without a folder rule): require **both** `whoami.shared === false` and independent confirmation of effective destination readers (including unbound tokens/OAuth clients) and personal audience (or verified folder reader restrictions, or explicit user consent to shared/team visibility); otherwise stop or stage locally. Verify effective write permission (`"write"` or `"admin"` in `scopes`), `write_source !== null`, `direct_write.prefixes`, and required ops in `available_operations` (falling back to `gbrain://capabilities` / MCP `capabilities` or `scopes` on `legacy`/older hosts), file text on that same bound connection (`put_page` / `append_page` / `add_timeline_entry`, polling `get_write_request` on exit `10`, falling back from `voice-notes/` on `folder_not_allowed`), skip raw-audio upload (omit `storage_path`), and report `Raw Audio: skipped (remote thin-client / hosted transport)`. See [hardening.md](hardening.md).
 
 ## Contract
 
-This skill guarantees:
-
-- Routing matches the canonical triggers in the frontmatter.
-- Output written under the directories listed in `writes_to:` (when applicable).
-- Conventions referenced (`quality.md`, `brain-first.md`, `_brain-filing-rules.md`) are followed.
-- Privacy contract preserved: no real names, no fork-specific filesystem path literals, no upstream-fork references.
-
-The full behavior contract is documented in the body sections above; this section exists for the conformance test.
+- **Inputs:** a solo voice note audio file or transcript plus target brain visibility.
+- **Guarantees:** prefers local transcription, redacts unapproved secrets/PII tracking `detected`/`removed`/`retained` separately, deduplicates on raw-byte `source_id`, guards `personal/` on shared brains, handles Hosted `folder_not_allowed` on `voice-notes/`, writes the target page before optional Local CLI `upload-raw`, and verifies with read-back.
 
 ## Output Format
 
-The skill's output shape is documented inline in the body sections above (see "Output", "Brain page format", or equivalent). The literal section header here exists for the conformance test (`test/skills-conformance.test.ts`).
+Report:
+- **Route & Slug:** route number, branch (new/append), exact slug(s)
+- **Target Brain & Visibility:** personal vs shared
+- **Sensitive Spans:** `detected`, `removed`, `retained`
+- **Extraction Receipt:** `facts_backstop` and `chronicle_backstop` from write
+  receipt
+- **Raw Audio:** `storagePath` or `skipped (text-only / hosted transport)`
+- **Read-Back & Cleanup:** confirmed / any discrepancy
+
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block, or notice block. Specific to this skill:
+
+- **`folder_not_allowed` on `voice-notes/` (Hosted MCP):** ask an admin to enable `voice-notes/` or file into an approved built-in folder (`ideas/`, `daily/`, or `personal/` on a personal brain).
+- **`write_pending` (exit 10):** poll `gbrain write-request` / `get_write_request` before running dependent timeline or audio-attach steps.
+
+## Anti-Patterns
+
+- Uploading raw audio to a cloud transcriber or calling `gbrain files upload-raw` before the target page exists (orphans audio in `unsorted/`).
+- Hashing post-redaction text instead of raw input bytes for `source_id`.
+- Filing private reflections under `personal/` on a shared workspace without explicit confirmation.
+- Calling local-only `file_upload` on Hosted MCP or leaving unredacted temporary transcript files on disk.

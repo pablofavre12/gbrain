@@ -37,6 +37,7 @@
  *   cycle.conversation_facts_backfill.max_walltime_min     (20)
  *   cycle.conversation_facts_backfill.max_total_walltime_min (30)
  *   cycle.conversation_facts_backfill.types                (all of ALLOWED_TYPES — src/core/facts/conversation-types.ts)
+ *   cycle.conversation_facts_backfill.exclude_sources      (none: a JSON array or comma list of source ids the phase skips, #7043)
  *
  * `.types` is the single source of truth for "enabled types" — the CLI
  * default reads from the same key (Eng-v2 A2).
@@ -89,7 +90,7 @@ export interface ConversationFactsBackfillPhaseResult {
 
 const CFG_PREFIX = 'cycle.conversation_facts_backfill';
 
-interface ResolvedConfig {
+export interface ResolvedConfig {
   enabled: boolean;
   maxCostUsd: number;          // per source per cycle
   maxTotalCostUsd: number;     // brain-wide per cycle
@@ -97,6 +98,8 @@ interface ResolvedConfig {
   maxWalltimeMin: number;      // per source per cycle
   maxTotalWalltimeMin: number; // brain-wide per cycle
   types: AllowedType[];
+  /** #7043: source ids the phase never extracts (`exclude_sources`, default none). */
+  excludeSources: string[];
   /**
    * v0.41.15.0 (D9 in cycle context): in-process worker count per
    * per-source invocation. Default 1 — cycle is opt-in per CLAUDE.md,
@@ -106,9 +109,10 @@ interface ResolvedConfig {
   workers: number;
 }
 
-async function loadCfg(engine: BrainEngine): Promise<ResolvedConfig> {
+/** The backfill's resolved config (switch, caps, types); doctor reads the same values. */
+export async function loadCfg(engine: BrainEngine): Promise<ResolvedConfig> {
   const get = (k: string) => engine.getConfig(`${CFG_PREFIX}.${k}`);
-  const [enabled, maxCost, maxTotalCost, maxWall, maxTotalWall, typesRaw, workersRaw] =
+  const [enabled, maxCost, maxTotalCost, maxWall, maxTotalWall, typesRaw, workersRaw, excludeRaw] =
     await Promise.all([
       get('enabled'),
       get('max_cost_usd'),
@@ -117,6 +121,7 @@ async function loadCfg(engine: BrainEngine): Promise<ResolvedConfig> {
       get('max_total_walltime_min'),
       get('types'),
       get('workers'),
+      get('exclude_sources'),
     ]);
 
   // Truthy-string parse mirrors isFactsExtractionEnabled.
@@ -130,6 +135,10 @@ async function loadCfg(engine: BrainEngine): Promise<ResolvedConfig> {
     if (raw == null) return fallback;
     const n = parseFloat(raw);
     return Number.isFinite(n) && n > 0 ? n : fallback;
+  };
+  const parseCostOrDefault = (raw: string | null, fallback: number): number => {
+    const n = raw == null ? NaN : parseFloat(raw);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
   };
 
   let types: AllowedType[] = [...ALLOWED_TYPES];
@@ -159,8 +168,9 @@ async function loadCfg(engine: BrainEngine): Promise<ResolvedConfig> {
 
   return {
     enabled: enabledFlag,
-    maxCostUsd: parseFloatOrDefault(maxCost, 1.0),
-    maxTotalCostUsd: parseFloatOrDefault(maxTotalCost, 5.0),
+    excludeSources: parseSourceList(excludeRaw),
+    maxCostUsd: parseCostOrDefault(maxCost, 1.0),
+    maxTotalCostUsd: parseCostOrDefault(maxTotalCost, 5.0),
     explicitCostCap: maxCost !== null || maxTotalCost !== null,
     maxWalltimeMin: parseFloatOrDefault(maxWall, 20),
     maxTotalWalltimeMin: parseFloatOrDefault(maxTotalWall, 30),
@@ -201,14 +211,17 @@ export async function runPhaseConversationFactsBackfill(
   const maxTotalWalltimeMs = cfg.maxTotalWalltimeMin * 60_000;
   const maxWalltimeMs = cfg.maxWalltimeMin * 60_000;
 
-  const sources = await listSources(engine);
+  const { withoutGuestSources } = await import('../guests/derived.ts');
+  const listed = await withoutGuestSources(engine, 'conversation_facts_backfill', await listSources(engine), src => src.id);
+  const excluded = listed.filter(src => cfg.excludeSources.includes(src.id)).map(src => src.id);
+  const sources = listed.filter(src => !excluded.includes(src.id));
   if (sources.length === 0) {
     return {
       phase: 'conversation_facts_backfill',
       status: 'ok',
       duration_ms: Date.now() - startedAt,
-      summary: 'no sources to process',
-      details: { sources_count: 0 },
+      summary: excluded.length ? `no sources to process (${excluded.length} excluded by ${CFG_PREFIX}.exclude_sources)` : 'no sources to process',
+      details: { sources_count: 0, ...(excluded.length ? { sources_excluded: excluded } : {}) },
     };
   }
 
@@ -277,6 +290,8 @@ export async function runPhaseConversationFactsBackfill(
       const onOuterAbort = () => controller.abort();
       opts.signal?.addEventListener('abort', onOuterAbort, { once: true });
 
+      let interrupted: ExtractConversationFactsResult | null = null;
+      const committed = () => interrupted ?? zeroResult();
       try {
         const result = await withBudgetTracker(tracker, () =>
           runExtractConversationFactsCore(engine, {
@@ -289,6 +304,7 @@ export async function runPhaseConversationFactsBackfill(
             // per-source worker count. Default 1 — opt-in concurrency
             // for cycle paths.
             workers: cfg.workers,
+            onInterrupted: partial => { interrupted = partial; },
           }, controller.signal),
         );
         perSourceResults[src.id] = result;
@@ -303,7 +319,7 @@ export async function runPhaseConversationFactsBackfill(
           // continue with the next source.
           sourcesWalltimeExhausted++;
           perSourceResults[src.id] = {
-            ...zeroResult(),
+            ...committed(),
             walltime_exhausted: true,
             error: 'walltime_exhausted',
           };
@@ -311,7 +327,7 @@ export async function runPhaseConversationFactsBackfill(
           // Escaped the core's own catch — same per-source posture.
           sourcesBudgetExhausted++;
           perSourceResults[src.id] = {
-            ...zeroResult(),
+            ...committed(),
             budget_exhausted: true,
             budget_reason: err.reason,
             budget_model: err.modelId,
@@ -330,8 +346,8 @@ export async function runPhaseConversationFactsBackfill(
         } else {
           // Per-source failure: record + continue with next source.
           perSourceResults[src.id] = {
-            ...zeroResult(),
-            pages_failed: 1,
+            ...committed(),
+            pages_failed: committed().pages_failed + 1,
             error: (err as Error).message,
           };
         }
@@ -371,7 +387,9 @@ export async function runPhaseConversationFactsBackfill(
     pages_marked_non_extractable: 0,
     pages_skipped_unrecognized_speaker: 0,
     pages_failed: 0,
+    windows_declined: 0,
     facts_inserted: 0,
+    pages_pending: 0,
     fallback_slugify_count: 0,
     resolution_errors: 0,
     sources_processed: 0,
@@ -389,7 +407,9 @@ export async function runPhaseConversationFactsBackfill(
     totals.pages_marked_non_extractable += r.pages_marked_non_extractable;
     totals.pages_skipped_unrecognized_speaker += r.pages_skipped_unrecognized_speaker;
     totals.pages_failed += r.pages_failed;
+    totals.windows_declined += r.windows_declined ?? 0;
     totals.facts_inserted += r.facts_inserted;
+    totals.pages_pending += r.pages_pending ?? 0;
     totals.fallback_slugify_count += r.fallback_slugify_count;
     totals.resolution_errors += r.resolution_errors;
   }
@@ -401,7 +421,9 @@ export async function runPhaseConversationFactsBackfill(
   const noPricing = [...new Map(Object.values(perSourceResults)
     .flatMap((r) => r.budget_pricing ? [[r.budget_pricing.model, r.budget_pricing] as const] : [])).values()];
   const summary = `${totals.facts_inserted} facts inserted across ${totals.sources_processed}/${sources.length} sources, ~$${totalSpent.toFixed(4)} spent` +
-    noPricing.map((g) => `. ${noPricingMessage(g)}`).join('') + notOwnedNote(sourcesNotOwned);
+    (totals.pages_pending ? `. ${totals.pages_pending} page(s) accepted and still publishing; their facts commit after this run and are not counted here` : '') +
+    noPricing.map((g) => `. ${noPricingMessage(g)}`).join('') + notOwnedNote(sourcesNotOwned)
+    + (excluded.length ? `. Skipped ${excluded.length} source(s) listed in ${CFG_PREFIX}.exclude_sources (${excluded.join(', ')})` : '');
 
   return {
     phase: 'conversation_facts_backfill',
@@ -422,7 +444,9 @@ export async function runPhaseConversationFactsBackfill(
       pages_marked_non_extractable: totals.pages_marked_non_extractable,
       pages_skipped_unrecognized_speaker: totals.pages_skipped_unrecognized_speaker,
       pages_failed: totals.pages_failed,
+      windows_declined: totals.windows_declined,
       facts_inserted: totals.facts_inserted,
+      pages_pending: totals.pages_pending,
       fallback_slugify_count: totals.fallback_slugify_count,
       resolution_errors: totals.resolution_errors,
       spent_usd: totalSpent,
@@ -432,6 +456,7 @@ export async function runPhaseConversationFactsBackfill(
       sources_budget_exhausted: sourcesBudgetExhausted,
       sources_walltime_exhausted: sourcesWalltimeExhausted,
       sources_skipped_not_owner: sourcesNotOwned,
+      sources_excluded: excluded,
       no_pricing: noPricing,
       types: cfg.types,
       max_cost_usd: cfg.maxCostUsd,
@@ -442,6 +467,17 @@ export async function runPhaseConversationFactsBackfill(
       per_source: perSourceResults,
     },
   };
+}
+
+/** `exclude_sources`: a JSON array of source ids or a comma-separated list; anything else excludes nothing. */
+function parseSourceList(raw: string | null): string[] {
+  if (!raw?.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.filter((id): id is string => typeof id === 'string' && id.trim() !== '').map(id => id.trim());
+    if (typeof parsed !== 'string') return [];
+  } catch { /* a comma-separated list */ }
+  return raw.split(',').map(id => id.trim()).filter(Boolean);
 }
 
 function notOwnedNote(ids: string[]): string {

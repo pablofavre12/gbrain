@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { LanguageModelV2CallOptions } from '@ai-sdk/provider';
 import { withEnv } from './helpers/with-env.ts';
+import { fileURLToPath } from 'node:url';
 
 const stubDir = join(tmpdir(), `claude-cli-recipe-stub-${process.pid}`);
 const stubBin = join(stubDir, 'claude');
@@ -94,6 +95,9 @@ describe('claude-cli recipe registration', () => {
     expect(recipe!.touchpoints.chat!.models).toContain('claude-opus-5');
     expect(recipe!.touchpoints.chat!.models).toContain('claude-opus-4-8');
     expect(recipe!.touchpoints.chat!.models).toContain('claude-sonnet-5');
+    // #6675: the CLI serves Haiku 5.5 (the anthropic recipe lists it), so both lists carry it.
+    expect(recipe!.touchpoints.chat!.models).toContain('claude-haiku-5-5');
+    expect(recipe!.touchpoints.expansion!.models).toContain('claude-haiku-5-5');
     expect(recipe!.touchpoints.embedding).toBeUndefined();
     // Expansion IS declared. Without it `isAvailable('expansion')` is false
     // for every claude-cli model, so expandQuery() returns [query] before any
@@ -113,8 +117,8 @@ describe('claude-cli recipe registration', () => {
   test('recipe aliases map short names to canonical model ids', async () => {
     const { getRecipe } = await import('../src/core/ai/recipes/index.ts');
     const recipe = getRecipe('claude-cli');
-    expect(recipe!.aliases!['sonnet']).toBe('claude-sonnet-4-6');
-    expect(recipe!.aliases!['haiku']).toBe('claude-haiku-4-5-20251001');
+    expect(recipe!.aliases!['sonnet']).toBe('claude-sonnet-5-5');
+    expect(recipe!.aliases!['haiku']).toBe('claude-haiku-5-5');
   });
 });
 
@@ -344,7 +348,7 @@ describe('claude-cli LanguageModel — tool use', () => {
     // fresh subprocess replayed from an id-stripped transcript cannot avoid
     // repeats, which is exactly what collided real dream jobs to death.
     const src = readFileSync(
-      new URL('../src/core/ai/providers/claude-cli-language-model.ts', import.meta.url).pathname,
+      fileURLToPath(new URL('../src/core/ai/providers/claude-cli-language-model.ts', import.meta.url)),
       'utf-8',
     );
     expect(src).toContain('{"name": "<tool name>", "input":');
@@ -762,8 +766,9 @@ describe('claude-cli LanguageModel — context isolation', () => {
       const cwd = fs.readFileSync(cwdLog, 'utf8').trim();
 
       expect(argv).toContain('--print');
-      expect(argv).toContain('--output-format');
-      expect(argv).toContain('json');
+      expect(argv[argv.indexOf('--input-format') + 1]).toBe('stream-json');
+      expect(argv[argv.indexOf('--output-format') + 1]).toBe('stream-json');
+      expect(argv).toContain('--verbose');
       expect(argv).toContain('--disable-slash-commands');
       // Agent-isolation hardening: no built-in tools, no inherited MCP servers.
       expect(argv).toContain('--tools');
@@ -1204,11 +1209,17 @@ describe('claude-cli LanguageModel — abort + error envelopes', () => {
     // handler; the child stdin 'error' (EPIPE) handler swallows the pipe failure
     // so it never escalates to an unhandled rejection that would down the worker.
     await withEnv({ GBRAIN_CLAUDE_CLI_BIN: join(stubDir, 'nonexistent-claude') }, async () => {
-      const { ClaudeCliLanguageModel } = await import('../src/core/ai/providers/claude-cli-language-model.ts');
-      const model = new ClaudeCliLanguageModel('claude-sonnet-4-6');
-      await expect(
-        model.doGenerate({ prompt: [userMessage('x')] } as LanguageModelV2CallOptions),
-      ).rejects.toThrow(/claude-cli spawn failed/);
+      const { ClaudeCliLanguageModel, claudeCliSpawnRetry } = await import('../src/core/ai/providers/claude-cli-language-model.ts');
+      const savedDelays = claudeCliSpawnRetry.delaysMs;
+      claudeCliSpawnRetry.delaysMs = [];
+      try {
+        const model = new ClaudeCliLanguageModel('claude-sonnet-4-6');
+        await expect(
+          model.doGenerate({ prompt: [userMessage('x')] } as LanguageModelV2CallOptions),
+        ).rejects.toThrow(/claude-cli spawn failed/);
+      } finally {
+        claudeCliSpawnRetry.delaysMs = savedDelays;
+      }
     });
   });
 

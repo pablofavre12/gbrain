@@ -43,7 +43,7 @@ export function defineMentionCoverageAclTests(engineOf: () => BrainEngine) {
     const stored = await engine.executeRaw('SELECT * FROM mention_index_status ORDER BY source_id');
     expect(await read()).toEqual(baseline);
     expect(await engine.executeRaw('SELECT * FROM mention_index_status ORDER BY source_id')).toEqual(stored);
-    expect(await read(['user:director'])).toEqual({ state: 'pending', pending_pages: 1, last_pass_at: null, degraded: true });
+    expect(await read(['user:director'])).toEqual({ state: 'pending', pending_pages: 1, last_pass_at: null, degraded: true, pending_sources: ['default'] });
     await engine.executeRaw('UPDATE pages SET acl_subject_ids=$1::text[] WHERE id=$2', [['user:other'], hidden]);
     expect(await read(['user:director'])).toEqual(baseline);
     // The actual backlink and card paths carry the policy, including miss coverage.

@@ -1,3 +1,4 @@
+import { inlineCodeSpans } from './fence-scan.ts';
 import { stripCodeBlocks } from './markdown-code.ts';
 
 const CITATION_TIMELINE_RE = /\[Source:\s*([^\]]+?,\s*\d{4}-\d{2}-\d{2})\s*\]/g;
@@ -48,7 +49,38 @@ export interface InlineCitationTimelineCandidate {
 }
 
 interface CitationParagraph {
+  /** Code masked: where citations are found. */
   text: string;
+  /** The same lines with each inline code span as a placeholder for its text in `codes` (#8893). */
+  withCode: string;
+  codes: string[];
+  quoted: boolean;
+}
+
+const CODE_PLACEHOLDER_RE = /\uE000(\d+)\uE001/g;
+
+/**
+ * #8893: `masked` (stripCodeBlocks of `raw`, same length) with each same-line
+ * inline span it blanked replaced by a placeholder for the span's text, so
+ * summary rewriting never touches code and fenced text never comes back. A
+ * span holding citation or comment markup stays blank: that is markup quoted
+ * as an example, never summary text. Placeholder characters already in the
+ * text become spaces, so only ours are restored. Linear in the line.
+ */
+function placeInlineCode(raw: string, masked: string, codes: string[]): string {
+  const plain = (text: string) => text.replace(/[\uE000\uE001]/g, ' ');
+  let out = '';
+  let at = 0;
+  for (const [start, end] of inlineCodeSpans(raw)) {
+    if (masked.slice(start, end).trim()) continue;
+    const run = /^`+/.exec(raw.slice(start, end))![0].length;
+    const inner = raw.slice(start + run, end - run);
+    if (/\[Source:|<!--|-->/.test(inner)) continue;
+    const padded = inner.length > 2 && inner.startsWith(' ') && inner.endsWith(' ') && inner.trim() !== '';
+    out += `${plain(masked.slice(at, start))}\uE000${codes.push(plain(padded ? inner.slice(1, -1) : inner)) - 1}\uE001`;
+    at = end;
+  }
+  return out + plain(masked.slice(at));
 }
 
 /** #6184: HTML comments (section markers, materialized-row markers) are markup, never summary text. */
@@ -84,22 +116,138 @@ function startsMarkdownBlock(line: string): boolean {
   return /^#{1,6}\s/.test(line) || /^\s*(?:[-*+]|\d+\.)\s+/.test(line);
 }
 
+function isQuoteLine(line: string): boolean {
+  return /^\s*>/.test(line);
+}
+
+function quoteDepth(line: string): number {
+  let depth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '>') depth++;
+    else if (ch !== ' ' && ch !== '\t') break;
+  }
+  return depth;
+}
+
+function quotePrefixLength(line: string): number {
+  const m = /^\s*(?:> ?)+/.exec(line);
+  return m ? m[0].length : 0;
+}
+
+function stripQuotePrefix(line: string): string {
+  return line.slice(quotePrefixLength(line));
+}
+
+const CALLOUT_MARKER_RE = /^\[![A-Za-z0-9_-]+\][+-]?(?:\s+|$)/;
+const CITATION_ANY_RE = /\[Source:[^\]]*\](?:\((?:[^()]|\([^()]*\))*\))?/g;
+
+function isCalloutHeaderLine(line: string): boolean {
+  return CALLOUT_MARKER_RE.test(stripQuotePrefix(line));
+}
+
+function isCitationOnlyQuoteLine(rawLine: string, maskedLine: string, prefixLen: number): boolean {
+  const maskedInner = maskedLine.slice(prefixLen).trim();
+  if (!maskedInner.includes('[Source:')) return false;
+  const rawInner = rawLine.slice(prefixLen).trim();
+  return rawInner.replace(CITATION_ANY_RE, '').trim() === '';
+}
+
+function updateOpenCitation(currentlyOpen: boolean, line: string): boolean {
+  if (currentlyOpen) {
+    const close = line.indexOf(']');
+    if (close < 0) return true;
+    const tail = line.slice(close + 1);
+    const nextOpen = tail.lastIndexOf('[Source:');
+    return nextOpen >= 0 && tail.indexOf(']', nextOpen + 8) < 0;
+  }
+  const open = line.lastIndexOf('[Source:');
+  return open >= 0 && line.indexOf(']', open + 8) < 0;
+}
+
+function maskHtmlCommentsInBlock(raw: string, masked: string): { raw: string; masked: string } {
+  if (!masked.includes('<!--')) return { raw, masked };
+  const blankSpan = (s: string) => s.replace(/[^\r\n]/g, ' ');
+  let outMasked = '';
+  let outRaw = '';
+  let at = 0;
+  for (;;) {
+    const open = masked.indexOf('<!--', at);
+    const close = open < 0 ? -1 : masked.indexOf('-->', open + 4);
+    if (close < 0) break;
+    const end = close + 3;
+    outMasked += masked.slice(at, open) + blankSpan(masked.slice(open, end));
+    outRaw += raw.slice(at, open) + blankSpan(raw.slice(open, end));
+    at = end;
+  }
+  return { raw: outRaw + raw.slice(at), masked: outMasked + masked.slice(at) };
+}
+
+function maskHtmlCommentsPreservingLines(raw: string, masked: string): { raw: string; masked: string } {
+  if (!masked.includes('<!--')) return { raw, masked };
+  let outMasked = '';
+  let outRaw = '';
+  let start = 0;
+  const blankLineRe = /\r?\n[ \t]*(?=\r?\n)/g;
+  for (const m of masked.matchAll(blankLineRe)) {
+    const end = m.index! + m[0].length;
+    const part = maskHtmlCommentsInBlock(raw.slice(start, end), masked.slice(start, end));
+    outRaw += part.raw;
+    outMasked += part.masked;
+    start = end;
+  }
+  const tail = maskHtmlCommentsInBlock(raw.slice(start), masked.slice(start));
+  return { raw: outRaw + tail.raw, masked: outMasked + tail.masked };
+}
+
 function citationParagraphs(
   content: string,
   opts: { skipLine?: (line: string) => boolean } = {},
+  keepCode = false,
+  splitQuotes = false,
 ): CitationParagraph[] {
   const paragraphs: CitationParagraph[] = [];
   let lines: string[] = [];
+  let codeLines: string[] = [];
+  let codes: string[] = [];
   let skippedBlock = false;
+  let currentQuoteDepth = 0;
+  let hasOpenCitation = false;
 
   const flush = () => {
     if (lines.length === 0) return;
-    paragraphs.push({ text: lines.map((line) => line.trim()).join(' ') });
+    paragraphs.push({
+      text: lines.map((line) => line.trim()).join(' '),
+      withCode: codeLines.map((line) => line.trim()).join(' '),
+      codes,
+      quoted: currentQuoteDepth > 0,
+    });
     lines = [];
+    codeLines = [];
+    codes = [];
+    currentQuoteDepth = 0;
+    hasOpenCitation = false;
   };
 
-  for (const line of stripCodeBlocks(content).split(/\r?\n/)) {
-    if (line.trim().length === 0 || isCommentOnlyLine(line)) {
+  const codeMasked = stripCodeBlocks(content);
+  const codeMaskedLines = codeMasked.split(/\r?\n/);
+  const prepared = splitQuotes ? maskHtmlCommentsPreservingLines(content, codeMasked) : { raw: content, masked: codeMasked };
+  const rawLines = keepCode ? prepared.raw.split(/\r?\n/) : [];
+  for (const [index, line] of prepared.masked.split(/\r?\n/).entries()) {
+    const preCommentLine = codeMaskedLines[index] ?? line;
+    const preTrimmed = preCommentLine.trim();
+    if (preTrimmed.length === 0 || isCommentOnlyLine(preCommentLine)) {
+      flush();
+      continue;
+    }
+    if (line.trim().length === 0) {
+      // Standalone multiline comment opener starts a boundary; interior lines of an inline comment do not break the paragraph.
+      if (preTrimmed.startsWith('<!--') || (splitQuotes && isQuoteLine(preCommentLine) && stripQuotePrefix(preCommentLine).trim().startsWith('<!--'))) {
+        flush();
+      }
+      continue;
+    }
+    if (splitQuotes && isQuoteLine(preCommentLine) && stripQuotePrefix(rawLines[index] ?? line).trim().length === 0) {
       flush();
       continue;
     }
@@ -112,7 +260,30 @@ function citationParagraphs(
     if (skippedBlock && /^\s/.test(line)) { flush(); continue; }
     skippedBlock = false;
     if (lines.length > 0 && startsMarkdownBlock(line)) flush();
-    lines.push(line);
+    let pushedLine = line;
+    let pushedRaw = rawLines[index] ?? line;
+    if (splitQuotes) {
+      const depth = quoteDepth(preCommentLine);
+      if (lines.length > 0 && (depth > 0 || currentQuoteDepth > 0)) {
+        const prefixLen = quotePrefixLength(preCommentLine);
+        const continuesQuoted =
+          depth > 0 &&
+          depth === currentQuoteDepth &&
+          (hasOpenCitation || (!isCalloutHeaderLine(lines[0]!) && isCitationOnlyQuoteLine(pushedRaw, line, prefixLen)));
+        if (continuesQuoted) {
+          pushedLine = line.slice(prefixLen);
+          pushedRaw = pushedRaw.slice(prefixLen);
+        } else {
+          flush();
+        }
+      }
+      if (lines.length === 0) currentQuoteDepth = depth;
+    } else if (lines.length === 0) {
+      currentQuoteDepth = quoteDepth(preCommentLine);
+    }
+    lines.push(pushedLine);
+    if (splitQuotes) hasOpenCitation = updateOpenCitation(hasOpenCitation, pushedLine);
+    if (keepCode) codeLines.push(placeInlineCode(pushedRaw, pushedLine, codes));
   }
   flush();
 
@@ -121,19 +292,33 @@ function citationParagraphs(
 
 type CitationOpts = { skipLine?: (line: string) => boolean };
 
-function readCitations(content: string, opts: CitationOpts, legacy: boolean): InlineCitationTimelineCandidate[] {
+/**
+ * `current` isolates quoted/callout lines (#10831) and keeps inline code text
+ * (#8893); `pre_callout` is the reading before #10831 (code kept, multi-line
+ * callouts merged); `code_masked` before #8893 (inline code blanked);
+ * `legacy` before #6226 (code blanked, whole citation body one source,
+ * emphasis kept).
+ */
+type CitationReading = 'current' | 'pre_callout' | 'code_masked' | 'legacy';
+
+function readCitations(content: string, opts: CitationOpts, reading: CitationReading): InlineCitationTimelineCandidate[] {
+  const legacy = reading === 'legacy';
+  const keepCode = reading === 'current' || reading === 'pre_callout';
+  const splitQuotes = reading === 'current';
   const result: InlineCitationTimelineCandidate[] = [];
   if (!content.includes('[Source:')) return result;
-  for (const paragraph of citationParagraphs(content, opts)) {
+  const summaryOf = (text: string, quoted: boolean, codes?: string[]) => {
+    const stripped = stripHtmlComments(text).replace(/\[Source:[^\]]*\](?:\((?:[^()]|\([^()]*\))*\))?/g, '');
+    const unwrapped = (legacy ? stripped : unwrapEmphasis(stripped)).replace(/^[-*>#\s]+/, '');
+    const lead = splitQuotes && quoted ? unwrapped.replace(CALLOUT_MARKER_RE, '') : unwrapped;
+    return (codes ? lead.replace(CODE_PLACEHOLDER_RE, (_, i: string) => codes[Number(i)]!) : lead).replace(/\s+/g, ' ').trim().slice(0, 300);
+  };
+  for (const paragraph of citationParagraphs(content, opts, keepCode, splitQuotes)) {
     const matches = [...paragraph.text.matchAll(CITATION_TIMELINE_RE)];
     if (matches.length === 0) continue;
-    const text = stripHtmlComments(paragraph.text)
-      .replace(/\[Source:[^\]]*\](?:\((?:[^()]|\([^()]*\))*\))?/g, '');
-    const summary = (legacy ? text : unwrapEmphasis(text))
-      .replace(/^[-*>#\s]+/, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 300);
+    const withCode = keepCode ? summaryOf(paragraph.withCode, paragraph.quoted, paragraph.codes) : '';
+    // Restored code that completes citation or comment markup running outside its span reads as the masked text did.
+    const summary = withCode && !/\[Source:|<!--|-->/.test(withCode) ? withCode : summaryOf(paragraph.text, paragraph.quoted);
     if (!summary) continue;
     const seen = new Set<string>();
     for (const m of matches) {
@@ -154,25 +339,30 @@ function readCitations(content: string, opts: CitationOpts, legacy: boolean): In
  * One entry per dated source of each `[Source: …, YYYY-MM-DD]` citation
  * (#6226: `[Source: A, 2026-10-06; B, 2026-09-28]` files A on 2026-10-06 and
  * B on 2026-09-28), summarized by the paragraph it annotates with citations,
- * HTML comments (#6184) and paired emphasis removed.
+ * HTML comments (#6184), paired emphasis and inline-code backticks removed.
  */
 export function parseInlineCitationTimelineEntries(content: string, opts: CitationOpts = {}): InlineCitationTimelineCandidate[] {
-  return readCitations(content, opts, false);
+  return readCitations(content, opts, 'current');
 }
 
 /**
- * The entries the reading before #6226 filed for `content` (a multi-source
- * citation as one source with its final date, emphasis kept) that the
- * current reading no longer produces. Stored rows equal to one of them are
+ * The entries the older readings filed for `content` (before #8893 inline
+ * code blanked; before #6226 also a multi-source citation as one source with
+ * its final date, emphasis kept) that the current reading no longer produces. Stored rows equal to one of them are
  * that older reading's output, so projection and retraction can retire them
  * instead of writing them back into the page.
  */
 export function supersededInlineCitationEntries(content: string, opts: CitationOpts = {}): InlineCitationTimelineCandidate[] {
-  const current = new Set(readCitations(content, opts, false).map(e => JSON.stringify([e.date, e.source, e.summary])));
-  return readCitations(content, opts, true).filter(e => !current.has(JSON.stringify([e.date, e.source, e.summary])));
+  const seen = new Set(readCitations(content, opts, 'current').map(e => JSON.stringify([e.date, e.source, e.summary])));
+  return [...readCitations(content, opts, 'pre_callout'), ...readCitations(content, opts, 'code_masked'), ...readCitations(content, opts, 'legacy')].filter((e) => {
+    const key = JSON.stringify([e.date, e.source, e.summary]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
-function isValidDate(s: string): boolean {
+export function isValidDate(s: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
   const [y, mo, d] = s.split('-').map(Number);
   if (mo < 1 || mo > 12) return false;

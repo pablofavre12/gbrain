@@ -22,7 +22,9 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { importFromContent } from '../src/core/import-file.ts';
 import { serializeMarkdown } from '../src/core/markdown.ts';
 import { dispatchToolCall, type ToolResult } from '../src/mcp/dispatch.ts';
+import { DEGRADED_STAMP_PREFIX } from '../src/core/degraded-stamp.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { asOwner } from './helpers/owner-tier.ts';
 
 /**
  * ceil(measured x 1.05) on the fixture below. search 2540 -> 2754 (2622
@@ -38,9 +40,11 @@ import { withEnv } from './helpers/with-env.ts';
  * measured); search unchanged (3245). GBRA-81 item 2 (lean-row score at 4
  * significant digits; the fixture is now a full-surface HTTP client with a
  * read grant, so `id` stays): search 3408 -> 3356 (3196 measured), query
- * 3669 -> 3593 (3421).
+ * 3669 -> 3593 (3421). #9412 (the keyword count line now rides on every
+ * query call, as it already did on search): query 3593 -> 3870 (3685
+ * measured); search unchanged.
  */
-const CEILINGS = { search: 3356, query: 3593 };
+const CEILINGS = { search: 3356, query: 3870 };
 /**
  * The keyless fixture also gets the operator contract's degraded_recall
  * notice (F3) on every HTTP call. It is bounded on its own so the ceilings
@@ -48,7 +52,13 @@ const CEILINGS = { search: 3356, query: 3593 };
  * keyed brain (Cat 40) never sees it. 629 measured at v0.60.46.0, x 1.05.
  */
 const DEGRADED_NOTICE_MAX_CHARS = 661;
-const isDegradedNotice = (text: string) => text.startsWith('[gbrain notice degraded_recall ');
+/**
+ * GBRA-200's degraded stamp (one last block naming why the keyless result is
+ * partial) rides the same keyless calls and is bounded the same way: a keyed
+ * brain never sees it. 116 measured, x 1.05.
+ */
+const DEGRADED_STAMP_MAX_CHARS = 122;
+const isDegradedNotice = (text: string) => text.startsWith('[gbrain notice degraded_recall ') || text.startsWith(DEGRADED_STAMP_PREFIX);
 
 const PAGES: Array<[string, string, string]> = [
   ['crm/numbat-labs', 'CRM record: Numbat Labs', 'Account record. Account code: NULA. Segment: mid-market. Renewal owner: the platform team. Billing contact: Old Person.'],
@@ -67,12 +77,14 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-  for (const [slug, title, body] of PAGES) {
-    await importFromContent(engine, slug, serializeMarkdown({}, body, '', { type: 'note', title, tags: [] }), { noEmbed: true, forceRechunk: true });
-  }
-  await engine.executeRaw(`INSERT INTO facts (source_id, entity_slug, fact, kind, visibility, source, valid_from) VALUES
-    ('default', 'numbat-labs', 'The billing contact for Numbat Labs is New Person.', 'fact', 'world', 'user update', '2026-09-01'),
-    ('default', 'numbat-labs', 'Numbat Labs renewal quote goes to the billing contact.', 'fact', 'world', 'user update', '2026-09-02')`);
+  await asOwner(engine, async tx => {
+    for (const [slug, title, body] of PAGES) {
+      await importFromContent(tx, slug, serializeMarkdown({}, body, '', { type: 'note', title, tags: [] }), { noEmbed: true, forceRechunk: true });
+    }
+    await tx.executeRaw(`INSERT INTO facts (source_id, entity_slug, fact, kind, visibility, source, valid_from) VALUES
+      ('default', 'numbat-labs', 'The billing contact for Numbat Labs is New Person.', 'fact', 'world', 'user update', '2026-09-01'),
+      ('default', 'numbat-labs', 'Numbat Labs renewal quote goes to the billing contact.', 'fact', 'world', 'user update', '2026-09-02')`);
+  });
 }, 120_000);
 
 afterAll(async () => { await engine?.disconnect(); });
@@ -81,9 +93,12 @@ async function visible(name: 'search' | 'query'): Promise<{ res: ToolResult; tex
   const args = name === 'query' ? { query: 'Numbat Labs billing contact renewal', expand: false } : { query: 'Numbat Labs billing contact renewal' };
   const res = await withEnv({ GBRAIN_BACKUP_CHECK: '0' }, () => dispatchToolCall(engine, name, args, HTTP_CLIENT));
   expect(res.isError).not.toBe(true);
-  const degraded = res.content.filter(c => isDegradedNotice(c.text));
+  const degraded = res.content.filter(c => isDegradedNotice(c.text) && !c.text.startsWith(DEGRADED_STAMP_PREFIX));
   expect(degraded.length).toBe(1);
   expect(degraded[0].text.length).toBeLessThanOrEqual(DEGRADED_NOTICE_MAX_CHARS);
+  const stamps = res.content.filter(c => c.text.startsWith(DEGRADED_STAMP_PREFIX));
+  expect(stamps.length).toBe(1);
+  expect(stamps[0].text.length).toBeLessThanOrEqual(DEGRADED_STAMP_MAX_CHARS);
   return { res, text: res.content.filter(c => !isDegradedNotice(c.text)).map(c => c.text).join('\n') };
 }
 
@@ -91,8 +106,12 @@ describe('canonical remote result size', () => {
   for (const name of ['search', 'query'] as const) {
     test(`${name}: keyword fallback (deterministic), notices present`, async () => {
       const { res } = await visible(name);
-      expect((res._meta?.retrieval as { vector_enabled?: boolean }).vector_enabled).toBe(false);
+      expect(((res._meta?.retrieval as { degraded?: Array<{ stage: string }> })?.degraded ?? []).map(d => d.stage)).toContain('embed_unavailable');
+      expect((res._meta?.retrieval as { vector_enabled?: boolean })?.vector_enabled).toBeUndefined();
       expect(res.content.length).toBeGreaterThan(1);
+      const full = await withEnv({ GBRAIN_BACKUP_CHECK: '0' }, () => dispatchToolCall(engine, name,
+        { query: 'Numbat Labs billing contact renewal', ...(name === 'query' ? { expand: false } : {}), include_meta: true }, HTTP_CLIENT));
+      expect((full._meta?.retrieval as { vector_enabled?: boolean }).vector_enabled).toBe(false);
     });
 
     test(`${name}: content[0] is compact JSON (C2)`, async () => {

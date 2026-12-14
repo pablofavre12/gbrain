@@ -20,9 +20,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import postgres from '#postgres';
+import { DocumentVersionConflictError, type BrainEngine } from '../../src/core/engine.ts';
+import { documentPublicationFence } from '../../src/core/engine-sql/document-fence.ts';
+import { renderFragment } from '../../src/core/engine-sql/fragment.ts';
+import { digestTable } from '../../src/core/persistence/graduation-digest.ts';
+import { rollbackLosses } from '../../src/core/persistence/graduation-losses.ts';
+import { GRADUATION_INVENTORY, assertRelationSet } from '../../src/core/persistence/graduation-inventory.ts';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
-import type { BrainEngine } from '../../src/core/engine.ts';
 import type { GBrainConfig } from '../../src/core/config.ts';
 import type { InventoryEntry, TriggerBypass } from '../../src/core/persistence/engine-graduation.types.ts';
 import { localHostId } from '../../src/core/persistence/identity.ts';
@@ -31,7 +36,6 @@ import { copySequences, deferIndexes, buildDeferredIndexes, detectTriggerBypass 
 import { drainForGraduation, freezeSource } from '../../src/core/persistence/graduation-drain.ts';
 import { embeddingColumns } from '../../src/core/persistence/graduation-target.ts';
 import { copiedEntries, copyAll, digestMismatches } from '../helpers/graduation-copy-harness.ts';
-import { assertRelationSet } from '../../src/core/persistence/graduation-inventory.ts';
 import { requirePostgresTestDatabase } from '../helpers/test-backends.ts';
 
 const databaseUrl = requirePostgresTestDatabase();
@@ -44,6 +48,17 @@ let source: PGLiteEngine;
 let fixture: HistoryFixture;
 let drained: readonly string[] = [];
 const timings: Record<string, number> = {};
+const documentSource = { sourceId: 'document-example' };
+const currentSlug = 'docs/current-example';
+const retiredSlug = 'docs/retired-example';
+const document = {
+  type: 'note' as const, title: 'Document example', compiled_truth: 'Synthetic document body.',
+  timeline: '', frontmatter: {}, document_id: 'current-example',
+  document_version_sequence: 1, document_version_hash: 'a'.repeat(64),
+  document_acl_generation: 0, acl_subject_ids: ['user:alice', 'user:bob'],
+};
+const retired = { ...document, document_id: 'retired-example', document_version_hash: 'b'.repeat(64) };
+const purgeHash = 'c'.repeat(64);
 
 async function freshTarget(): Promise<PostgresEngine> {
   const name = `gbrain_test_graduation_${randomUUID().replace(/-/g, '')}`;
@@ -142,6 +157,18 @@ beforeAll(async () => {
   await source.connect({});
   await source.initSchema();
   const t = performance.now();
+  await source.executeRaw("INSERT INTO sources(id, name) VALUES ($1, $1)", [documentSource.sourceId]);
+  await source.putPage(currentSlug, document, documentSource);
+  await source.putPage(currentSlug, { ...document, document_acl_generation: 1, acl_subject_ids: ['user:alice'] }, documentSource);
+  await source.putPage(retiredSlug, retired, documentSource);
+  const retirement = renderFragment(documentPublicationFence({
+    ...documentSource, slug: retiredSlug, documentId: retired.document_id,
+    versionSequence: retired.document_version_sequence, versionHash: retired.document_version_hash, aclGeneration: 0,
+  }, true));
+  await source.executeRaw(retirement.text, retirement.params);
+  await source.deletePage(retiredSlug, documentSource);
+  await source.executeRaw('INSERT INTO page_purges(source_id, content_hash, slug) VALUES ($1, $2, $3)',
+    [documentSource.sourceId, purgeHash, retiredSlug]);
   fixture = await buildHistoryFixture(source, { pages: PAGES, seed: 7, sources: 3, worktrees: 2, root: join(home, 'checkouts') });
   timings.fixture_ms = Math.round(performance.now() - t);
   const d = performance.now();
@@ -175,6 +202,38 @@ describe(`graduation copy of a ${PAGES}-page history brain`, () => {
       await assertRelationSet(target, 'postgres');
       const entries = await graduateInto(target, 'session_replication_role', randomUUID(), 'replica');
       await assertEqualCopy(target, entries);
+      expect(await target.getPage(currentSlug, { ...documentSource, aclSubjectIds: ['user:bob'] })).toBeNull();
+      expect(await target.getPage(currentSlug, { ...documentSource, aclSubjectIds: ['user:alice'] })).toMatchObject({
+        document_acl_generation: 1,
+      });
+      await expect(target.putPage(currentSlug, document, documentSource)).rejects.toBeInstanceOf(DocumentVersionConflictError);
+      expect(await target.getPage(retiredSlug, documentSource)).toBeNull();
+      await expect(target.putPage(retiredSlug, retired, documentSource)).rejects.toBeInstanceOf(DocumentVersionConflictError);
+      expect(await target.executeRaw('SELECT slug FROM page_purges WHERE source_id = $1 AND content_hash = $2',
+        [documentSource.sourceId, purgeHash])).toEqual([{ slug: retiredSlug }]);
+
+      const privacyEntries = entries.filter(entry => ['document_publication_fences', 'page_purges'].includes(entry.relation));
+      const receipts = await Promise.all(privacyEntries.map(entry => digestTable(target, entry)));
+      const [cutover] = await target.executeRaw<{ sequence: string }>(
+        'SELECT COALESCE(MAX(sequence), 0)::text AS sequence FROM persistence_requests');
+      const losses = (tableReceipts = receipts) => rollbackLosses({
+        target, inventory: GRADUATION_INVENTORY, receipts: tableReceipts, cutoverSequence: cutover.sequence,
+        digestTable, openRetained: null,
+      });
+      expect(await losses()).toEqual([]);
+      await target.putPage(currentSlug, { ...document, document_acl_generation: 2, acl_subject_ids: ['user:carol'] }, documentSource);
+      await target.executeRaw('INSERT INTO page_purges(source_id, content_hash, slug) VALUES ($1, $2, $3)',
+        [documentSource.sourceId, 'd'.repeat(64), currentSlug]);
+      expect(await losses()).toEqual([
+        { relation: 'document_publication_fences', lossKind: 'security', change: 'changed', rows: 2, final: true },
+        { relation: 'page_purges', lossKind: 'user_data', change: 'changed', rows: 1, final: true },
+      ]);
+
+      expect(await losses(receipts.filter(receipt => receipt.relation !== 'document_publication_fences'))).toEqual([
+        { relation: 'document_publication_fences', lossKind: 'security', change: 'added', rows: 2, final: true },
+        { relation: 'page_purges', lossKind: 'user_data', change: 'changed', rows: 1, final: true },
+      ]);
+
       const [brain] = await target.executeRaw<{ brain_id: string; enabled: boolean }>('SELECT brain_id::text AS brain_id, enabled FROM persistence_brain');
       const [sourceBrain] = await source.executeRaw<{ brain_id: string }>('SELECT brain_id::text AS brain_id FROM persistence_brain');
       expect(brain).toEqual({ brain_id: sourceBrain!.brain_id, enabled: false });

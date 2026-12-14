@@ -5,8 +5,10 @@ contacts into your brain and runs the [open-loop engine](open-loops.md) on
 top: *who is waiting on you, what you promised, and the context needed to
 respond.*
 
-Everything is **bring-your-own OAuth**: you create your own (free) Google
-Cloud OAuth client, so you own the app, the quota, and the tokens. Tokens
+Everything is **bring-your-own OAuth**: you use your own (free) Google
+OAuth client, so you own the app, the quota, and the tokens. The quickest way
+to get one is Google's one-click Personal mode
+([below](#personal-mode-one-click-one-client-per-account)). Tokens
 live only in your local credential vault (`~/.gbrain/credentials.json`,
 mode 0600). The connector is read-only — it never writes to your Google
 account (`gmail.readonly`, `calendar.readonly`, `contacts.readonly`).
@@ -31,6 +33,79 @@ gbrain sources add gmail-you --kind google --account you@example.com
 gbrain sync --source gmail-you
 gbrain waiting
 ```
+
+## Personal mode (one click, one client per account)
+
+Google's Personal mode creates a private Google app for one account in one
+click: its own Cloud project, no app review, no "unverified app" screen, no
+sign-out every 7 days, no credit card, and its own daily request allowance.
+
+```bash
+gbrain google setup --personal --account you@example.com
+```
+
+The command prints one link (it opens Google's console signed in as that
+account). Click **Create**, then **Download JSON** on the client it shows, and
+hand the file back:
+
+```bash
+gbrain google connect --personal --account you@example.com --client-json ~/Downloads/client_secret.json
+```
+
+Approve once in the browser (`--paste` works on a headless machine), and
+`setup` carries on with the source and the first sync. Things to know:
+
+- **One client per account.** A Personal-mode client only works for the
+  account that created it; another account signing in with it gets
+  `client_user_mismatch`. Run the command once per mailbox. Each account's
+  client is stored with that account, so connecting one never touches another.
+- **Read-only, always.** gbrain asks for read-only scopes and never merges an
+  earlier grant of the same client. A consent or token refresh that comes back
+  with a scope that can change data (for example `gmail.modify`) is refused
+  with `write_scope_refused` and nothing is stored.
+- **The client is saved only with a finished consent.** Until the consent
+  completes, the client waits in a private 10-minute pending file. A consent
+  that fails, or is approved by the wrong account, leaves the vault exactly as
+  it was, including the account's previous working connection.
+- **Existing connections keep working.** Nothing changes for an account until
+  you reconnect it with `--personal`; its source, pages and sync cursor stay.
+- **Older gbrain refuses the vault.** Once one account has its own client,
+  `credentials.json` is written as version 2. An older gbrain binary then
+  refuses to read it instead of overwriting the per-account clients; upgrade
+  every gbrain that shares this `GBRAIN_HOME`.
+
+### Move an already-consented grant (`--import`)
+
+To move a grant consented on another machine, pipe one JSON object on stdin:
+
+```bash
+gbrain google connect --import - --personal < grant.json
+# grant.json: {"account": "you@example.com", "refresh_token": "...",
+#              "client": { ...the downloaded client JSON... }}
+```
+
+gbrain refreshes the token once, proves the account from Google's answer (the
+ID token, or the OpenID userinfo reply), checks every scope is read-only, and
+only then writes the client and the grant together. Any failure
+(`import_invalid`, `identity_unproven`, `write_scope_refused`, or Google's own
+refusal) writes nothing. Delete `grant.json` afterwards.
+
+### Move a mailbox off the shared gbrain.io relay
+
+A Google source set up through gbrain.io reads mail through the shared relay.
+To read it through your own Google OAuth client instead, connect the account
+first with `gbrain google setup --personal --account you@example.com`, then
+run `gbrain sources set-access <source-id> vault`. The source keeps its id,
+its private-senders list and its ingest tiers, and it keeps syncing Gmail
+only. The command refuses, and changes nothing, until your own connection with
+a refresh token is in place (`not_connected`, `no_refresh_token`) and its
+grant can read every service the source syncs (`scope_missing`); each refusal
+names the setup command to run. On a managed brain it asks first; add `--yes`
+once you agree. Pages already imported stay where they are. The next
+`gbrain sync --source <source-id>` picks up mail from about a day before the
+newest imported message and then follows new mail through Gmail's change
+feed. Add `--json` to see the requested and effective access. Running it
+again on a source already on vault does nothing.
 
 ## One-time Google Cloud setup (~7 minutes)
 
@@ -95,7 +170,9 @@ supported path.
 
 ## Multiple accounts
 
-Repeat `gbrain google connect --account work@yourco.com` per account; each
+With Personal mode, run `gbrain google setup --personal --account <email>`
+once per account (each gets its own client). Otherwise repeat
+`gbrain google connect --account work@yourco.com` per account; each
 account becomes its own source (`gbrain sources add gmail-work --kind google
 --account work@yourco.com`) with independent sync cursors and locks.
 
@@ -123,6 +200,83 @@ Two remedies, independent of each other:
   pages it reaches; `gbrain doctor --only junk_entity_hubs` names the
   canonical twin of each stub and the next step.
 
+### Link each contact to its person page
+
+`gbrain dedupe link-contacts --source <id>` counts how the source's contact
+pages would link to your person pages and changes nothing. Add `--apply` to
+link them. A contact page joins the identity group of the one person page
+whose email or phone is exactly the same as one of the contact's, the rule
+the Apple Contacts source uses:
+
+- A name alone never links.
+- The same person page copied into other sources (the same slug, the same
+  matching email or phone, and a name that agrees, as with a read-only
+  mirror) counts as one person: the contact links to every copy, with the
+  default source's page as the main one. A copy that carries a different
+  email or phone is another candidate.
+- A contact whose email or phone matches two or more people, or one person
+  whose page has another name (a shared or reused address), stays unlinked
+  and waits for you: `gbrain sync status --source <id>` lists it, and
+  `gbrain dedupe confirm` or `reject` on those people, or
+  `gbrain dedupe decide` ([below](#decide-the-contacts-that-wait)), settles it.
+- `gbrain dedupe reject` on a contact and person pair removes that link,
+  and the pair is never linked again.
+- A contact already in an identity group you made is left as it is.
+- Only identity links are written. No page is edited, so what every caller
+  can read stays the same.
+
+`google_contacts.identity_links` defaults to `on`, so each sync links changed
+contacts and settles waiting ones. `--apply` backfills existing contacts; `--unlink`
+or `gbrain config set google_contacts.identity_links off` turns it off.
+
+#### Decide the contacts that wait
+
+`gbrain dedupe link-contacts --source <id> --json` (without `--apply`) also
+lists every contact that waits, under `reviews`: its `contact_slug`, the
+`reason` (`several_people` or `name_disagrees`) and each candidate as
+`source:slug` with what matched it (`email`, `phone` or both, never the
+address or number); copies of one page in other sources are listed once,
+under `mirrors`, and `link` or `reject` on it covers every copy. Write your choice for each one into a JSON file:
+
+```json
+[
+  { "contact_slug": "people/c-alice", "action": "link", "candidate": "default:people/alice-example" },
+  { "contact_slug": "people/c-bob", "action": "reject" },
+  { "contact_slug": "people/c-carol", "action": "reject", "candidate": "default:people/carol-other" },
+  { "contact_slug": "people/c-dana", "action": "new" },
+  { "contact_slug": "people/c-noreply", "action": "ignore" },
+  { "contact_slug": "people/c-erin", "action": "skip" }
+]
+```
+
+- `link`: the contact and that one candidate are the same person.
+- `new`: none of them; a person page named after the contact is made in the
+  default source and the contact is linked to it.
+- `reject`: a different person from each candidate listed (`candidate`, or a
+  `candidates` list), or from every candidate when none is listed. Each pair
+  is recorded on its own, so a contact that still matches someone you did not
+  reject keeps waiting on that one.
+- `ignore`: not a person (a shared inbox, a service): never linked and never
+  listed again.
+- `skip`: nothing, for now.
+
+```bash
+gbrain dedupe decide --source <id> --file choices.json --dry-run   # what each line would do; writes nothing
+gbrain dedupe decide --source <id> --file choices.json
+```
+
+Every line prints its decision ids and the command that undoes it,
+`gbrain dedupe undo <id>...` (plus `gbrain delete <slug> --source default`
+for a page `new` made). A line that can't apply (an unknown contact, a
+missing candidate, a `link` for a pair you recorded as different, or a
+`reject` that names the contact itself) is set aside with its reason and the
+rest are still recorded. A refused `link` names the `gbrain dedupe undo`
+command that clears the earlier choice; to mark a contact as not a person,
+use `ignore`. The decisions are kept with your other
+duplicate decisions: in `.gbrain/identity/` in the brain's repository, in one
+commit with any page `new` made, so a database rebuilt from git keeps them,
+or in the database on a brain with no repository.
+
 ### What a contact page carries
 
 Each page records the contact's names, email addresses, organization and
@@ -140,9 +294,22 @@ title, phone numbers and user-created contact groups:
   group it cannot name at all is carried as its raw `contactGroups/<id>`. A
   renamed or deleted group reaches a page when that contact next changes, or
   on `gbrain sync --full`.
+- `emails:` and `phones:` hold the values on the contact card itself. In a
+  Google Workspace domain Google also returns every address and phone on the
+  account the card is linked to, aliases included; those are left out, so a
+  card no longer picks up an alias that belongs to someone else's account. A
+  card with no address of its own still keeps the linked account's primary
+  address, so it can be matched.
 - A contact with phones but no email gets a page too; one with no name
-  either lives at `contact-<id-hash>` (never at its phone number). A contact
-  with neither emails nor phones renders nothing.
+  either lives at `contact-<id-hash>` (never at its phone number), and so
+  does a contact whose name has no Latin letters or digits (`张三`), which
+  keeps its name as the page title. A contact with neither emails nor phones
+  renders nothing.
+- <a id="contact_page_owned"></a>`contact_page_owned`: when the path a
+  contact renders to already belongs to another contact, the contact is
+  refused before anything is written or its old page removed, retried on the
+  next sync and held after repeated refusals (`gbrain sources status <id>`).
+  Rename one of the two contacts in Google, or remove the other page.
 
 The contacts cursor is bound to the field mask that minted it: the People
 API rejects a sync token reused with different request parameters, so the
@@ -180,6 +347,81 @@ for. Re-pointing an existing source at a different calendar (its
 re-lists the new calendar from a fresh window instead of replaying the old
 calendar's delta. Pages already imported from the previous calendar stay in
 the brain until you remove them — they are not reconciled automatically.
+`gbrain sources set-calendar <source> <calendar-id>` makes that change in one
+step and prints the sync to run. On a managed brain the source's sync cursor
+is keyed by its configuration, so when the source also syncs Gmail or
+Contacts the change makes their next sync re-read history from the start; the
+command then refuses with `confirmation_required` (exit 3) until you re-run
+it with `--yes`.
+
+### Unreadable calendar
+
+When Google answers the sweep's calendar read with HTTP 403 or 404, the
+account cannot read the calendar the source names (a calendar id from another
+account, a calendar that was unshared or deleted). Before #5012 that sweep
+looked like an empty calendar. Now:
+
+- the sync records `calendar_unreadable` (with the calendar id and HTTP
+  status) in the source's state and logs
+  `[google] calendar_unreadable: <account> cannot read calendar "<id>"`
+  with both fix commands. The run itself does not fail, so Gmail and Contacts
+  keep syncing; a readable list clears the record;
+- `gbrain google status` probes each linked calendar live (one `events.list`
+  read; `--no-probe` reports what the last sync recorded instead), names the
+  unreadable one with the fix, and reports `ok: false` and exits 1;
+- `gbrain doctor` warns `google_calendar_readable` from the recorded state,
+  with no network call.
+
+The fix: list the calendars the account can read, then point the source at
+one.
+
+```bash
+gbrain google calendars --account you@example.com
+gbrain sources set-calendar <source> <calendar-id>   # e.g. primary
+gbrain sync --source <source>
+gbrain doctor --only google_calendar_readable --json # verify
+```
+
+### API access
+
+Each service reads through its own Google Cloud API: Gmail through
+`gmail.googleapis.com`, Calendar through `calendar-json.googleapis.com` and
+Contacts through `people.googleapis.com`. Every one must be enabled once in
+the project that owns your OAuth client, and its scope must be granted at
+consent. When one is not:
+
+- `gbrain google setup` probes every service it is about to register before
+  it registers anything. A disabled API or an ungranted scope stops setup
+  with one report (exit 2, `status: api_access_blocked` under `--json`)
+  that names each API, the Google Cloud project, and the enable link from
+  Google's own error, plus the narrower `--services` command for the
+  services that already work;
+- `gbrain google status` probes the services each linked source syncs
+  (every granted service when no source is linked yet) and reports them under
+  `accounts[].api_access` (`problems` and a `fix`), with `ok: false` and
+  exit 1 while any remains;
+- the sync records the services it could not reach in the source's state.
+  The other services keep syncing and the run is `partial`; a service leaves
+  the record once its sweep reaches the API again. `gbrain doctor` warns
+  `google_api_access` from that record, with no network call.
+
+The fix's `next` is `ask_user` when an API is disabled (only the project
+owner can enable it in the console) and `tell_user_to_run` with
+`gbrain google connect --reauth <email>` when only a scope is missing.
+
+```bash
+gbrain google status --json   # names every disabled API with its enable link
+# enable each one at its link, or reauth for a missing scope, then:
+gbrain google status --json   # verify: api_access.problems is empty
+gbrain sync --source <source>
+```
+
+A managed source resolves its account before any service runs. When no
+enabled service can name the account (Gmail profile, Calendar primary
+calendar, People `me`), it asks the OAuth userinfo endpoint, which the
+`email` scope gbrain always requests can read. So a disabled API is reported
+as itself, and `connector_account_changed` means a credential that resolved
+to a different account than the source is pinned to.
 
 ## Calendar window
 
@@ -221,13 +463,17 @@ daily gets no pre-warning before Google kills Testing-mode tokens at day 7;
 publishing to Production is the real fix). Once you publish the app to
 Production, record it by re-running consent —
 `gbrain google connect --reauth <email> --consent-state production` — so the
-weekly-expiry warning stops firing. Less-common flags
+weekly-expiry warning stops firing. `gbrain google status --account <email>`
+shows only that account and the sources that read it. Each account reports its
+`client_mode` (`personal`, `byo` or `relay`) and `grant_generation`; a failed
+refresh probe makes `ok` false and exits 1, and under `--no-probe` each
+account reports `refresh_probe: unprobed`. Less-common flags
 (`--via`, `--no-browser`, `--no-probe`, `--purge-client`, and setup's
 `--history-days` / `--sync-budget-ms`): `gbrain google --help`. The `--via`
 hosted fast path (a verified OAuth client brokering consent, tokens still
 stored locally) is feature-gated off until the relay server exists; its full
 design lives at
-[`docs/designs/HOSTED_OAUTH_RELAY.md`](../designs/HOSTED_OAUTH_RELAY.md).
+[`internal/docs/designs/HOSTED_OAUTH_RELAY.md`](../../internal/docs/designs/HOSTED_OAUTH_RELAY.md).
 
 Sync freshness is honest by construction: the GMAIL sweep's success gates the
 source's synced stamp (it protects loop freshness — the thing `gbrain
@@ -315,6 +561,21 @@ skipped silently:
 - for Gmail, `gbrain waiting` returns `completeness: "partial"` and names each
   held thread from the last 14 days (or with an unknown date).
 
+Contacts and Calendar items are held the same way, keyed
+`contact:<resource name>` and `event:<calendar id>:<event id>`. One failing
+contact or event no longer stops its sweep: the other contacts and events, and
+the Gmail sweep, still land. Only a failure that repeats until the item changes
+(for example a contact email or event attendee carrying text the brain cannot
+store, `invalid_connector_text`) counts toward a hold; a transient failure is
+retried on the next sync and never held. While the failing item is not held,
+that service's sync token stays where it is, so the next sync lists the item
+again; once it is held, the token moves past it. On a managed brain a failed
+coordinator write still ends the run, as before, and `--retry-failed`
+re-admits it. Because a sync token never lists an
+unchanged item again, `gbrain sources retry-held` re-fetches a held contact or
+event by its id on the next sync. Contacts and Calendar holds do not change the
+coverage `gbrain waiting` reports, which is about mail.
+
 A held item does not block the source's freshness stamp. To re-attempt:
 
 ```bash
@@ -345,6 +606,10 @@ The overrides are `gbrain sources retry-held <id>` and
 
 ## Other ways to reach Google (no gbrain OAuth)
 
+To give a local agent read-only Google tokens, or Google Workspace writes you
+approve, without handing it your refresh token, use the token socket:
+[Google token socket](google-socket.md).
+
 If your stack already holds Google access another way — a Google CLI with its
 own auth store, `gcloud`, or a credential gateway that can mint short-lived
 access tokens — the source can use it directly and skip gbrain's OAuth flow
@@ -372,13 +637,72 @@ gbrain sources add gmail-work --kind google --account you@example.com \
 What changes vs the vault flow: `gbrain google status`'s refresh probe and
 `gbrain doctor`'s `google_oauth` check cover vault accounts only (your
 external tool owns token health); the scope preflight trusts `--services`
-(a token missing a scope surfaces as `api_not_enabled`/`upstream` per sweep
-instead of `scope_missing`); send-as aliases are fetched live when the token
+(a token missing a scope surfaces per sweep as Google's 403, reported as
+`scope_missing`, rather than up front); send-as aliases are fetched live when the token
 allows it, otherwise identity degrades to the account address alone. The
 token command runs locally at sync time with your shell — it lives in local
 source config, is never reachable over MCP, and is the same trust class as a
 recipe health-check command. Failures surface as `access_command_failed` /
 `access_env_missing` with the fix attached.
+
+### Reading mail through gbrain.io
+
+A brain can read Gmail through a [gbrain.io](https://gbrain.io) terminal
+instead of a Google token. gbrain.io keeps the mailbox grant; this machine
+runs the `gbrainio` command line, and gbrain reads its JSON answers. gbrain
+stores only the command path, never a credential.
+
+```bash
+gbrain sources add mail-work --kind google --account you@example.com \
+  --access gbrainio --history-days 30 \
+  --private-senders-file ~/.gbrain/private-senders.txt   # optional
+gbrain sync --source mail-work                        # first sync: the last 30 days
+```
+
+It reads Gmail only (no Calendar or Contacts), and it reads by date window:
+each sync lists mail from an hour before the newest message it has, so new
+mail and replies land and a thread that did not change is never fetched
+again. The first sync fills `--history-days`, newest mail first, and
+resumes where it stopped if it runs out of time. `--gbrainio-command` sets a
+full path when `gbrainio` is not on `PATH`.
+
+Ingest tiers are on by default only for a gbrain.io source. Any Gmail source
+can choose when it is added: `--ingest-tiers` turns them on (for example on a
+source that reads through your own Google connection) and `--no-ingest-tiers`
+turns them off. With neither flag the default above applies. Pick at add time,
+because turning tiers on is part of the source's identity.
+
+```bash
+gbrain sources add mail --kind google --account you@example.com --ingest-tiers
+```
+
+With tiers on, threads are sorted before anything is written:
+
+| Tier | Which threads | What gbrain does |
+|---|---|---|
+| `full` | You wrote in it, a message is starred or important, or someone in it has a person page | A normal email page |
+| `record` | Other mail that is not bulk | A searchable page with `facts_backstop: false`, `extract_atoms: false` and `conversation_parseable: false`; no model reads it |
+| none | You never wrote and every other message is bulk (promotions, social and forum categories, mail gbrain.io marks automated, noise senders, mail to more than five people from a sender with no person page) | No page |
+| `private` | Someone in it is on the private-senders list | An owner-only page (`visibility: private`), embedded like other private pages, never read by a model |
+
+The private-senders file holds one address or `@domain` per line (`#` starts
+a comment). If the file is missing, unreadable or empty, the sync stops before
+writing anything. When you add someone, the next sync rewrites their existing
+pages as private (up to 200 threads per sync; the rest follow on later syncs);
+on a git-backed brain, earlier commits still hold the old text. A page whose
+thread is gone from Gmail is never deleted for that: it keeps its tier, the
+sync log names it and retries it, and `gbrain delete <slug>` removes it. Otherwise a thread's tier is set when
+its newest message is read: starring it or creating a person page later
+changes the tier only when a new message arrives.
+
+What is not available on a gbrain.io source: `--full` skips the delete scan
+(pages of mail deleted later stay), `gbrain google attachments` repair is
+refused (`gbrainio_unsupported`), and labels you made yourself are not seen,
+so `g_loops_exclude_labels` matches only the built-in categories. A gbrain.io
+usage limit is handled like a Google rate limit: the unread range stays open
+and the next sync resumes it. Every mail answer must name the account the
+source was added for; an answer that names another account, or none, is
+refused (`gbrainio_account_mismatch`).
 
 ## Troubleshooting
 
@@ -404,29 +728,74 @@ attached. The catalog (also emitted as structured JSON with `--json`):
 | `code_reused` | Authorization code used twice | Re-run connect (codes are single-use) |
 | `invalid_client` | Client secret rotated/deleted in the console | Download the current JSON, reconnect |
 | `no_refresh_token` | Google returned no refresh token | Re-run connect; if persistent, revoke at <https://myaccount.google.com/permissions> and reconnect |
-| `api_not_enabled` | An API isn't enabled in your project | The error carries the exact enable link (project pre-selected) |
+| `api_not_enabled` | An API isn't enabled in your project | The error carries the project and the enable link from Google's error; `gbrain google status` names every disabled API at once (see [API access](#api-access)) |
 | `rate_limited` | Google quota hit | Automatic backoff; nothing to do |
-| `scope_missing` | Connected with narrower `--scopes` than needed | `gbrain google connect --reauth <email>` |
+| `scope_missing` | Connected with narrower `--scopes` than needed, or Google answered a request with "insufficient authentication scopes" | `gbrain google connect --reauth <email>` |
 | `relay_unreachable` / `relay_session_expired` / `claim_already_used` / `relay_disabled` | Hosted fast-path (gbrain.io relay) issues | BYO connect always works: `gbrain google connect` |
 | `not_connected` | No vault entry for the account | `gbrain google connect` |
+| `personal_account_required` | `--personal` without `--account` | Add `--account <email>`: each Personal-mode client is bound to one account |
+| `client_user_mismatch` | A Personal-mode client was used by an account other than the one that created it | Open the Personal-mode link signed in as that account and use its own client |
+| `client_record_mismatch` | The client that minted the account's tokens is no longer on file | `gbrain google connect --reauth <email>` (or `--personal --account <email>`) |
+| `client_swap_refused` | A new client was not saved because its consent did not finish | Finish the consent; the previous client and grant are untouched |
+| `identity_unproven` | Google's answer did not prove the account (bad ID token, userinfo failed, or another account) | Check `--account` and that `openid email` were granted; nothing was written |
+| `write_scope_refused` | Google returned a token that can change data; gbrain only stores read-only tokens | `gbrain google connect --reauth <email>` (asks for read-only scopes only) |
+| `import_invalid` | `connect --import -` input is missing or malformed | Fix the named field; nothing was written |
+| `vault_lock_busy` | Another gbrain process holds the vault lock; gbrain never writes without it | Retry in a few seconds; look for a stuck gbrain process |
+| `vault_generation_changed` | The account was reconnected or disconnected while a token write was in flight; the stale write was dropped | Nothing to do; retry |
+| `refresh_lease_busy` | Another process is refreshing the same grant | Retry in a few seconds |
+| `calendar_unreadable` | Google answered the source's calendar read with HTTP 403 or 404: the account cannot read that calendar | `gbrain google calendars --account <email>`, then `gbrain sources set-calendar <source> <calendar-id>`; see [Unreadable calendar](#unreadable-calendar) |
 | `upstream` | Google returned an unexpected error | Retry; if it persists, run `gbrain google status --json` and file the output |
 | `access_command_failed` | The `--access command` token command exited non-zero, timed out, or printed nothing token-shaped | Run it by hand; it must print a bare token or JSON with `token`/`access_token` |
 | `access_env_missing` | The `--access env` variable is unset/blank in this process | Export a live token into it (refresh externally), or switch back to the vault flow |
+| `gbrainio_not_connected` | The gbrain.io terminal ended, was never approved, or cannot read this mailbox | `gbrainio terminal show`; approve or extend it on gbrain.io with mail at Read on the account |
+| `gbrainio_limit_reached` | gbrain.io's usage allowance is used up | Nothing is lost; the next sync resumes. Sync less often, or check the Limits tab on gbrain.io |
+| `gbrainio_account_mismatch` | A gbrain.io answer named a different mailbox than the source | Check `--account` on the source and the account the terminal reads |
+| `gbrainio_command_missing` | The `gbrainio` command is not installed or not on `PATH` | Install the gbrain.io terminal client, or set `--gbrainio-command /full/path` |
+| `gbrainio_command_failed` | A `gbrainio` read failed or printed something gbrain could not read | Run the same `gbrainio tool gmail ...` command by hand; the range stays open for the next sync |
+| `gbrainio_unsupported` | A step that needs a Google token (attachment repair, the change feed) on a gbrain.io source | Nothing to fix; use a vault-connected source for that step |
+| `private_senders_unreadable` | The source's private-senders file is missing, unreadable or empty | Restore the file (one address or `@domain` per line), or remove the setting |
 
 Cursor expiries (`historyId` older than ~a week, calendar/contacts
 `syncToken` 410, or a contacts HTTP 400 explicitly reporting an expired sync
 token) use bounded re-lists automatically. Contacts recovery refreshes its
-own cursor without restarting Gmail. A contacts HTTP 400 on a sync-token
-request that is not an expiry (a token minted under other request
-parameters) gets one full-list attempt; every other HTTP 400 remains an
+own cursor without restarting Gmail. A full contacts list (first sync or an
+expired token) saves its page cursor after each page and lists at most 10
+pages (2,000 contacts) per sync, so a large address book finishes over
+several syncs, each resuming where the last stopped, while Calendar and Gmail
+still run every time. `--full` lists every page from page 1 in one run. A contact that keeps failing does not hold the
+list back: the cursor moves past its page, and once the list ends the next
+sync starts it again from page 1 without saving a sync token, so the contact
+is retried. A contacts HTTP 400 on a sync-token request that
+is not an expiry (a token minted under other request parameters) gets one
+full-list attempt, and a saved page cursor Google no longer accepts (HTTP 400
+or 410, the 400 naming the page token) restarts the list from page 1 once;
+every other HTTP 400 remains an
 upstream failure rather than triggering a re-list.
 
 ## Custody, privacy, spend
 
 - Tokens: local vault only, 0600, atomic writes. `sources.config` stores an
   account *pointer*, never a secret. `gbrain creds list` is always redacted.
+- Every stored access token is read-only, checked against Google's own answer
+  (the token response's scopes, or tokeninfo) before it is written.
+- Vault writes take a short lock and fail closed (`vault_lock_busy`) rather
+  than write unlocked; only a lock whose process is gone is taken over. Each
+  account's grant carries a generation that every consent, reconnect and
+  import bumps, and a token write lands only on the generation it read, so a
+  refresh that races a disconnect or reconnect can never write the old grant
+  back. Refreshes of one grant are serialized across processes.
 - Mail, calendar and contact pages and the sync state: 0600 files in 0700
   directories gbrain creates. See [File permissions](#file-permissions).
+- Sign-in codes and links in mail: off by default, so Gmail bodies are stored
+  as they arrive. `gbrain config set google.gmail.redact_credentials true`
+  makes every Gmail sync replace labelled one-time codes, sign-in, reset and
+  verify links that carry a token, credential-shaped strings and labelled
+  passwords with `[redacted:otp]`, `[redacted:login-link]`,
+  `[redacted:credential]` or `[redacted:password]` before the text is stored,
+  chunked or indexed, on every later sync of the thread too. A page stored
+  before you turned it on keeps its text until its thread syncs again, and
+  older page versions keep theirs. Unlabelled numbers and ordinary links are
+  left alone, so a code with no label next to it is not caught.
 - Disconnect: `gbrain google disconnect <email>` removes local tokens; revoke
   Google-side at <https://myaccount.google.com/permissions>.
 - Upgrade/transfer: `gbrain creds export` produces a passphrase-encrypted
@@ -527,7 +896,7 @@ chmod -R go-rwx "$DIR"/emails "$DIR"/calendar "$DIR"/people
 
 ```bash
 find /path/to/google/dir \( -perm -040 -o -perm -004 \) -print | head   # prints nothing
-gbrain doctor   # [OK] google_file_modes
+gbrain doctor --only google_file_modes   # [OK] google_file_modes
 ```
 
 ### Related messages

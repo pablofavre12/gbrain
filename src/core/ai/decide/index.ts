@@ -11,6 +11,7 @@
  * which owns the outcome reducer (see recordDecisionReceipts).
  * Contract: docs/architecture/decide.md.
  */
+import { splitProviderModelId } from '../../model-id.ts';
 import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../../engine.ts';
 import { loadConfigSnapshot } from '../../config-snapshot.ts';
@@ -36,6 +37,20 @@ import {
 } from './types.ts';
 
 export * from './types.ts';
+export {
+  aggregateDeciderReliability,
+  formatDeciderReliabilityText,
+  readDeciderReliability,
+  type AggregateReliabilityInput,
+  type DeciderReliabilityReport,
+  type DeciderReliabilitySummary,
+  type ModelReliability,
+  type ReliabilityCounts,
+  type ReliabilityDenominators,
+  type ReliabilityLatencyBucket,
+  type ResolvedModelStat,
+  type SlotReliability,
+} from './reliability.ts';
 
 export interface DecideContext {
   /** Needed for egress page checks, the spend ledger and the daily cap. */
@@ -132,6 +147,14 @@ function deadlineSignal(deadlineAt: number, now: () => number, caller?: AbortSig
   return { signal: ctrl.signal, done: () => { clearTimeout(t); caller?.removeEventListener('abort', onAbort); } };
 }
 
+/** Attach the settled batches' answers to a failed decision (#6519); a policy error passes through bare. */
+function withPartial(err: unknown, answers: Record<string, DecideAnswer>, models: Set<string>): unknown {
+  if (err instanceof DecideError && Object.keys(answers).length > 0) {
+    err.partial = { answers: { ...answers }, model_resolved: models.size === 1 ? [...models][0]! : null };
+  }
+  return err;
+}
+
 function asDecideError(err: unknown, signal: AbortSignal, caller?: AbortSignal): unknown {
   if (err instanceof DecideError || isAIInvocationPolicyError(err)) return err;
   if (signal.aborted) return caller?.aborted ? new DecideError('provider_error', 'decide: caller aborted') : new DecideError('timeout', 'decide: deadline exceeded');
@@ -215,21 +238,25 @@ async function runTypesafe(req: DecideRequest, ctx: DecideContext, cfg: DecideCo
         Object.assign(answers, parsed.answers);
       } catch (err) {
         if (!charged) {
-          inputTokens += batch.estimatedInputTokens;
+          // #7272: a 4xx refusal (402 billing, 401/403 auth, 400/404 model) never ran, so it costs
+          // nothing; 408 and 429 are not refusals of the request itself and 429 is charged above.
+          const refused = err instanceof DecideError && err.status !== undefined && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429;
+          const tokens = refused ? 0 : batch.estimatedInputTokens;
+          inputTokens += tokens;
           const reason = err instanceof DecideError ? err.reason : signal.aborted ? 'timeout' : 'failed';
-          spendRow(batch.estimatedInputTokens, reason === 'timeout' ? 'timeout' : reason === 'malformed_response' ? 'malformed' : 'failed');
+          spendRow(tokens, reason === 'timeout' ? 'timeout' : reason === 'malformed_response' ? 'malformed' : 'failed');
         }
         if (err instanceof RateLimitedError) throw err;
         throw asDecideError(err, signal, req.signal);
       }
     }, { concurrency: a.lane === 'hot' ? cfg.maxConcurrency : cfg.backgroundConcurrency, deadlineAt: a.deadlineAt, signal, lane: a.lane, now: a.now });
   } catch (err) {
-    throw asDecideError(err, signal, req.signal);
+    throw withPartial(asDecideError(err, signal, req.signal), answers, models);
   } finally {
     done();
     recordOnTracker(tracker, { modelId: a.provider, reservation, inputTokens, outputTokens: 0, kind: budgetKind, label: 'gateway.decide' });
   }
-  if (models.size > 1) throw new DecideError('mixed_model', `decide: batches answered by ${models.size} different models`);
+  if (models.size > 1) throw withPartial(new DecideError('mixed_model', `decide: batches answered by ${models.size} different models`), answers, models);
   const modelResolved = [...models][0] ?? modelId;
   return {
     decision_id: randomUUID(), provider: a.provider, model_alias: modelId, model_resolved: modelResolved, answers, refused: {},
@@ -250,7 +277,7 @@ async function runLlm(req: DecideRequest, cfg: DecideConfig, a: RunArgs): Promis
   let outputTokens = 0;
   let baseUrl: string | undefined;
   try {
-    const recipe = getRecipe(model.split(':')[0]!);
+    const recipe = getRecipe(splitProviderModelId(model).provider?.toLowerCase() ?? '');
     baseUrl = recipe ? requireConfig().base_urls?.[recipe.id] ?? recipe.base_url_default : undefined;
   } catch { /* identity falls back to the requested id */ }
   try {
@@ -269,11 +296,11 @@ async function runLlm(req: DecideRequest, cfg: DecideConfig, a: RunArgs): Promis
       Object.assign(answers, parseLlmReply(reply.text, questions));
     }, { concurrency: a.lane === 'hot' ? cfg.maxConcurrency : cfg.backgroundConcurrency, deadlineAt: a.deadlineAt, signal, lane: a.lane, now: a.now });
   } catch (err) {
-    throw asDecideError(err, signal, req.signal);
+    throw withPartial(asDecideError(err, signal, req.signal), answers, models);
   } finally {
     done();
   }
-  if (models.size > 1) throw new DecideError('mixed_model', 'decide: batches answered by different models');
+  if (models.size > 1) throw withPartial(new DecideError('mixed_model', 'decide: batches answered by different models'), answers, models);
   return {
     decision_id: randomUUID(), provider: a.provider, model_alias: model, model_resolved: [...models][0] ?? model, answers, refused: {},
     usage: { input_tokens: inputTokens, output_tokens: outputTokens }, cost_usd: 0, latency_ms: 0, batches: plan.length, lane: a.lane,

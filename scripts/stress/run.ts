@@ -352,7 +352,7 @@ const OWNING_WORKFLOWS = ['heavy-tests.yml', 'native-locks.yml', 'macos-validati
 /** Credentialed URLs of external services (a live Supabase Supavisor pooler) that no CI job provides: a secret by another name. */
 const EXTERNAL_SERVICE_URLS = ['GBRAIN_SUPAVISOR_URL'];
 
-function skipReason(file: string): string | null {
+export function skipReason(file: string): string | null {
   const text = readFileSync(join(ROOT, file), 'utf8');
   if (/process\.platform/.test(text)) return `every test skipped on ${process.platform}: platform-only tests, run by their owning native lane; not stressed`;
   const keys = [...new Set([...text.matchAll(/process\.env\.([A-Z0-9_]*(?:API_KEY|TOKEN|SECRET))/g)].map(m => m[1]!))];
@@ -361,11 +361,47 @@ function skipReason(file: string): string | null {
   if (external.length) return `every test skipped without ${external.join(', ')} (a credentialed external service no CI job holds); not stressed`;
   const owner = OWNING_WORKFLOWS.find(w => { const p = join(ROOT, '.github/workflows', w); return existsSync(p) && readFileSync(p, 'utf8').includes(file); });
   if (owner) return `every test skipped here: its prerequisite (agent binary or native target) comes from its owning job in .github/workflows/${owner}; not stressed`;
+  const lane = receiptLaneReason(file, text);
+  if (lane) return lane;
   if (/process\.env\.GBRAIN_PGBOUNCER_URL/.test(text) && !process.env.GBRAIN_PGBOUNCER_URL) {
-    const pooled = readdirSync(join(ROOT, '.github/workflows')).find(w => { const body = readFileSync(join(ROOT, '.github/workflows', w), 'utf8'); return body.includes(file) && body.includes('GBRAIN_CI_REQUIRE_PGBOUNCER'); });
-    if (pooled) return `every test skipped without the PgBouncer fixture (GBRAIN_PGBOUNCER_URL); its owning pooled job in .github/workflows/${pooled} requires it; not stressed`;
+    const workflow = readdirSync(join(ROOT, '.github/workflows')).map(w => `.github/workflows/${w}`).find(p => requiresPooler(file, p, workflowJobs));
+    if (workflow) return `every test skipped without the PgBouncer fixture (GBRAIN_PGBOUNCER_URL); its owning pooled job in ${workflow} requires it; not stressed`;
+    const scripts = existsSync(join(ROOT, 'scripts')) ? readdirSync(join(ROOT, 'scripts')).filter(s => s.endsWith('.sh')).map(s => `scripts/${s}`) : [];
+    const script = scripts.find(p => requiresPooler(file, p, scriptStatements));
+    if (script) return `every test skipped without the PgBouncer fixture (GBRAIN_PGBOUNCER_URL); its owning pooled runner ${script} requires it; not stressed`;
   }
   return null;
+}
+
+/** The strictest skip reason: the file's owning job requires its prerequisite (GBRAIN_TEST_REQUIRE_*), runs it through
+ *  run-with-receipt.sh and fails that lane on zero executed tests. Only this reason excuses a database arm that never connected. */
+function receiptLaneReason(file: string, text = readFileSync(join(ROOT, file), 'utf8')): string | null {
+  const required = [...new Set([...text.matchAll(/process\.env\.(GBRAIN_TEST_REQUIRE_[A-Z0-9_]+)/g)].map(m => m[1]!))];
+  const claims = (job: string) => {
+    const lines = job.split('\n').filter(l => !l.trim().startsWith('#'));
+    const stepsAt = lines.findIndex(l => l.trim() === 'steps:');
+    if (stepsAt < 0) return false;
+    const steps = lines.slice(stepsAt + 1).reduce<string[][]>((acc, l) => { if (/^\s*- /.test(l)) acc.push([]); acc.at(-1)?.push(l); return acc; }, []);
+    const step = steps.find(s => s.some(l => l.includes('scripts/run-with-receipt.sh') && l.includes(file)));
+    if (!step) return false;
+    const runLine = step.find(l => l.includes('scripts/run-with-receipt.sh') && l.includes(file))!;
+    const lane = runLine.slice(runLine.indexOf('scripts/run-with-receipt.sh') + 'scripts/run-with-receipt.sh'.length).trim().split(/\s+/)[0];
+    const scope = [...lines.slice(0, stepsAt), ...step];
+    const setsAll = required.every(v => scope.some(l => l.trim().startsWith(v + ':') && /^['"]?1['"]?$/.test(l.trim().slice(v.length + 1).trim())));
+    return !!lane && setsAll && lines.some(l => l.includes('scripts/require-executed-tests.ts') && l.trim().split(/\s+/).includes(lane));
+  };
+  const requiring = required.length ? readdirSync(join(ROOT, '.github/workflows')).find(w => workflowJobs(readFileSync(join(ROOT, '.github/workflows', w), 'utf8').split('\n')).some(claims)) : undefined;
+  return requiring ? `every test skipped here: its owning job in .github/workflows/${requiring} supplies the prerequisite, runs it through run-with-receipt.sh with ${required.join(', ')} set, and fails that lane on zero executed tests; not stressed` : null;
+}
+
+/** A workflow's jobs (each top-level key under `jobs:`, env included), so the pooler requirement must be on the job that runs the file. */
+const workflowJobs = (lines: string[]) => lines.reduce<string[][]>((jobs, line) => { if (/^ {2}[\w-]+:/.test(line)) jobs.push([]); jobs.at(-1)?.push(line); return jobs; }, [[]]).map(job => job.join('\n'));
+/** Every two-line neighbourhood of a script, so the pooler requirement must sit beside the file's own test (as at scripts/run-e2e.sh:536-537). */
+const scriptStatements = (lines: string[]) => lines.map((_, i) => lines.slice(Math.max(0, i - 2), i + 3).join('\n'));
+
+function requiresPooler(file: string, path: string, blocks: (lines: string[]) => string[]): boolean {
+  const body = readFileSync(join(ROOT, path), 'utf8');
+  return body.includes(file) && blocks(body.split('\n')).some(block => block.includes(file) && block.includes('GBRAIN_CI_REQUIRE_PGBOUNCER'));
 }
 
 async function stressFile(ctx: RunContext, file: string, profile: Profile, first: number, count: number): Promise<FileResult> {
@@ -380,17 +416,19 @@ async function stressFile(ctx: RunContext, file: string, profile: Profile, first
   for (let index = first; index < first + count; index++) {
     const seed = seedBase + index - 1;
     const it = await runIteration(ctx, file, profile, index, seed, database);
-    if (!it.failures.length && database && it.databaseActivity === 0) {
+    // A file whose every test skips for a known reason is not stressed. On a database arm that never connected, only recorded
+    // skips plus a receipt-checked owning lane (the Rust addon its lane builds, say) explain it; anything else stays a failure.
+    const unconnected = database && it.databaseActivity === 0;
+    const allSkipped = !it.failures.length && index === first && it.executed === 0;
+    const reason = !allSkipped ? null : unconnected ? (it.skipped > 0 ? receiptLaneReason(file) : null) : skipReason(file);
+    if (reason) { result.status = 'not-stressed'; result.reason = reason; result.iterations.push(it); log(`  - ${file} ${reason}`); return result; }
+    if (!it.failures.length && unconnected) {
       it.failures.push({ test: '(file-level)', message: 'the PostgreSQL arm never connected: its fresh database served no transaction', signature: 'postgres arm executed no tests' });
     }
     if (!it.failures.length) {
       const ids = executedIdentities(it.receipt);
       if (index === first) {
-        if (it.executed === 0) {
-          const reason = skipReason(file);
-          if (reason) { result.status = 'not-stressed'; result.reason = reason; result.iterations.push(it); log(`  - ${file} ${reason}`); return result; }
-          it.failures.push({ test: '(file-level)', message: 'zero tests executed', signature: 'zero tests executed' });
-        }
+        if (it.executed === 0) it.failures.push({ test: '(file-level)', message: 'zero tests executed', signature: 'zero tests executed' });
         expected = ids;
       } else if (expected) {
         const seen = new Set(ids);

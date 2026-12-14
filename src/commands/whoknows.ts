@@ -8,7 +8,7 @@ import type { PageReadPolicy } from '../core/types.ts';
  *
  * Ranking spec (locked by ENG-D1):
  *
- *   score(page) = expertise × max(0.1, recency_decay) × (0.5 + 0.5 × salience)
+ *   score(page) = expertise × max(0.1, recency_decay) × (1 + 0.15 × salience)
  *
  *   where:
  *     expertise     = log(1 + chunk_match_count)
@@ -22,7 +22,8 @@ import type { PageReadPolicy } from '../core/types.ts';
  *                       // ~6 month half-life; floored at 0.1 so cold-start
  *                       // people stay visible (multiplicative-zero defense).
  *     salience      = pages.salience_score (already 0..1)
- *                       // linear; centered at 0.5 so missing-salience = neutral.
+ *                       // additive lift (1.0 at salience 0 / missing, up to 1.15 at 1.0)
+ *                       // so salience-0 entities are never halved or beaten by missing salience.
  *
  * The query path is hybrid search (keyword + vector + RRF + source-boost)
  * filtered at SQL level to person/company pages via the new SearchOpts.types
@@ -37,11 +38,13 @@ import type { PageReadPolicy } from '../core/types.ts';
  */
 
 import type { BrainEngine } from '../core/engine.ts';
-import type { PageType, SearchResult } from '../core/types.ts';
+import type { HybridSearchMeta, PageType, SearchResult } from '../core/types.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
 import { INTERNAL_BREADTH_SEARCH_OPTS } from '../core/search/internal-breadth.ts';
-import { loadConfig, isThinClient } from '../core/config.ts';
+import { loadConfig, loadConfigWithEngine, isThinClient, MERGED_CONFIG_BY_ENGINE, type GBrainConfig } from '../core/config.ts';
+import type { OperationContext } from '../core/ops/contract.ts';
 import { callRemoteTool, unpackToolResult } from '../core/mcp-client.ts';
+import { rethrowCapabilityRefusal } from '../core/engine-capability-refusal.ts';
 
 export interface WhoknowsOpts extends PageReadPolicy {
   topic: string;
@@ -60,6 +63,8 @@ export interface WhoknowsOpts extends PageReadPolicy {
    * falls back to DEFAULT_TYPES (person/company).
    */
   types?: PageType[];
+  /** GBRA-200: the inner search's meta, so the op can stamp a degraded (keyword-only, cut) ranking. */
+  onMeta?: (meta: HybridSearchMeta) => void;
   /**
    * v0.34.1 (#861, D3 — P0 leak seal): scope expert candidates to a
    * single source. The op-handler at operations.ts:find_experts threads
@@ -100,7 +105,18 @@ const DEFAULT_TYPES: PageType[] = ['person', 'company'];
 const DEFAULT_LIMIT = 5;
 const RECENCY_HALF_LIFE_DAYS = 180; // 6 months
 const RECENCY_FLOOR = 0.1;
-const SALIENCE_CENTER = 0.5; // missing salience = neutral
+const SALIENCE_NEUTRAL = 0; // missing/NaN salience gets no lift (factor 1.0), matching salience 0
+const SALIENCE_LIFT_WEIGHT = 0.15; // up to +15% lift; never discounts salience-0 matches
+
+export interface CandidateInput {
+  slug: string;
+  source_id: string;
+  title: string;
+  type: PageType;
+  raw_match: number;
+  days_since_effective: number | null;
+  salience_raw: number | null;
+}
 
 /**
  * Pure ranking function. Exported for tests; the CLI/MCP path calls
@@ -111,15 +127,7 @@ const SALIENCE_CENTER = 0.5; // missing salience = neutral
  * and full factor breakdown for --explain.
  */
 export function rankCandidates(
-  candidates: Array<{
-    slug: string;
-    source_id: string;
-    title: string;
-    type: PageType;
-    raw_match: number;
-    days_since_effective: number | null;
-    salience_raw: number | null;
-  }>,
+  candidates: CandidateInput[],
   limit: number = DEFAULT_LIMIT,
 ): WhoknowsResult[] {
   const ranked = candidates.map((c) => {
@@ -140,11 +148,11 @@ export function rankCandidates(
     }
     const recency_factor = Math.max(RECENCY_FLOOR, recency_decay);
 
-    // salience: linear, centered at 0.5. NaN / out-of-range → 0.5 neutral.
-    let salience = c.salience_raw == null ? SALIENCE_CENTER : c.salience_raw;
-    if (!Number.isFinite(salience)) salience = SALIENCE_CENTER;
+    // salience: additive lift [1.0, 1.15]. Missing/NaN → 0 (factor 1.0, no penalty and no free lift over salience 0).
+    let salience = c.salience_raw == null ? SALIENCE_NEUTRAL : c.salience_raw;
+    if (!Number.isFinite(salience)) salience = SALIENCE_NEUTRAL;
     salience = Math.min(1, Math.max(0, salience));
-    const salience_factor = 0.5 + 0.5 * salience;
+    const salience_factor = 1 + SALIENCE_LIFT_WEIGHT * salience;
 
     const score = expertise * recency_factor * salience_factor;
 
@@ -203,6 +211,7 @@ export async function findExperts(
     excludePrivate: opts.excludePrivate,
     requireSafeChunks: opts.requireSafeChunks,
     takesHoldersAllowList: opts.takesHoldersAllowList,
+    onMeta: opts.onMeta,
   });
 
   if (results.length === 0) return [];
@@ -224,7 +233,10 @@ export async function findExperts(
     slug: c.slug,
     source_id: c.source_id ?? 'default',
   }));
-  const salienceMap = await engine.getSalienceScores(refs, opts).catch(() => new Map<string, number>());
+  const salienceMap = await engine.getSalienceScores(refs, opts).catch((e: unknown) => {
+    rethrowCapabilityRefusal(e);
+    return new Map<string, number>();
+  });
   // Admission must happen AFTER optional work: that work can race a source or
   // visibility edit. This read is required for trusted local callers too.
   const dateMap = await engine.getEffectiveDates(refs, opts);
@@ -342,19 +354,12 @@ export async function runWhoknows(
     }, { timeoutMs: 30_000 });
     results = unpackToolResult<WhoknowsResult[]>(raw);
   } else {
-    // v0.40.6.0 T1.5 wiring (D4): consult the active pack for expert
-    // types. Pack-load failure → empty filter (NOT hardcoded defaults
-    // per the silent-violation bug class Finding 1.3 closed). Local
-    // CLI: ctx.remote=false so the trust gate accepts the resolution.
-    const { loadActivePackBestEffort, expertTypesFromPack } = await import('../core/schema-pack/index.ts');
-    const fakeCtx = { engine, config: {}, logger: console, dryRun: false, remote: false, sourceId: undefined } as unknown as import('../core/operations.ts').OperationContext;
-    const pack = await loadActivePackBestEffort(fakeCtx);
-    const types = pack ? (expertTypesFromPack(pack.manifest) as PageType[]) : [];
+    const localOpts = await resolveLocalExpertOpts(engine, { rethrowPackRefusal: true });
     results = await findExperts(engine, {
       topic: parsed.topic,
       limit: parsed.limit,
       explain: parsed.explain,
-      types,
+      ...localOpts,
     });
   }
 
@@ -387,6 +392,38 @@ export async function runWhoknows(
       );
     }
   });
+}
+
+/**
+ * Resolve real merged config, active-pack expert types, and read-policy source
+ * scope for trusted local CLI/eval callers so they match MCP `find_experts` (#10462).
+ */
+export async function resolveLocalExpertOpts(
+  engine: BrainEngine,
+  opts: { rethrowPackRefusal?: boolean } = {},
+): Promise<Omit<WhoknowsOpts, 'topic' | 'limit' | 'explain' | 'onMeta'>> {
+  const [{ resolveSourceWithTier }, { readPolicyOpts }, { loadActivePackBestEffort, expertTypesFromPack }] = await Promise.all([
+    import('../core/source-resolver.ts'),
+    import('../core/ops/context.ts'),
+    import('../core/schema-pack/index.ts'),
+  ]);
+  const baseCfg = loadConfig() ?? ({ engine: engine.kind } as GBrainConfig);
+  const config = MERGED_CONFIG_BY_ENGINE.get(engine)
+    ?? (await loadConfigWithEngine(engine, baseCfg).catch(() => baseCfg))
+    ?? baseCfg;
+  const resolved = await resolveSourceWithTier(engine, null);
+  const ctx: OperationContext = {
+    engine,
+    config,
+    logger: console,
+    dryRun: false,
+    remote: false,
+    sourceId: resolved.source_id,
+  };
+  const pack = await loadActivePackBestEffort(ctx, opts.rethrowPackRefusal ? { rethrowRefusal: true } : undefined);
+  const types = pack ? (expertTypesFromPack(pack.manifest) as PageType[]) : [];
+  const scope = await readPolicyOpts(ctx);
+  return { types, ...scope };
 }
 
 function pad(s: string, n: number): string {

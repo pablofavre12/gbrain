@@ -1,5 +1,6 @@
 /** Canonical writes + normal extraction, including globally resolved references. */
 import { expect } from 'bun:test';
+import { LATEST_UPSTREAM_SCHEMA_VERSION } from '../../src/core/schema-migrations/latest.generated.ts';
 import { randomUUID } from 'node:crypto';
 import { managedBrain } from './managed-brain.ts';
 import { submitPageMutation } from '../../src/core/persistence/page-mutations.ts';
@@ -99,7 +100,7 @@ export async function wantedAclLifecycle(databaseUrl?: string) {
     await extract();
     expect((await read()).total).toBe(3);
     expect(await engine.countStalePagesForExtraction({ versionTs: LINK_EXTRACTOR_VERSION_TS })).toBe(0);
-    expect(await engine.getConfig('schema.upstream_version')).toBe('245');
+    expect(await engine.getConfig('schema.upstream_version')).toBe(String(LATEST_UPSTREAM_SCHEMA_VERSION));
   }, { databaseUrl });
 }
 

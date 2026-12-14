@@ -66,8 +66,17 @@ export interface Hit { rule: Rule; file: string; line: number; text: string }
  * belongs here; it goes through interaction.ts (readLine / promptYesNo).
  */
 export const INTERACTIVE_IO_ALLOW: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  'src/commands/hook-policy.ts': {
+    'process.stdin.on': 'harness policy hook payload: bounded stream read under the hook deadline (a hook never blocks the agent)',
+  },
   'src/commands/hook.ts': {
     'process.stdin.on': 'harness hook payload: bounded, fail-open stream read with its own hard timeout (a hook never blocks the agent)',
+  },
+  'src/commands/relay-v2-worker.ts': {
+    'process.stdin.on': 'Claude Code PreToolUse/Elicitation hook-bridge payload: bounded, fail-closed stream read under the hook deadline',
+  },
+  'src/shadow/child.ts': {
+    createInterface: 'stdin IS the data: the shadow supervisor pipes mirrored reads to its child line by line until EOF',
   },
   'src/commands/watch.ts': {
     createInterface: 'stdin IS the data: transcript turns streamed line by line until EOF or SIGINT',
@@ -260,17 +269,37 @@ function literalProp(obj: ts.ObjectLiteralExpression, name: string): string | un
 /** Read-only invocations a verify step may always name (doctor --only is the canonical one). */
 const STATIC_READ_ONLY = new Set(['doctor', 'errors', 'status', 'get', 'search', 'query', 'list', 'write-request', 'write-requests', 'whoami', 'stats']);
 /** Read-only subcommands of otherwise-mutating commands. */
-const READ_ONLY_SUBCOMMANDS = new Set(['config get', 'sources list', 'sources status', 'files list', 'jobs get', 'jobs stats', 'jobs list', 'auth list', 'auth clients', 'backup status', 'engine status',
+const READ_ONLY_SUBCOMMANDS = new Set(['config get', 'sources list', 'sources status', 'files list', 'jobs get', 'jobs stats', 'jobs list', 'auth list', 'auth clients', 'backup status', 'backup verify-store', 'engine status',
   // Engine graduation: --status and --plan are zero-mutation (pre-connect; no schema migration, no target DDL).
   'migrate --status', 'migrate --plan',
   // Reads the pack resolution only; never connects without a configured brain (#6090).
   'schema active',
   // #6317: trusted-local writer administration reads (owners, running claims, consumers, movement); `sources writer claim|transfer|deactivate` stay mutating.
   'sources writer status', 'sources writer movement',
+  // #8662: the commit-push dry run resolves the checkout, branch and lock and prints them; it stages and commits nothing.
+  'git commit-push --dry-run',
   // #6650: the terminal-failure drill-down and the sync operator status only read receipts and cursors.
   'sources writer failures', 'sync status',
+  // GBRA-218: the member listing only reads the members table (the verify step of access_member_* refusals).
+  'access member list',
+  // GST-363: the serves view only reads members and config (the verify step of setup_serves_several); `access serves several` stays mutating.
+  'access serves --json',
+  // GBRA-218 A2: folder-rule status and listing only read the policy tables and the committed file.
+  'access rule status', 'access rule list',
+  // GBRA-130 A-25: `--failed` lists held propose_takes pages from the failure ledger; it never extracts or writes.
+  'takes propose --failed',
   // #6466: `--list` returns before the orchestration lock and never runs an orchestrator or writes the ledger.
-  'apply-migrations --list']);
+  'apply-migrations --list',
+  // #6661: [X12] --status takes no lock, makes no home dir and writes no receipt; it probes the serve over HTTP.
+  'bootstrap harness --status',
+  // #6803: the stale-extraction preview returns before any write and reports the terminal counts (actionable, mention_due).
+  'extract --stale --dry-run',
+  // #7179: per-page search state; reads page, chunk, budget and hold rows plus Git objects, writes nothing.
+  'pages status',
+  // G1/G7a: the git-gap census reads pages and Git objects in read-only transactions and writes nothing.
+  'sources git-gap',
+  // Agent Relay v2 read-only session inspection commands (GST-6032).
+  'relay session status', 'relay session list', 'relay session tail']);
 
 function tsFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];

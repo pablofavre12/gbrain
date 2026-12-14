@@ -17,12 +17,12 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { BrainEngine } from '../engine.ts';
 import type { EngineConfig } from '../types.ts';
 import { configDir, loadConfigFileOnly, saveConfig, type GBrainConfig } from '../config.ts';
+import { noBrainError } from '../engine-connect.ts';
 import { liveServeOwner } from '../exclusive-fix.ts';
 import { opError, type OperationError } from '../ops/contract.ts';
 import { acquireKernelLockOnly, inspectLockHolder, PgliteBusyError, peekLock, releaseLock, type LockHandle } from '../pglite-lock.ts';
@@ -169,7 +169,7 @@ export function defaultGraduationDeps(): GraduationDeps {
       }
     },
     hostId: () => localHostId(),
-    mountsPath: () => process.env.GBRAIN_MOUNTS_PATH || join(homedir(), '.gbrain', 'mounts.json'),
+    mountsPath: () => process.env.GBRAIN_MOUNTS_PATH || join(configDir(), 'mounts.json'),
   };
 }
 
@@ -398,10 +398,7 @@ interface PlanInputs {
 
 function sourceConfig(opts: RunOptions): GBrainConfig {
   const config = opts.config ?? loadConfigFileOnly();
-  if (!config) {
-    throw opError('no_brain', 'No brain is configured on this machine.', 'Run `gbrain init --pglite --no-embedding` first.',
-      { fix: { argv: ['gbrain', 'init', '--pglite', '--no-embedding'], consent: [], actor: 'agent', requires_exclusive: false, why: 'Creates a local PGLite brain.' } });
-  }
+  if (!config) throw noBrainError();
   return config;
 }
 
@@ -656,7 +653,7 @@ async function quiesceFresh(run: Run, input: PlanInputs, expect: string): Promis
   run.m.source = plan.source;
   run.m.triggerBypass = plan.triggerBypass!;
   const [pending] = await run.source!.executeRaw<{ request_id: string | null }>(
-    `SELECT request_id::text AS request_id FROM persistence_requests WHERE state IN ('queued','running','recovering') ORDER BY sequence LIMIT 1`).catch(() => [{ request_id: null }]);
+    `SELECT request_id::text AS request_id FROM persistence_requests WHERE state IN ('queued','deferred','running','recovering') ORDER BY sequence LIMIT 1`).catch(() => [{ request_id: null }]);
   run.m.replayRequestId = pending?.request_id ?? null;
   save(run);
 }
@@ -859,6 +856,8 @@ async function stepCopy(run: Run): Promise<void> {
     await run.deps.reenableTriggers(run.main!, disabled, { runId: run.m.runId });
     run.m.tables = run.m.tables.map(t => ({ ...t, disabledTriggers: false }));
   }
+  // GST-3032: copied owner_only_marks rows carry no held flag (a catalog comment); set it before verify reads the target.
+  await run.main!.ownerOnlyMarkTriggers({ ensure: true });
   run.m.timings = { ...run.m.timings, copy_ms: (run.m.timings.copy_ms ?? 0) + Date.now() - started };
   save(run);
   await boundary(run, 'copied');
@@ -921,23 +920,43 @@ async function stepCutover(run: Run): Promise<void> {
   await tombstoneUnderLock(run);
 }
 
-async function tombstoneUnderLock(run: Run): Promise<void> {
+function writeRunTombstone(run: Run): void {
   const movedTo = graduatedPath(run.dataDir, run.m.runId);
   const existing = readTombstone(run.dataDir);
-  if (!(existing && existing.runId === run.m.runId)) {
-    try {
-      writeTombstone(run.dataDir, {
-        kind: 'gbrain-engine-graduated', runId: run.m.runId, brainId: run.m.source.brainId, movedTo, target: run.m.target,
-        targetDisplayUrl: run.m.routes.main, graduatedAt: new Date().toISOString(),
-        fixArgv: ['gbrain', 'config', 'set', 'database_url', '<GBRAIN_TARGET_URL>'],
-      });
-    } catch (error) {
-      if (error instanceof TombstonePathOccupiedError) throw splitBrainFor(inspectGraduationPath(run.dataDir));
-      throw error;
-    }
+  if (existing && existing.runId === run.m.runId) return;
+  try {
+    writeTombstone(run.dataDir, {
+      kind: 'gbrain-engine-graduated', runId: run.m.runId, brainId: run.m.source.brainId, movedTo, target: run.m.target,
+      targetDisplayUrl: run.m.routes.main, graduatedAt: run.m.graduatedAt ?? new Date().toISOString(),
+      fixArgv: ['gbrain', 'config', 'set', 'database_url', '<GBRAIN_TARGET_URL>'],
+    });
+  } catch (error) {
+    if (error instanceof TombstonePathOccupiedError) throw splitBrainFor(inspectGraduationPath(run.dataDir));
+    throw error;
   }
+}
+
+async function tombstoneUnderLock(run: Run): Promise<void> {
+  writeRunTombstone(run);
   advance(run, 'tombstoned', { graduatedAt: run.m.graduatedAt ?? new Date().toISOString() });
   await boundary(run, 'tombstoned');
+}
+
+async function ensureGraduatedTombstone(run: Run): Promise<void> {
+  const movedTo = graduatedPath(run.dataDir, run.m.runId);
+  if (!existsSync(movedTo)) return;
+  if (readTombstone(run.dataDir)?.runId === run.m.runId) return;
+  await openTargets(run);
+  const row = await readGraduationRow(run.main!);
+  if (row?.role !== 'target' || row.run_id !== run.m.runId || row.state !== 'authoritative') {
+    throw opError('graduation_interrupted',
+      `Graduation run ${run.m.runId} is missing its tombstone at ${run.dataDir}, and the target database is not authoritative for this run (${row?.state ?? 'missing'}).`,
+      'Run `gbrain migrate --status --json` to inspect both sides before deciding whether to roll back or re-run.',
+      { why: 'A tombstone is written only once the target database confirms authoritative ownership of this graduation run.',
+        fix: { argv: STATUS_ARGV, consent: [], actor: 'agent', requires_exclusive: false, why: 'Inspects the manifest, source path, and target state.' } });
+  }
+  await takeKernelLock(run);
+  writeRunTombstone(run);
 }
 
 /** Step 7b: one target transaction grants authority (persistence enabled as on the source) and drops the fence. */
@@ -1137,7 +1156,11 @@ export async function resumeGraduation(opts: RunOptions = {}): Promise<Graduatio
   try {
     await reconcileRun(run);
     // Reconciliation finishes an interrupted rollback (rolled_back) or returns the target to authority (graduated).
-    if (run.m.state === 'graduated' || run.m.state === 'rolled_back') return await receiptOf(run);
+    if (run.m.state === 'graduated') {
+      await ensureGraduatedTombstone(run);
+      return { ...(await receiptOf(run)), alreadyGraduated: true };
+    }
+    if (run.m.state === 'rolled_back') return { ...(await receiptOf(run)), state: 'rolled_back' };
     if (run.m.state === 'abandoned') {
       throw opError('not_found', `Graduation run ${run.m.runId} was abandoned; there is nothing to resume.`,
         'Start a new move from the plan (fix); the PGLite brain is authoritative.',
@@ -1426,7 +1449,8 @@ export async function graduationStatus(opts: Pick<GraduationInternals, 'manifest
     targetDisplayUrl: m.routes.main, retainedPath: graduatedPath(m.source.dataDir, m.runId),
   } : null;
   const to = m.invokedAs ?? 'postgres';
-  const nextArgv = TERMINAL_STATES.has(m.state) ? null
+  const missingTombstone = m.state === 'graduated' && path?.state === 'interrupted' && !path.tombstone && Boolean(path.movedTo) && ours?.state === 'authoritative';
+  const nextArgv = (TERMINAL_STATES.has(m.state) && !missingTombstone) ? null
     : path?.state === 'split_brain' ? resumeArgv(['--yes'])
       : liveRun ? STATUS_ARGV
         : STATE_RANK[m.state] >= STATE_RANK.rollback_fenced ? ['gbrain', 'migrate', '--rollback-to-source'] : resumeArgv();

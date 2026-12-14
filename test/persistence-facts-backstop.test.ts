@@ -16,6 +16,7 @@ import type { WriteRequest } from '../src/core/persistence/model.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { LATEST_SCHEMA_VERSION } from '../src/core/schema-migrations/latest.generated.ts';
 
 let engine: PGLiteEngine;
 const config = { engine: 'pglite' as const, embedding_disabled: true };
@@ -25,7 +26,7 @@ afterAll(async () => { await engine.disconnect(); });
 
 async function fixture(run: () => Promise<void>) {
   const home = mkdtempSync(join(tmpdir(), 'gbrain-facts-effect-'));
-  try { await withEnv({ GBRAIN_HOME: home }, async () => { await resetPgliteState(engine); await engine.setConfig('version', '156'); await registerLocalWriter(engine, 'cli'); await run(); }); }
+  try { await withEnv({ GBRAIN_HOME: home }, async () => { await resetPgliteState(engine); await engine.setConfig('version', String(LATEST_SCHEMA_VERSION)); await registerLocalWriter(engine, 'cli'); await run(); }); }
   finally { rmSync(home, { force: true, recursive: true }); }
 }
 async function prepare(overrides: Partial<OperationContext> = {}, params: Record<string, unknown> = {}) {
@@ -233,6 +234,20 @@ test('#6071: an extraction that did not complete does not count as extracted', (
   await finishExtractions();
   await engine.executeRaw("UPDATE minion_jobs SET status = 'failed' WHERE name = 'facts-absorb'");
   expect(await rewrite(retitled('Renamed after a failed extraction'))).toEqual({ status: { queued: true }, effectQueued: true });
+}));
+
+test.each(['superseded', 'page_missing', 'extraction_disabled'])('#9248: a completed facts-absorb job whose result is skipped %s does not count as extracted', (reason) => fixture(async () => {
+  await publish();
+  await finishExtractions();
+  await engine.executeRaw("UPDATE minion_jobs SET result = jsonb_build_object('skipped', $1::text) WHERE name = 'facts-absorb'", [reason]);
+  expect(await rewrite(retitled('Renamed after a skipped extraction'))).toEqual({ status: { queued: true }, effectQueued: true });
+}));
+
+test('#9248 control: a completed facts-absorb job with an extraction result still counts as extracted', () => fixture(async () => {
+  await publish();
+  await finishExtractions();
+  await engine.executeRaw(`UPDATE minion_jobs SET result = '{"mode":"inline","inserted":2,"duplicate":0,"superseded":0,"fact_ids":[1,2]}'::jsonb WHERE name = 'facts-absorb'`);
+  expect(await rewrite(retitled('Renamed after a real extraction'))).toEqual({ status: { skipped: 'body_unchanged' }, effectQueued: false });
 }));
 
 test('a slug-bound writer\'s backstop refusal says the page was written and who widens the grant', async () => {

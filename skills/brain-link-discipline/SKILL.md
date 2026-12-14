@@ -20,7 +20,6 @@ triggers:
   - "link the page in the same message"
 mutating: true
 writes_pages: false
-upstream: brain-link-on-commit@fc834ee + brain-link-report@fc834ee
 # brain_first: exempt — this skill governs outbound-message link formatting
 # and performs no entity/fact lookups. Its only network call is an HTTP
 # existence check against the user's own hosted git remote (link
@@ -75,8 +74,7 @@ The two output surfaces take OPPOSITE link forms:
 page.** Absolute URLs in a page body are for genuinely external targets
 only. Frontmatter `related:` / `people:` keys stay bare relative paths
 (machine-parsed, not rendered prose). After a link-heavy write,
-`gbrain check-backlinks check` audits the graph and `gbrain sync --no-pull`
-makes the pages searchable.
+`gbrain check-backlinks check` audits the graph; when autopilot is live verify with `gbrain get <slug>` or `gbrain sync trigger --source <id>`, otherwise `gbrain sync --source <id> --no-pull` makes the pages searchable.
 
 ## Deriving the path mechanically
 
@@ -206,8 +204,7 @@ This skill guarantees:
 - In-page cross-references stay relative, preserving the links/backlinks
   graph.
 - Routing matches the canonical triggers in the frontmatter.
-- Privacy contract preserved: no real names, no fork-specific filesystem
-  path literals, no upstream-fork references.
+- Examples use placeholder names and paths.
 
 ## Output Format
 

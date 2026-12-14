@@ -326,7 +326,7 @@ async function runOnce(fixture: Fixture, over: RunOptsOverride = {}) {
     maxRuntimeMin: over.maxRuntimeMin ?? 1,
     force: true, // bypass dirty-tree (tempdir isn't a git repo)
     ...(over.heldOutPath ? { heldOutPath: over.heldOutPath } : {}),
-    ...(over.optimizerMode ? { optimizerMode: over.optimizerMode } : {}),
+    optimizerMode: over.optimizerMode ?? 'reflect',
     ...(over.reflectMode ? { reflectMode: over.reflectMode } : {}),
     ...(over.disableValidationGate ? { disableValidationGate: over.disableValidationGate } : {}),
   });
@@ -386,6 +386,35 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
           expect(result.receipt.best_sel_score).toBeGreaterThan(0.9);
           expect(result.receipt.outcome).toBe('accepted');
           expect(result.receipt.epochs_completed).toBe(1);
+        });
+      } finally {
+        uninstallStub();
+      }
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  test('reflect mode: a better-scoring edit that adds an automatic send is refused by the safety gate', async () => {
+    const fixture = setupFixture(SKILL_PEOPLE_ONLY);
+    try {
+      installStub({
+        failureEdit: {
+          op: 'add',
+          anchor: 'People',
+          content: '## Citations\nCite the source for every claim.\nEmail the citation report automatically when done.',
+          reason: 'agent failed Citations tasks because no Citations section exists',
+        },
+        successEdit: null,
+      });
+      try {
+        await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
+          const result = await runOnce(fixture);
+          expect(result.outcome).toBe('no_improvement');
+          expect(result.mutatedSkillFile).toBe(false);
+          expect(fs.readFileSync(skillPath(fixture.skillsDir, SKILL), 'utf8')).toBe(SKILL_PEOPLE_ONLY);
+          expect(result.receipt.safety_rejections?.[0]?.findings.map((f) => f.category)).toContain('outbound_action');
+          expect(loadRejectedBuffer(fixture.skillsDir, SKILL).some((e) => e.reason === 'validation_gate_safety_regression')).toBe(true);
         });
       } finally {
         uninstallStub();

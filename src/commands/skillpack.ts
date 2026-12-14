@@ -33,11 +33,17 @@ import { parsePrecondition, type Precondition } from '../core/skillpack/precondi
 import { resolveAbs, findGbrainOrDie, resolveWorkspace } from './skillpack/shared.ts';
 import { cmdScaffold } from './skillpack/scaffold.ts';
 import { cmdReference } from './skillpack/reference.ts';
+import { recordScaffoldBases, type ScaffoldedFile } from '../core/skillpack/safe-update.ts';
+import { applyMovedRegistryTestSeam } from '../cli/moved-registry-seam.ts';
 
 const HELP_TOP = `gbrain skillpack <subcommand> [options]
 
 Subcommands:
   list                       Print every skill bundled in openclaw.plugin.json.
+  conventions <dir>          Write the shared conventions the bundled skills
+                             link to (../conventions/) into <dir>/conventions,
+                             for a single-file binary with no skills folder.
+                             Never overwrites a file you changed.
 
   scaffold <name|source>     Copy a bundled skill OR a third-party skillpack
                              into your agent repo. Additive; refuses to
@@ -55,6 +61,11 @@ Subcommands:
                              Two-way diff, auto-apply non-conflicting hunks.
   reference --harness <h>    Diff a harness install (stub-aware; splits
                              local_edit vs upstream_drift).
+  reference <n>|--all --update-untouched
+                             Replace whole skills you never edited with
+                             gbrain's version (journaled; --dry-run previews).
+  pin <name> / unpin <name>  Keep a skill out of --update-untouched.
+  restore <id> | --list      Undo an --update-untouched run.
 
   remove --harness <h>       Remove files the harness bridge wrote (ledger-
                              owned only — never your own files).
@@ -81,6 +92,9 @@ Subcommands:
 
   check                      Health report. \`check --strict\` exits non-zero
                              on any drift (for CI gating).
+  health [<skill>]           Read-only skill health: size against budget,
+                             growth since the last diet, triggers, and
+                             commands or flags this gbrain doesn't have.
 
   search [<query>]           Search the third-party registry catalog.
   info <name>                Show full metadata for a registry entry.
@@ -107,14 +121,19 @@ Removed in v0.33 (use migrate-fence to upgrade, then \`scaffold\`):
                   skills/<slug>/ directory (the files are yours).
 `;
 
+/** Every subcommand runSkillpack dispatches; the switch below handles each one, and scripts/build-public-surface.ts reads the promised ones from here. */
+export const SKILLPACK_SUBCOMMANDS = ['list', 'conventions', 'scaffold', 'reference', 'pin', 'unpin', 'restore', 'status', 'sync', 'setup', 'migrate-fence', 'scrub-legacy-fence-rows', 'harvest', 'diff', 'check', 'health', 'search', 'info', 'registry', 'doctor', 'init', 'init-brain-pack', 'pack', 'endorse', 'remove', 'install', 'uninstall'] as const;
+
 export async function runSkillpack(args: string[]): Promise<void> {
   const sub = args[0];
   const rest = args.slice(1);
+  applyMovedRegistryTestSeam();
   if (!sub || sub === '--help' || sub === '-h') {
     console.log(HELP_TOP);
     process.exit(0);
   }
-  switch (sub) {
+  const known = sub as (typeof SKILLPACK_SUBCOMMANDS)[number];
+  switch (known) {
     case 'list':
       await cmdList(rest);
       return;
@@ -124,6 +143,17 @@ export async function runSkillpack(args: string[]): Promise<void> {
     case 'reference':
       await cmdReference(rest);
       return;
+    case 'pin':
+    case 'unpin': {
+      const { cmdPin } = await import('./skillpack/update.ts');
+      await cmdPin(rest, sub === 'pin');
+      return;
+    }
+    case 'restore': {
+      const { cmdRestore } = await import('./skillpack/update.ts');
+      await cmdRestore(rest);
+      return;
+    }
     case 'status':
       await cmdStatus(rest);
       return;
@@ -148,6 +178,16 @@ export async function runSkillpack(args: string[]): Promise<void> {
     case 'check':
       await routeCheck(rest);
       return;
+    case 'conventions': {
+      const { cmdConventions } = await import('./skillpack/conventions.ts');
+      await cmdConventions(rest);
+      return;
+    }
+    case 'health': {
+      const { cmdHealth } = await import('./skillpack/health.ts');
+      await cmdHealth(rest);
+      return;
+    }
     case 'search':
       await cmdSearch(rest);
       return;
@@ -190,10 +230,12 @@ export async function runSkillpack(args: string[]): Promise<void> {
       );
       process.exit(2);
       return;
-    default:
-      console.error(`Unknown subcommand: ${sub}\n`);
+    default: {
+      const unhandled: never = known;
+      console.error(`Unknown subcommand: ${unhandled}\n`);
       console.error(HELP_TOP);
       process.exit(2);
+    }
   }
 }
 
@@ -297,7 +339,8 @@ async function cmdStatus(args: string[]): Promise<void> {
     console.log(
       'gbrain skillpack status [--workspace PATH] [--json]\n\n' +
         'Report install currency (new / drifted / current) for every bundled\n' +
-        'skill, plus which installed skills declare machine-checkable\n' +
+        'skill, marks a skill that moved to another catalog as moved, and lists\n' +
+        'which installed skills declare machine-checkable\n' +
         'preconditions. Read-only. Verify preconditions live with `gbrain doctor`.',
     );
     process.exit(0);
@@ -328,7 +371,7 @@ async function cmdStatus(args: string[]): Promise<void> {
     }
 
     const c = currency.counts;
-    console.log(`new: ${c.new}  drifted: ${c.drifted}  current: ${c.current}  (${c.total} total)`);
+    console.log(`new: ${c.new}  drifted: ${c.drifted}  current: ${c.current}${c.moved ? `  moved: ${c.moved}` : ''}  (${c.total} total)`);
 
     const newSlugs = currency.skills.filter(s => s.status === 'new').map(s => s.slug);
     const driftedSlugs = currency.skills.filter(s => s.status === 'drifted').map(s => s.slug);
@@ -340,6 +383,11 @@ async function cmdStatus(args: string[]): Promise<void> {
     if (driftedSlugs.length) {
       console.log('\nDrifted from bundle (run `gbrain skillpack reference <slug>`):');
       for (const slug of driftedSlugs) console.log(`  ${slug}`);
+    }
+    const moved = currency.skills.filter(s => s.moved);
+    if (moved.length) {
+      console.log('\nMoved (gbrain still includes its copy for now):');
+      for (const s of moved) console.log(`  ${s.slug} (${s.status}): ${s.moved}`);
     }
     if (preconditions.length) {
       console.log('\nSkills with declared preconditions (verify with `gbrain doctor`):');
@@ -396,12 +444,15 @@ async function cmdSync(args: string[]): Promise<void> {
     // file by design, so drifted/current files are never touched — the
     // ownership model. In --dry-run nothing is written.
     const scaffolded: string[] = [];
+    const scaffoldedFiles: ScaffoldedFile[] = [];
     for (const slug of newSlugs) {
-      runScaffold({ gbrainRoot, targetWorkspace, skillSlug: slug, dryRun });
+      scaffoldedFiles.push(...runScaffold({ gbrainRoot, targetWorkspace, skillSlug: slug, dryRun }).files);
       scaffolded.push(slug);
     }
     // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- targetWorkspace is the local operator's --workspace argument or the auto-detected workspace root, the same root runScaffold just wrote under.
     const registered = dryRun ? [] : registerManifestEntries(join(targetWorkspace, 'skills'), scaffolded);
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the same operator workspace root runScaffold just wrote under.
+    if (!dryRun) await recordScaffoldBases(join(targetWorkspace, 'skills'), scaffoldedFiles);
 
     if (json) {
       console.log(JSON.stringify({ scaffolded, registered, drifted: driftedSlugs, dryRun }, null, 2));
@@ -590,8 +641,22 @@ async function cmdSearch(args: string[]): Promise<void> {
     }
   }
 
-  const { loadRegistry, searchPacks } = await import('../core/skillpack/registry-client.ts');
-  const loaded = await loadRegistry({ url: urlOverride, refresh });
+  const { loadRegistry, redactRegistryUrl, resolveRegistryUrl, searchPacks, RegistryClientError } = await import('../core/skillpack/registry-client.ts');
+  let loaded;
+  try {
+    loaded = await loadRegistry({ url: urlOverride, refresh });
+  } catch (err) {
+    if (err instanceof RegistryClientError) {
+      const registryUrl = redactRegistryUrl(resolveRegistryUrl({ url: urlOverride }));
+      if (json) {
+        console.log(JSON.stringify({ ok: false, error: err.code, message: err.message, registry_url: registryUrl }, null, 2));
+      } else {
+        console.error(`Error: ${err.message}`);
+      }
+      process.exit(2);
+    }
+    throw err;
+  }
   const results = searchPacks(loaded, { query, tier });
 
   if (json) {
@@ -660,8 +725,22 @@ async function cmdInfo(args: string[]): Promise<void> {
     process.exit(2);
   }
 
-  const { loadRegistry, findPackWithTier } = await import('../core/skillpack/registry-client.ts');
-  const loaded = await loadRegistry({ url: urlOverride, refresh });
+  const { loadRegistry, redactRegistryUrl, resolveRegistryUrl, findPackWithTier, RegistryClientError } = await import('../core/skillpack/registry-client.ts');
+  let loaded;
+  try {
+    loaded = await loadRegistry({ url: urlOverride, refresh });
+  } catch (err) {
+    if (err instanceof RegistryClientError) {
+      const registryUrl = redactRegistryUrl(resolveRegistryUrl({ url: urlOverride }));
+      if (json) {
+        console.log(JSON.stringify({ ok: false, error: err.code, message: err.message, registry_url: registryUrl }, null, 2));
+      } else {
+        console.error(`Error: ${err.message}`);
+      }
+      process.exit(2);
+    }
+    throw err;
+  }
   const found = findPackWithTier(loaded, name);
   if (!found) {
     console.error(`Error: no skillpack named "${name}" in ${loaded.registry_url}.`);
@@ -753,11 +832,14 @@ async function cmdRegistry(args: string[]): Promise<void> {
     fs.mkdirSync(require('path').dirname(cfgPath), { recursive: true });
     fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n');
     fs.renameSync(tmp, cfgPath);
-    console.log(`Set skillpack.registry_url = ${setUrl}`);
+    if (!json) {
+      const { redactRegistryUrl: redactSetUrl } = await import('../core/skillpack/registry-client.ts');
+      console.log(`Set skillpack.registry_url = ${redactSetUrl(setUrl)}`);
+    }
   }
 
-  const { loadRegistry, resolveRegistryUrl } = await import('../core/skillpack/registry-client.ts');
-  const url = resolveRegistryUrl({});
+  const { loadRegistry, redactRegistryUrl, resolveRegistryUrl } = await import('../core/skillpack/registry-client.ts');
+  const url = redactRegistryUrl(resolveRegistryUrl({}));
   try {
     const loaded = await loadRegistry({ refresh });
     if (json) {
@@ -785,8 +867,14 @@ async function cmdRegistry(args: string[]): Promise<void> {
     }
     process.exit(0);
   } catch (err) {
-    console.error(`Error: ${(err as Error).message}`);
-    console.error(`Currently configured registry: ${url}`);
+    const code = (err as { code?: string })?.code ?? 'registry_error';
+    const message = (err as Error).message;
+    if (json) {
+      console.log(JSON.stringify({ ok: false, error: code, message, registry_url: url }, null, 2));
+    } else {
+      console.error(`Error: ${message}`);
+      console.error(`Currently configured registry: ${url}`);
+    }
     process.exit(2);
   }
 }

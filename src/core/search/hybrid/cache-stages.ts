@@ -28,6 +28,7 @@ import { resolveHardExcludes } from '../source-boost.ts';
 import { loadConfigSnapshot } from '../../config-snapshot.ts';
 import { pickDecideConfig } from '../../ai/decide/config.ts';
 import { decideKnobsPart, resolveDecideSearchContext } from '../decide-stage.ts';
+import type { ParsedQueryOperators } from '../query-operators.ts';
 
 /** What prepareSemanticCache hands the wrapper when result caching is available. */
 export interface SemanticCacheHandle {
@@ -202,7 +203,7 @@ export async function prepareSemanticCache(
   return { cache, cacheKnobsHash, isNonDefaultColumn, providerProbe: resolvedColCached.embeddingModel || undefined };
 }
 
-export function semanticCacheSkipped(opts: HybridSearchOpts | undefined, semanticCache: SemanticCacheHandle | null): boolean {
+export function semanticCacheSkipped(opts: HybridSearchOpts | undefined, semanticCache: SemanticCacheHandle | null, operators?: ParsedQueryOperators): boolean {
   // Skip cache entirely when the request asks for two-pass walks, has
   // a non-default embedding column (per-call or via config default —
   // D8 closes the silent-corruption bug class), or near-symbol mode
@@ -224,7 +225,8 @@ export function semanticCacheSkipped(opts: HybridSearchOpts | undefined, semanti
   // #3985: type-filtered requests skip the cache — `types` is not part of
   // knobsHash, so a filtered result set could be served to an unfiltered
   // lookup (and vice versa). Mirrors the #3442 date-filter bypass.
-  const typeFiltered = Boolean(opts?.type) || (opts?.types?.length ?? 0) > 0;
+  // #7159: a frontmatter filter is not in knobsHash either.
+  const typeFiltered = Boolean(opts?.type) || (opts?.types?.length ?? 0) > 0 || opts?.where !== undefined;
   // Offset pages are cache-hostile until the pre-slice POOL itself is what's
   // stored: the cache holds the already offset/limit-sliced page (bare
   // hybridSearch slices before returning), so a hit for any other offset
@@ -256,7 +258,8 @@ export function semanticCacheSkipped(opts: HybridSearchOpts | undefined, semanti
     opts?.dedupOpts !== undefined ||
     dateFiltered ||
     typeFiltered ||
-    pagedRequest;
+    pagedRequest ||
+    operators?.hasOperators === true;
   return skipCache;
 }
 

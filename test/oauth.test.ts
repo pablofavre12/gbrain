@@ -491,6 +491,9 @@ describe('verifyAccessToken', () => {
       ALTER TABLE access_tokens
         ADD COLUMN IF NOT EXISTS permissions JSONB NOT NULL DEFAULT '{"takes_holders":["world"]}'::jsonb
     `;
+    for (const id of ['src-a', 'src-b']) {
+      await sql`INSERT INTO sources (id, name) VALUES (${id}, ${id})`;
+    }
 
     const legacyToken = generateToken('gbrain_');
     const hash = hashToken(legacyToken);
@@ -500,14 +503,19 @@ describe('verifyAccessToken', () => {
         ${crypto.randomUUID()},
         ${'legacy-federated-agent'},
         ${hash},
-        ${JSON.stringify({ source_id: ['default', 'src-a', 'src-b'] })}::jsonb
+        ${JSON.stringify({ source_id: ['default', 'src-a', 'src-b', 'missing-legacy-source'] })}::jsonb
       )
     `;
 
-    const authInfo = await provider.verifyAccessToken(legacyToken) as CoreAuthInfo;
-    expect(authInfo.clientId).toBe('legacy-federated-agent');
-    expect(authInfo.sourceId).toBe('default');
-    expect(authInfo.allowedSources).toEqual(['default', 'src-a', 'src-b']);
+    try {
+      const authInfo = await provider.verifyAccessToken(legacyToken) as CoreAuthInfo;
+      expect(authInfo.clientId).toBe('legacy-federated-agent');
+      expect(authInfo.sourceId).toBe('default');
+      expect(authInfo.allowedSources).toEqual(['default', 'src-a', 'src-b']);
+    } finally {
+      await sql`DELETE FROM access_tokens WHERE token_hash = ${hash}`;
+      await sql`DELETE FROM sources WHERE id IN ('src-a', 'src-b')`;
+    }
   });
 
   // -------------------------------------------------------------------------

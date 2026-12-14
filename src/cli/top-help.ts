@@ -16,28 +16,38 @@ SETUP
   mcp verify --help                 Verify connection, permissions, and memory
   setup claude-code|codex [--dry-run]
                                      Give an agent memory: brain + MCP + hooks, verified (--remove undoes)
+  setup verify [--json]              Verify brain, round-trip, MCP wiring and hook
   init [--pglite|--supabase|--url]   Create brain (PGLite default, no server)
   init --prefer-postgres [--allow-docker]
                                      Postgres-first install ladder (env URL >
                                      Supabase token > local PG > docker > PGLite)
   engine status [--json] [--probe]   Which engine + URL source, engine-free
+  engine swap --to rust --plan       Preview moving the brain to the Rust engine (read only)
   db-repair [--yes] [--json]         Diagnose/fix Postgres access, engine-free
                                      (--yes --apply-rewrites for config rewrites)
   migrate --to <postgres|pglite>     Move the brain between engines (PGLite -> Postgres graduates: plan, then --yes --expect)
   migrate embeddings --to <p:model>  Re-embed onto another embedding provider
   embeddings enable --embedding-model <p:model>  Turn on embeddings in place (keeps pages/facts)
+  embeddings prewarm [--dry-run]     Load the vector indexes into shared_buffers when they fit (Postgres)
   upgrade                            Self-update
   check-update [--json]              Check for new versions
   repair [<kind>] [--apply]          Preview/apply residual repairs (timeline, visibility, safe-chunks)
+  secrets list|reveal|restore|key    Originals that redaction replaced with markers (encrypted store)
   projections drain [--limit n]      Rebuild queued text projections now [--json]
   doctor [--json] [--fast] [--probe-pglite]  Health check (resolver, skills, pgvector, RLS, embeddings; --probe-pglite runs the scratch-store probe)
   integrations [subcommand]          Manage integration recipes (senses + reflexes)
+  telemetry [status|show|off|anonymous|community|forget|pulse]
+                                     Opt-in usage telemetry: off unless you say yes; show prints what is sent
+  usage [summary|sessions|session|timeseries|cache-health|runs|status|ingest|import-alphaclaw|import-claude-code]
+                                     Box-local multi-harness usage, spend, and prompt-cache ledger (~/.gbrain/usage.sqlite)
 
 MEMORY (facts agents recall; MEMORY_VERBS v1)
   remember "<fact>" --entity <slug>  Save a fact the user stated, with --provenance; world-visible
                                      facts are pushed into new agent sessions (private: recall only)
   recall [<entity>] [--query <q>]    Find saved facts
   forget <fact-id>                   Withdraw a fact
+  profile [--json]                   Your own profile: facts saved with remember --facet
+  identity [--member <id>] [--json]  Who gbrain takes the owner to be, and the signals behind it
 
 PAGES
   get <slug>                         Read a page
@@ -45,6 +55,8 @@ PAGES
   delete <slug>                      Delete a page
   list [--type T] [--tag T] [--limit N]
                                      List pages
+  find <glob|prefix|name> [--type T] [--source S] [--limit N]
+                                     Find pages by slug, path or title
 
 SEARCH
   search <query>                     Keyword search (tsvector)
@@ -53,7 +65,7 @@ SEARCH
 
 IMPORT/EXPORT
   import <dir> [--no-embed]          Import markdown directory
-  sync [--repo <path>] [flags]       Git-to-brain incremental sync
+  sync [--source <id>] [flags]       Git-to-brain incremental sync
   sync --watch [--interval N]        Continuous sync (loops until stopped)
                                      See also: autopilot --install (continuous daemon).
   sync --all --missing-path skip     Classify sources whose local_path is absent
@@ -100,7 +112,7 @@ TOOLS
         [--workers N|--concurrency N] [--dry-run] [--json]
   extract links --by-mention [--ner] --source db
   extract timeline --from-meetings [--infer-dates] --source db
-  extract --stale [--source-id ID] [--catch-up] [--dry-run] [--json]
+  extract --stale [--source-id ID] [--limit N] [--catch-up] [--dry-run] [--json]
   extract links --source db --repair-attendance --source-id ID
         [--limit 250] [--after-slug SLUG] [--json]
         Apply: --apply-preview FILE --confirm DIGEST --yes --backup-verified --checkpoint FILE
@@ -110,15 +122,26 @@ TOOLS
   lint <dir|file> [--fix]            Catch LLM artifacts, placeholder dates, bad frontmatter
   backfill <kind|list>               v0.30.1: run a registered backfill (effective-date, ...)
   orphans [--json] [--count]         Find pages with no inbound wikilinks
+  beliefs <enable|status|...>        Belief ledger coverage: enable, disable, status, reconcile, backfill
   salience [--days N] [--kind P]     v0.29: pages ranked by emotional + activity salience
   anomalies [--since D] [--sigma N]  v0.29: cohort-based statistical anomalies (tag, type)
+  dedupe --preview [--json]          Likely duplicate person and company pages, with evidence; read-only
   feedback <status|reset>            retrieval feedback: learned page weights; rate answers with gbrain rate
   transcripts <ingest|status|recent> v0.46: import agent session logs + chat exports (local-only)
+  onboarding <status|off> [--json]   First-session suggestion: why it shows or not; turn it off
+  propose [--days N] [--json]        Jobs your agent could take on, from what is already in the brain
+  value [--json]                     What your brain holds and has done for you, as counts
   dream [--dry-run] [--json]         Run the overnight maintenance cycle once (cron-friendly).
                                      See also: autopilot --install (continuous daemon).
+  batch status|pickup|release|allow  Opt-in Anthropic batches for atom extraction (half the per-token price)
   compile-context --target <t>       Compile a deterministic, scanned, budgeted context
         [--budget N] [--check]       file (claude-code | codex | openclaw)
   decide <status|probe|enable|...>   System One decision support (Jev); every slot off by default
+  apple-contacts <write|status>      Change Apple Contacts through GBrain Helper; writes off by default
+  works <feeds|add|import|list|...>  Manage first-party published works catalog (alias: published-works)
+  memory-proposals list|show|approve|deny  QM's proposed timeline entries and links awaiting your decision
+  policy init|show|allow|ask|deny|edit|accept|check  When agents may send, spend, delete or sign up for you (advisory)
+  ledger [add|confirm|digest]        What your agents did outside the brain, with evidence and totals
   facts relink [--dry-run]           Link facts saved without an entity to the entity they name
   check-resolvable [--json] [--fix]  Validate skill tree (reachability/MECE/DRY)
   report --type <name> --content ... Save timestamped report to brain/reports/
@@ -129,8 +152,12 @@ OPEN LOOPS (Gmail/Calendar/Contacts connector — v0.47)
   google connect|status|disconnect   Connect/inspect/remove a Google account (idempotent; --json)
   waiting [--top N] [--json]         Who is waiting on you, what you promised, context to respond
   loops list|show|done|drop|mute     Inspect and manage open loops (mute sender <email>)
+  claims check "<draft>"             Check a draft's numbers against your allowed-claims facts pages
+  correct "<rule>" [--fact-id N]     Save the user's correction as a standing rule and fix the fact
+  rules list|show|approve|check      Standing rules your agents load (also retire)
+  household due|add|mark|list        Bills, supplies, birthdays and school dates: what is at risk at home
   core list|show|status|add|remove   Always-loaded core memory (also diff|ack|init|suggest)
-  creds list|remove|export|import    Generic credential vault (redacted output; encrypted bundles)
+  creds list|set|status|remove|export|import  Generic credential vault (redacted output; encrypted bundles)
 
 BRAIN (capture / ideate / explore — v0.37/v0.38)
   capture [content] [--file PATH]    Single entrypoint for getting content into the brain (a page;
@@ -153,6 +180,8 @@ SOURCES (multi-repo / multi-brain)
   sources archived                   List soft-deleted sources and their purge expiry
   sources purge [<id>]               Permanently delete archived sources
   sources status                     Per-source dashboard (sync lag, embed coverage)
+  guests init [--writer <w>] [--yes] Set up a guest source for outside guests' notes
+  people candidates                  People your chats keep mentioning who have no page yet
   sources --help                     Full subcommand list (rename, default, attach,
                                      current, federate, set-cr-mode, webhook, harden, ...)
   sync --all                         Sync all sources with a local_path
@@ -168,7 +197,7 @@ CODE INDEXING (v0.19.0 / v0.20.0 Cathedral II)
   code-callees <symbol>              What does this symbol call? (v0.20.0 A1)
   query <q> --lang <l>               Filter hybrid search to one language (v0.20.0)
   query <q> --symbol-kind <k>        Filter to symbol type (function|class|method|...) (v0.20.0)
-  reconcile-links [--dry-run]        Batch-recompute doc↔impl edges (v0.20.0)
+  reconcile-links [--source id] [--dry-run] Batch-recompute doc↔impl edges in one source
   reindex-code [--source id] [--yes] [--force] Explicit code-page reindex (v0.20.0; --force re-chunks unchanged pages)
   reindex-search-vector [--dry-run] [--yes] [--json]
                                 Recreate FTS triggers + backfill under
@@ -189,6 +218,8 @@ JOBS (Minions)
 
 ADMIN
   stats                              Brain statistics
+  stats --by source,type [--since 30d] [--collapse-aliases]
+                                     Live page counts per source and type
   health                             Brain health dashboard
   history <slug> [--json]            Page version history
   revert <slug> <version-id>         Revert to version
@@ -200,10 +231,13 @@ ADMIN
                                      certification, local usage stats + TTHW
   storage status [--repo <path>]     Storage tier status and health
         [--json]                     (git-tracked vs supabase-only)
+  relay <serve|listen|token|grant|session|attach|worker|webhook|canary>  Standalone isolated MCP relay surfaces (v1 & v2)
   serve                              MCP server (stdio)
-    --surface verbs|starter|full     Tool surface: the 7 memory verbs, the ~20-op
-                                     starter set, or every op (default full).
-                                     On --http this is the per-client CEILING.
+    --surface verbs|core|starter|full  Tool surface: 7 memory verbs, 25-tool core
+                                     memory profile (<5K tokens), starter, or full
+                                     (bare serve defaults to full with a warning).
+    --advertise verbs|core|starter|full  List only this surface in tools/list (plus
+                                     request_tools); the rest stays callable.
     --access read-only|full          stdio: list and dispatch only read operations
   serve --http [--port N]            HTTP MCP server with OAuth 2.1
     --token-ttl N                    Access token TTL in seconds, 60-7776000 (default: 3600)

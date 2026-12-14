@@ -75,6 +75,11 @@ export function readPrivateText(path: string, maximumBytes = 8192): string {
   } finally { closeSync(fd); }
 }
 
+/** The file holds one bare bearer token (a member key setup minted), not a credential handoff. */
+export class PlainBearerKeyFile extends Error {
+  constructor() { super('The credential file holds a plain bearer key, not a credential handoff'); }
+}
+
 export function readCredentials(path: string): HarnessCredentials {
   assertNoSymlinks(resolve(path));
   const fd = openSync(resolve(path), constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -82,7 +87,14 @@ export function readCredentials(path: string): HarnessCredentials {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > 65_536) throw new Error('Credential handoff must be a small regular file');
     if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) throw new Error('Credential handoff must be private: chmod 600 the file');
-    try { return validateCredentials(JSON.parse(readFileSync(fd, 'utf8'))); }
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && stat.uid !== process.getuid()) throw new Error('Credential handoff must be owned by the current user');
+    const raw = readFileSync(fd, 'utf8');
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch {
+      if (/^\S+$/.test(raw.trim()) && validateToken(raw.trim()).ok) throw new PlainBearerKeyFile();
+      throw new Error('Invalid credential handoff; re-export it from the brain host');
+    }
+    try { return validateCredentials(parsed); }
     catch { throw new Error('Invalid credential handoff; re-export it from the brain host'); }
   } finally { closeSync(fd); }
 }
@@ -109,8 +121,12 @@ export function credentialReceipt(c: HarnessCredentials) {
     renewable: Boolean(c.client_secret), credentials: 'private-file' };
 }
 
-export async function credentialAccessToken(c: HarnessCredentials, signal?: AbortSignal, fetchImpl: typeof fetch = fetch): Promise<string> {
-  if (c.access_token && (!c.expires_at || c.expires_at > Date.now() / 1000 + 30)) return c.access_token;
+export interface ExchangedAccessToken {
+  access_token: string;
+  expires_in?: number;
+}
+
+export async function exchangeCredentialAccessToken(c: HarnessCredentials, signal?: AbortSignal, fetchImpl: typeof fetch = fetch): Promise<ExchangedAccessToken> {
   if (!c.client_secret) throw new Error('authentication_failed: credential expired; issue a new access token without rotating the client secret');
   const basic = c.token_endpoint_auth_method === 'client_secret_basic';
   // OAuth Basic encodes each credential as form data BEFORE base64 (RFC 6749 §2.3.1).
@@ -121,8 +137,34 @@ export async function credentialAccessToken(c: HarnessCredentials, signal?: Abor
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(authorization ? { Authorization: authorization } : {}) },
     body: new URLSearchParams({ grant_type: 'client_credentials', ...(basic ? {} : { client_id: c.client_id, client_secret: c.client_secret }) }),
   });
+  if (response.status === 429) {
+    const retryAfter = response.headers.get('retry-after')?.trim();
+    throw new Error(`rate_limited: token exchange returned HTTP 429${retryAfter ? `; retry after ${retryAfter}` : ''}`);
+  }
   if (!response.ok) throw new Error(`authentication_failed: token exchange returned HTTP ${response.status}`);
-  const body = await response.json() as { access_token?: unknown };
+  const body = await response.json() as { access_token?: unknown; expires_in?: unknown };
   if (typeof body.access_token !== 'string' || !validateToken(body.access_token).ok) throw new Error('authentication_failed: invalid token response');
-  return body.access_token;
+  const expiresIn = typeof body.expires_in === 'number' && Number.isFinite(body.expires_in) && body.expires_in > 0 ? body.expires_in : undefined;
+  return { access_token: body.access_token, ...(expiresIn !== undefined ? { expires_in: expiresIn } : {}) };
+}
+
+export async function credentialAccessToken(c: HarnessCredentials, signal?: AbortSignal, fetchImpl: typeof fetch = fetch): Promise<string> {
+  if (c.access_token && (!c.expires_at || c.expires_at > Date.now() / 1000 + 30)) return c.access_token;
+  return (await exchangeCredentialAccessToken(c, signal, fetchImpl)).access_token;
+}
+
+export function redactCredentialSecrets(
+  text: string,
+  c?: Pick<HarnessCredentials, 'client_secret' | 'access_token'>,
+  extraSecrets?: readonly (string | undefined)[],
+): string {
+  let out = text;
+  const secrets = [c?.client_secret, c?.access_token, ...(extraSecrets ?? [])];
+  for (const secret of secrets) {
+    if (typeof secret === 'string' && secret.length > 0) out = out.split(secret).join('[REDACTED]');
+  }
+  return out
+    .replace(/\bBearer\s+(?!key\b|token\b)[A-Za-z0-9._~+\/-]{6,}=*/g, 'Bearer [REDACTED]')
+    .replace(/(authorization\s*:\s*bearer\s+)\S+/gi, '$1[REDACTED]')
+    .replace(/client_secret=[^&\s"']+/gi, 'client_secret=[REDACTED]');
 }

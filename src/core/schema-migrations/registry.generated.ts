@@ -246,6 +246,111 @@ import { v242 } from './v242-extract-atoms-partial-input.ts';
 import { v243 } from './v243-persistence-consumer-process-start.ts';
 import { v244 } from './v244-chunk-projected-spans.ts';
 import { v245 } from './v245-page-search-vector-bounded-timeline.ts';
+import { v246 } from './v246-page-embedding-budget.ts';
+import { v247 } from './v247-page-extraction-state.ts';
+import { v248 } from './v248-segmented-page-storage.ts';
+import { v249 } from './v249-belief-ledger.ts';
+import { v250 } from './v250-persistence-request-id-index.ts';
+import { v251 } from './v251-take-horizons.ts';
+import { v252 } from './v252-segmented-chunk-gc-index.ts';
+import { v253 } from './v253-page-view-digests.ts';
+import { v254 } from './v254-segment-reader-marks.ts';
+import { v255 } from './v255-page-body-staging-texts.ts';
+import { v256 } from './v256-chunk-retirement-index.ts';
+import { v257 } from './v257-pages-live-origin-key.ts';
+import { v258 } from './v258-pages-links-extract-failure.ts';
+import { v259 } from './v259-ingest-log-marked-index.ts';
+import { v260 } from './v260-segmented-page-size-index.ts';
+import { v261 } from './v261-persistence-request-transient-retries.ts';
+import { v262 } from './v262-commit-notifier.ts';
+import { v263 } from './v263-try-jsonb-function.ts';
+import { v264 } from './v264-set-based-fact-insert-guards.ts';
+import { v265 } from './v265-derived-generations.ts';
+import { v266 } from './v266-derived-generation-activations.ts';
+import { v267 } from './v267-pages-title-search-index.ts';
+import { v268 } from './v268-effect-claim-owner.ts';
+import { v269 } from './v269-links-supersedes-index.ts';
+import { v270 } from './v270-pages-source-created-index.ts';
+import { v271 } from './v271-facts-superseded-by-index.ts';
+import { v272 } from './v272-git-canonical-declared.ts';
+import { v273 } from './v273-segment-derivations.ts';
+import { v274 } from './v274-pages-withheld-source-path.ts';
+import { v275 } from './v275-rls-backfill-unguarded-tables.ts';
+import { v276 } from './v276-persistence-foreground-committed-index.ts';
+import { v277 } from './v277-function-search-path-pg-temp.ts';
+import { v278 } from './v278-writer-fence-fail-closed.ts';
+import { v279 } from './v279-outcome-markers-skip-purge-guard.ts';
+import { v280 } from './v280-principal-private-pages.ts';
+import { v281 } from './v281-derived-state-maintainers-fail-closed.ts';
+import { v282 } from './v282-member-read-access.ts';
+import { v283 } from './v283-folder-access-rules.ts';
+import { v284 } from './v284-access-page-indexes.ts';
+import { v285 } from './v285-slug-rename-history.ts';
+import { v286 } from './v286-qm-actor-links.ts';
+import { v287 } from './v287-multi-page-recovery-record.ts';
+import { v288 } from './v288-decide-proposals-claim-pair-index.ts';
+import { v289 } from './v289-page-change-reasons.ts';
+import { v290 } from './v290-wake-subscriptions.ts';
+import { v291 } from './v291-persistence-request-replay-indexes.ts';
+import { v292 } from './v292-refresh-write-barrier.ts';
+import { v293 } from './v293-qm-attest-sources.ts';
+import { v294 } from './v294-refresh-barrier-import-deferral.ts';
+import { v295 } from './v295-refresh-retry-hint-history-index.ts';
+import { v296 } from './v296-ingest-applied-captures.ts';
+import { v297 } from './v297-chronicle-judge-window.ts';
+import { v298 } from './v298-attest-read.ts';
+import { v299 } from './v299-access-member-sources.ts';
+import { v300 } from './v300-memory-proposals.ts';
+import { v301 } from './v301-member-email.ts';
+import { v302 } from './v302-link-transitions-source.ts';
+import { v303 } from './v303-access-page-rules.ts';
+import { v304 } from './v304-access-owner-origin.ts';
+import { v305 } from './v305-access-lineage-designs.ts';
+import { v306 } from './v306-member-page-withdrawal-scope.ts';
+import { v307 } from './v307-page-label-guards.ts';
+import { v308 } from './v308-access-labelled-only.ts';
+import { v309 } from './v309-requester-scope.ts';
+import { v310 } from './v310-mcp-request-log-rollup.ts';
+import { v311 } from './v311-concept-inputs-private.ts';
+import { v312 } from './v312-guest-notes.ts';
+import { v313 } from './v313-wake-events.ts';
+import { v314 } from './v314-guest-notes-fail-closed.ts';
+import { v315 } from './v315-facts-context-head-index.ts';
+import { v316 } from './v316-pages-source-type-index.ts';
+import { v317 } from './v317-pages-projection-waiting-index.ts';
+import { v318 } from './v318-guard-ledgers-fail-closed.ts';
+import { v319 } from './v319-principal-private-facts.ts';
+import { v320 } from './v320-owner-only-lineage.ts';
+import { v321 } from './v321-unbacked-entity-keys-guards.ts';
+import { v322 } from './v322-owner-only-marks.ts';
+import { v323 } from './v323-token-read-shared.ts';
+import { v324 } from './v324-secret-store.ts';
+import { v325 } from './v325-entity-identity-reviews.ts';
+import { v326 } from './v326-pages-title-lower-hash-index.ts';
+import { v327 } from './v327-access-handovers.ts';
+import { v328 } from './v328-owner-only-reads-complete.ts';
+import { v329 } from './v329-serves-since-subsecond.ts';
+import { v330 } from './v330-entity-identity-reviews-evidence.ts';
+import { v331 } from './v331-access-read-log.ts';
+import { v332 } from './v332-engine-writer-observations.ts';
+import { v333 } from './v333-hold-page-id.ts';
+import { v334 } from './v334-learning-items.ts';
+import { v335 } from './v335-pages-spelling-key-index.ts';
+import { v336 } from './v336-files-follow-page-slug.ts';
+import { v337 } from './v337-write-gate-hold-rechecks.ts';
+import { v338 } from './v338-oauth-refresh-rotations.ts';
+import { v339 } from './v339-facts-valid-from-nullable.ts';
+import { v340 } from './v340-engine-writer-observations-write-protocol.ts';
+import { v341 } from './v341-atom-scan-input-digest.ts';
+import { v342 } from './v342-content-author-attribution.ts';
+import { v343 } from './v343-content-author-backfill.ts';
+import { v344 } from './v344-persistence-request-window-indexes.ts';
+import { v345 } from './v345-managed-read-indexes.ts';
+import { v346 } from './v346-model-batches.ts';
+import { v347 } from './v347-people-candidates.ts';
+import { v348 } from './v348-backfill-needs-rederive-source-id.ts';
+import { v349 } from './v349-index-unfinished-persistence-effects.ts';
+import { v350 } from './v350-scope-page-withdrawal-guards.ts';
 import { v9000 } from './v9000-oauth-clients-federated-write-column.ts';
 import { v9001 } from './v9001-oauth-clients-federated-write-gin-index.ts';
 import { v9002 } from './v9002-write-attribution-columns.ts';
@@ -257,6 +362,7 @@ import { v9007 } from './v9007-reconcile-upstream-123-124-125-126.ts';
 import { v9008 } from './v9008-independent-upstream-schema-cursor.ts';
 import { v9009 } from './v9009-governed-write-base-revision.ts';
 import { v9010 } from './v9010-authored-link-inventories.ts';
+import { v9011 } from './v9011-document-acl-generation.ts';
 
 // Array order is historical (see HISTORICAL_ARRAY_ORDER in the generator); the
 // runner sorts by version before applying.
@@ -501,6 +607,111 @@ export const MIGRATIONS: Migration[] = [
   v243,
   v244,
   v245,
+  v246,
+  v247,
+  v248,
+  v249,
+  v250,
+  v251,
+  v252,
+  v253,
+  v254,
+  v255,
+  v256,
+  v257,
+  v258,
+  v259,
+  v260,
+  v261,
+  v262,
+  v263,
+  v264,
+  v265,
+  v266,
+  v267,
+  v268,
+  v269,
+  v270,
+  v271,
+  v272,
+  v273,
+  v274,
+  v275,
+  v276,
+  v277,
+  v278,
+  v279,
+  v280,
+  v281,
+  v282,
+  v283,
+  v284,
+  v285,
+  v286,
+  v287,
+  v288,
+  v289,
+  v290,
+  v291,
+  v292,
+  v293,
+  v294,
+  v295,
+  v296,
+  v297,
+  v298,
+  v299,
+  v300,
+  v301,
+  v302,
+  v303,
+  v304,
+  v305,
+  v306,
+  v307,
+  v308,
+  v309,
+  v310,
+  v311,
+  v312,
+  v313,
+  v314,
+  v315,
+  v316,
+  v317,
+  v318,
+  v319,
+  v320,
+  v321,
+  v322,
+  v323,
+  v324,
+  v325,
+  v326,
+  v327,
+  v328,
+  v329,
+  v330,
+  v331,
+  v332,
+  v333,
+  v334,
+  v335,
+  v336,
+  v337,
+  v338,
+  v339,
+  v340,
+  v341,
+  v342,
+  v343,
+  v344,
+  v345,
+  v346,
+  v347,
+  v348,
+  v349,
+  v350,
   v9000,
   v9001,
   v9002,
@@ -512,4 +723,5 @@ export const MIGRATIONS: Migration[] = [
   v9008,
   v9009,
   v9010,
+  v9011,
 ];

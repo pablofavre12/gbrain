@@ -22,9 +22,11 @@ import {
 } from './tier.ts';
 import { frontmatterTrustCaps } from './channel.ts';
 import { maintenanceTransaction } from '../persistence/attribution.ts';
+import { propagateTierLowering } from './propagation.ts';
 
 /** A row placed in a model's context: by id, or a page by its (source, slug) coordinate. */
-export type TaintRef = { table: TaintTable; id: number } | { table: 'pages'; sourceId: string; slug: string };
+/** `hidden`: the page exists but the caller may not read it, so it reads exactly as a missing page (GBRA-431). */
+export type TaintRef = { table: TaintTable; id: number } | { table: 'pages'; sourceId: string; slug: string; hidden?: boolean };
 
 type Sql = Pick<BrainEngine, 'executeRaw'>;
 
@@ -35,9 +37,9 @@ type Sql = Pick<BrainEngine, 'executeRaw'>;
  */
 export async function readTaintInputs(engine: Sql, refs: readonly TaintRef[]): Promise<TaintInput[]> {
   const ids = new Map<TaintTable, Set<number>>();
-  const slugs = new Map<string, { source_id: string; slug: string }>();
+  const slugs = new Map<string, { source_id: string; slug: string; hidden?: boolean }>();
   for (const ref of refs) {
-    if ('slug' in ref) slugs.set(`${ref.sourceId}:${ref.slug}`, { source_id: ref.sourceId, slug: ref.slug });
+    if ('slug' in ref) slugs.set(`${ref.sourceId}:${ref.slug}`, { source_id: ref.sourceId, slug: ref.slug, ...(ref.hidden ? { hidden: true } : {}) });
     else if (Number.isSafeInteger(Number(ref.id))) (ids.get(ref.table) ?? ids.set(ref.table, new Set()).get(ref.table)!).add(Number(ref.id));
   }
   const found = new Map<string, TaintInput>();
@@ -51,7 +53,7 @@ export async function readTaintInputs(engine: Sql, refs: readonly TaintRef[]): P
     const rows = await engine.executeRaw<{ id: number | string; source_id: string; slug: string; trust_tier: string | null }>(
       `SELECT p.id,p.source_id,p.slug,p.trust_tier FROM pages p
         JOIN jsonb_to_recordset($1::text::jsonb) AS r(source_id text,slug text) ON p.source_id=r.source_id AND p.slug=r.slug`,
-      [JSON.stringify([...slugs.values()])]);
+      [JSON.stringify([...slugs.values()].filter(s => !s.hidden).map(({ source_id, slug }) => ({ source_id, slug })))]);
     const bySlug = new Map(rows.map(row => [`${row.source_id}:${row.slug}`, row]));
     for (const [key] of slugs) {
       const row = bySlug.get(key);
@@ -126,11 +128,17 @@ export async function lowerToDerivedTier(tx: Sql, table: TaintTable, ids: readon
     `UPDATE ${table} SET trust_tier=$2,write_origin=$3::text::jsonb
       WHERE id=ANY($1::bigint[]) AND ${trustRankSql('trust_tier')}>${trustRankSql('$2::text')} RETURNING id`,
     [[...ids], trust.tier, trust.origin ? JSON.stringify(trust.origin) : null]);
-  return rows.map(row => Number(row.id));
+  const lowered = rows.map(row => Number(row.id));
+  // W1 #6783 §12 (b): what was derived from a lowered row follows it down.
+  if (lowered.length) await propagateTierLowering(tx as BrainEngine, lowered.map(id => ({ table, id })));
+  return lowered;
 }
 
-/** A row a derivation wrote, for the lowering and edge pass. */
-export interface DerivedRowRef { table: TaintTable; id: number; sourceId?: string | null }
+/**
+ * A row a derivation wrote, for the lowering and edge pass. `prior` (#7917): an existing page's slug and the tier and
+ * revision read before the write, so a page the derivation lowered files a `lower_page` proposal for the owner.
+ */
+export interface DerivedRowRef { table: TaintTable; id: number; sourceId?: string | null; prior?: { slug: string; tier: TrustTier; revision: string | null } }
 
 /**
  * An unmanaged deriver's write: one attributed maintenance transaction at the
@@ -144,6 +152,10 @@ export async function derivedMaintenanceTransaction<T>(engine: BrainEngine, deri
     for (const row of rows) {
       await lowerToDerivedTier(tx, row.table, [row.id], derivation.trust);
       await recordTaintEdges(tx, row, derivation.inputs);
+      if (row.table !== 'pages' || !row.prior || !row.sourceId) continue;
+      const { recordAgentPageLowering } = await import('./page-write.ts');
+      await recordAgentPageLowering(tx, { operation: 'derived_maintenance', source_id: row.sourceId, slug: row.prior.slug }, row.prior,
+        `derived_page:${String(derivation.trust.origin?.channel ?? 'maintenance')}`);
     }
     return result;
   }, derivation.trust);

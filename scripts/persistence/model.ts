@@ -16,7 +16,9 @@ import { EFFECT_FAULT_POINTS, type FaultPoint } from '../../src/core/persistence
 import { operationsByName } from '../../src/core/operations.ts';
 import { parseFactsFence } from '../../src/core/facts-fence.ts';
 import { parseTakesFence } from '../../src/core/takes-fence.ts';
+import { FACT_FENCE_KIND, TAKE_FENCE_KIND, fenceOwnerKey, readFenceBlocks } from '../../src/core/generations/fence.ts';
 import { isRegistryCode } from '../../src/core/error-catalogue.ts';
+import { unquoteTranscriptText } from '../../src/core/search/transcript-quote.ts';
 import { CONNECTOR_SLUG, contextFor, retryingRead, type OpDescriptor, type OpKind, type OpObservation, type World } from './ops.ts';
 
 /**
@@ -26,6 +28,8 @@ import { CONNECTOR_SLUG, contextFor, retryingRead, type OpDescriptor, type OpKin
  * robot brains never queue it, so its seam is exercised by the facts drain.
  * links is queued only for remote (untrusted) page writes; its seam is
  * exercised whenever the generator's put_page runs as a remote caller.
+ * withdrawal-mirror is queued only by a pre-G4 database-first withdrawal an
+ * older gbrain wrote; this binary's forget publishes through the git effect.
  */
 export const EFFECT_SEAMS = {
   git: { op: 'put_page', point: EFFECT_FAULT_POINTS.git },
@@ -49,7 +53,7 @@ export const KNOWN_DEFERRALS: { class: ViolationClass; match: RegExp; todo: stri
 
 export type ViolationClass = 'lost_write' | 'duplicate_apply' | 'untrue_receipt' | 'wedge' | 'withdrawal_permanence'
   | 'source_isolation' | 'authorization' | 'caller_bound_replay' | 'projection_drift' | 'missing_attribution' | 'orphan_rows' | 'effects_not_terminal'
-  | 'untyped_error' | 'lock_order';
+  | 'untyped_error' | 'lock_order' | 'read_failure';
 /** Violations that always block a ship (see the plan's bug-fix bound). */
 export const SAFETY_CLASSES: ReadonlySet<ViolationClass> = new Set(['lost_write', 'duplicate_apply', 'untrue_receipt', 'wedge',
   'withdrawal_permanence', 'source_isolation', 'authorization', 'caller_bound_replay']);
@@ -88,14 +92,14 @@ export class ReferenceModel {
   toJSON(): Record<string, unknown> {
     return { pages: [...this.pages].map(([k, p]) => [k, { ...p, markers: [...p.markers] }]), facts: [...this.facts],
       committedMarkers: [...this.committedMarkers], refusedMarkers: [...this.refusedMarkers], reasserted: [...this.reasserted],
-      revoked: [...this.revoked], violations: this.violations, pending: [...this.pending] };
+      revoked: [...this.revoked], violations: this.violations, pending: [...this.pending], projected: [...this.projected] };
   }
   static fromJSON(world: World, state: Record<string, any>): ReferenceModel {
     const m = new ReferenceModel(world);
     m.pages = new Map(state.pages.map(([k, p]: [string, any]) => [k, { ...p, markers: new Set(p.markers) }]));
     m.facts = new Map(state.facts); m.committedMarkers = new Map(state.committedMarkers);
     m.refusedMarkers = new Set(state.refusedMarkers); m.reasserted = new Set(state.reasserted);
-    m.revoked = new Set(state.revoked); m.violations = state.violations; m.pending = new Map(state.pending ?? []);
+    m.revoked = new Set(state.revoked); m.violations = state.violations; m.pending = new Map(state.pending ?? []); m.projected = new Map(state.projected ?? []);
     return m;
   }
   /** An interrupted op whose outcome is unknown: its marker may legally be visible, in its own source only. */
@@ -222,7 +226,9 @@ export class ReferenceModel {
     for (const [i, d] of batch.entries()) {
       const o = observed[i];
       if (o.status !== 'committed' || !o.values.revision) continue;
-      const slug = d.kind === 'connector_publish' ? CONNECTOR_SLUG : String(d.args.slug ?? d.args.entity ?? '');
+      const slug = d.kind === 'connector_publish' ? CONNECTOR_SLUG
+        : d.kind === 'forget' ? this.facts.get(String((o.raw as { id?: unknown } | undefined)?.id ?? ''))?.entity ?? ''
+        : String(d.args.slug ?? d.args.entity ?? '');
       const [seen] = await this.q<{ n: number }>(`SELECT
         (SELECT count(*)::int FROM pages p WHERE p.source_id=$1 AND p.slug=$2 AND p.knowledge_revision::text=$3)
         + (SELECT count(*)::int FROM page_versions v JOIN pages p ON p.id=v.page_id WHERE p.source_id=$1 AND p.slug=$2 AND v.knowledge_revision::text=$3) AS n`,
@@ -286,8 +292,9 @@ export class ReferenceModel {
   async recall(actor: string, source: string, entity: string): Promise<string[]> {
     try {
       const r = await this.retrying(() => operationsByName.recall.handler(contextFor(this.world, actor, source),
-        { entity, limit: 100, ...(actor === 'local' ? { source_id: source } : {}) })) as { facts?: { fact?: string }[] };
-      return (r.facts ?? []).map(f => String(f.fact ?? ''));
+        { entity, limit: 100, ...(actor === 'local' ? { source_id: source } : {}) })) as { facts?: { id?: number; fact?: string; quoted?: string }[] };
+      // GST-687: a remote reader gets an agent-written fact quoted; the stored text is what the receipt promised.
+      return (r.facts ?? []).map(f => f.quoted ? unquoteTranscriptText(String(f.fact ?? ''), `fact ${f.id}`) : String(f.fact ?? ''));
     } catch { return []; }
   }
 
@@ -338,20 +345,72 @@ export class ReferenceModel {
     }
   }
 
+  /** Each page fence's rows the last time they matched the fence, by page key and fence name. */
+  private projected = new Map<string, string>();
+
+  /**
+   * A fence must list exactly its page's rows, with one exception (GBRA-161 PR 2, B-5): a write that drops the whole
+   * section holds the fence `fence_absent` and keeps the rows. That page passes only while it has no fence block, the
+   * hold is recorded, and its rows are still the ones it had when they last matched the fence. A parsed fence with the
+   * hold still recorded fails, so a hold never outlives the fence that answers it.
+   */
+  private async checkFence(stage: string, row: { id: number; source_id: string; slug: string }, content: string, fence: 'facts' | 'takes', listed: string[], rows: string[], revision?: unknown): Promise<void> {
+    const k = `${key(row.source_id, row.slug)}\u0000${fence}`;
+    const [hold] = await this.q<{ n: number }>(`SELECT count(*)::int AS n FROM derived_generations WHERE source_id=$1 AND kind=$2 AND owner_key=$3
+      AND state='held' AND held_reason='fence_absent'`, [row.source_id, fence === 'facts' ? FACT_FENCE_KIND : TAKE_FENCE_KIND, fenceOwnerKey(row.slug)]);
+    const held = hold.n > 0;
+    const absent = readFenceBlocks({ compiled_truth: content }, fence).state === 'absent';
+    if (JSON.stringify(listed) === JSON.stringify(rows)) {
+      this.projected.set(k, JSON.stringify(rows));
+      if (held && !absent) this.violate({ class: 'projection_drift', detail: `${stage}: ${row.source_id}/${row.slug} ${fence} fence parses but its fence_absent hold is still recorded` });
+      return;
+    }
+    if (absent && held && this.projected.get(k) === JSON.stringify(rows)) return;
+    const evidence = fence === 'facts' ? await this.factsDriftEvidence(row, [...new Set([...listed, ...rows])], absent, revision)
+      .catch((error: unknown) => ` [evidence unreadable: ${String((error as Error)?.message ?? error).slice(0, 160)}]`) : '';
+    this.violate({ class: 'projection_drift', detail: `${stage}: ${row.source_id}/${row.slug} ${fence} fence ${JSON.stringify(listed)} != rows ${JSON.stringify(rows)}${held ? ' (held fence_absent)' : ''}${evidence}` });
+  }
+
+  /**
+   * #7651: what a facts drift looked like when it happened, so a rare CI failure names the write behind it: whether
+   * the stored body (not only the get_page read) holds each claim on either side, the revision the read and the stored page
+   * carry, which page versions held a claim, and the last write requests on the page.
+   */
+  private async factsDriftEvidence(row: { id: number; source_id: string; slug: string }, claims: string[], absent: boolean, revision: unknown): Promise<string> {
+    const [page] = await this.q<{ revision: string | null; body: string }>(
+      "SELECT knowledge_revision::text AS revision,COALESCE(compiled_truth,'')||chr(10)||COALESCE(timeline,'') AS body FROM pages WHERE id=$1", [row.id]);
+    const facts = await this.q<{ id: number; row_num: number | null; created_at: string }>(`SELECT id,row_num,created_at::text FROM facts
+      WHERE source_id=$1 AND source_markdown_slug=$2 AND fact=ANY($3::text[])
+      AND expired_at IS NULL AND superseded_by IS NULL AND (valid_until IS NULL OR valid_until > now()) ORDER BY id`, [row.source_id, row.slug, claims]);
+    const versions = await this.q<{ held: boolean }>(`SELECT EXISTS (SELECT 1 FROM unnest($2::text[]) AS c(claim) WHERE strpos(COALESCE(v.compiled_truth,'')||chr(10)||COALESCE(v.timeline,''),c.claim)>0) AS held
+      FROM page_versions v WHERE v.page_id=$1 ORDER BY v.id`, [row.id, claims]);
+    const requests = await this.q<{ operation: string; state: string; error_code: string | null; sequence: string }>(`SELECT operation,state,error_code,sequence::text
+      FROM persistence_requests WHERE source_id=$1 AND slug=$2 ORDER BY persistence_requests.sequence DESC LIMIT 6`, [row.source_id, row.slug]);
+    return ` [evidence: read rev=${String(revision ?? 'none')} stored rev=${page?.revision ?? 'none'} fence=${absent ? 'absent' : 'present'}`
+      + ` stored body holds=${JSON.stringify(claims.map(c => page?.body.includes(c) ?? false))}`
+      + ` rows=${facts.map(f => `#${f.id}/r${f.row_num ?? '-'}@${f.created_at}`).join(',') || 'none'}`
+      + ` versions holding=${versions.map(v => (v.held ? '1' : '0')).join('') || 'none'}`
+      + ` requests=${requests.map(q => `${q.sequence}:${q.operation}:${q.state}${q.error_code ? `:${q.error_code}` : ''}`).join(',') || 'none'}]`;
+  }
+
   private async checkProjection(stage: string, live: { id: number; source_id: string; slug: string }[]): Promise<void> {
     for (const row of live) {
       const page = await this.readPage('local', row.source_id, row.slug);
-      const content = String(page?.content ?? '');
+      if (!page) {
+        this.violate({ class: 'read_failure', detail: `${stage}: get_page of live page ${row.source_id}/${row.slug} failed (${this.lastReadError ?? 'no page returned'}); its fences were not compared with the rows` });
+        continue;
+      }
+      const content = String(page.content ?? '');
       const takes = parseTakesFence(content).takes;
       const dbTakes = await this.q<{ row_num: number; claim: string; active: boolean }>(
         'SELECT row_num,claim,active FROM takes WHERE page_id=$1 ORDER BY row_num', [row.id]);
       const fence = takes.map(t => `${t.rowNum}:${t.claim}:${t.active}`).sort();
       const db = dbTakes.map(t => `${t.row_num}:${t.claim}:${t.active}`).sort();
-      if (JSON.stringify(fence) !== JSON.stringify(db)) this.violate({ class: 'projection_drift', detail: `${stage}: ${row.source_id}/${row.slug} takes fence ${JSON.stringify(fence)} != rows ${JSON.stringify(db)}` });
+      await this.checkFence(stage, row, content, 'takes', fence, db, page.revision);
       const liveFacts = parseFactsFence(content).facts.filter(f => !f.forgotten && f.validUntil === undefined).map(f => f.claim).sort();
       const dbFacts = (await this.q<{ fact: string }>(`SELECT fact FROM facts WHERE source_id=$1 AND source_markdown_slug=$2
         AND expired_at IS NULL AND superseded_by IS NULL AND (valid_until IS NULL OR valid_until > now())`, [row.source_id, row.slug])).map(f => f.fact).sort();
-      if (JSON.stringify(liveFacts) !== JSON.stringify(dbFacts)) this.violate({ class: 'projection_drift', detail: `${stage}: ${row.source_id}/${row.slug} facts fence ${JSON.stringify(liveFacts)} != rows ${JSON.stringify(dbFacts)}` });
+      await this.checkFence(stage, row, content, 'facts', liveFacts, dbFacts, page.revision);
     }
     const [orphans] = await this.q<{ takes: number; timeline: number }>(`SELECT
       (SELECT count(*)::int FROM takes t WHERE NOT EXISTS (SELECT 1 FROM pages p WHERE p.id=t.page_id)) AS takes,

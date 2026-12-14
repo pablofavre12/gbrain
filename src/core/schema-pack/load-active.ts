@@ -37,8 +37,7 @@ import {
   type ResolutionInput,
   type ResolutionResult,
 } from './registry.ts';
-import { isBundledPackName } from './bundled.ts';
-import { isValidPackName } from './mutate.ts';
+import { isBundledPackName, isValidPackName } from './bundled.ts';
 import { bundledPackPath } from './bundled-assets.ts';
 
 /**
@@ -61,21 +60,6 @@ export interface LoadActivePackInput {
   gbrainYml?: string;
   /** Tier-4 brain-wide DB config (overrides tier 6 file-plane). */
   dbConfig?: string;
-}
-
-/** Minimal engine surface needed to resolve DB-plane schema-pack config. */
-export interface SchemaPackConfigReader {
-  getConfig(key: string): Promise<string | null | undefined>;
-}
-
-export interface LoadActivePackForEngineInput
-  extends Omit<LoadActivePackInput, 'dbConfig' | 'perSourceDb'> {
-  engine: SchemaPackConfigReader;
-}
-
-export interface ActivePackForEngine {
-  pack: ResolvedPack;
-  resolution: ResolutionResult;
 }
 
 /**
@@ -327,19 +311,4 @@ function buildResolutionInput(input: LoadActivePackInput): ResolutionInput {
     gbrainYml: input.gbrainYml,
     homeConfig,
   };
-}
-
-function normalizeConfigValue(value: string | null | undefined): string | undefined {
-  const normalized = value?.trim();
-  return normalized || undefined;
-}
-
-export async function loadActivePackForEngine(input: LoadActivePackForEngineInput): Promise<ActivePackForEngine> {
-  const perSourceDb = new Map<string, string>();
-  if (input.sourceId) {
-    const value = normalizeConfigValue(await input.engine.getConfig(`schema_pack.source.${input.sourceId}`));
-    if (value) perSourceDb.set(input.sourceId, value);
-  }
-  const resolved = { ...input, dbConfig: normalizeConfigValue(await input.engine.getConfig('schema_pack')), perSourceDb };
-  return { pack: await loadActivePack(resolved), resolution: resolveActivePackNameOnly(resolved) };
 }

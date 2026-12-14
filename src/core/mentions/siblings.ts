@@ -1,3 +1,4 @@
+import { pageAclFilter } from '../search/page-acl.ts';
 /**
  * Identity siblings: pages in one source whose titles name the same subject
  * under different prefixes ("Account sheet: Widget Co" and "CRM record:
@@ -18,6 +19,7 @@
  */
 
 import type { BrainEngine } from '../engine.ts';
+import { rethrowCapabilityRefusal } from '../engine-capability-refusal.ts';
 import { normalizeAlias } from '../search/alias-normalize.ts';
 import { canonicalTypeOf, linkableTypesFor, loadSourcePack, readMentionPolicy, type MentionPolicy, type PackTypes } from './policy.ts';
 import { titleName } from './aliases.ts';
@@ -72,16 +74,16 @@ export async function readIdentitySiblings(engine: BrainEngine, sourceId: string
     if (!policy.siblingMerge) return { pages: [], capped: false, verdict: 'disabled' };
     const pack = opts.pack !== undefined ? opts.pack : await loadSourcePack(engine, sourceId);
     const types = linkableTypesFor(pack, policy);
-    const { privatePagesFilterFragment } = await import('../search/private-visibility.ts');
+    const { privatePagesFilterForCaller } = await import('../search/private-visibility.ts');
     const { quarantineFilterFragment } = await import('../quarantine.ts');
-    const privacy = (opts.excludePrivate ? ` AND ${privatePagesFilterFragment('pages')}` : '')
+    const privacy = (opts.excludePrivate ? ` AND ${privatePagesFilterForCaller('pages')}` : '')
       + (opts.excludeQuarantined ? ` AND ${quarantineFilterFragment('pages')}` : '');
     const like = `%: ${subject.replace(/[\\%_]/g, m => `\\${m}`)}`;
     const rows = await engine.executeRaw<{ slug: string; title: string | null; type: string | null; identity: unknown }>(
       `SELECT slug, title, type, frontmatter->>'identity' AS identity FROM pages
         WHERE source_id = $1 AND deleted_at IS NULL AND type = ANY($2::text[])
           AND (lower(title) = $3 OR lower(title) LIKE $4)${privacy}
-          AND ($5::text[] IS NULL OR acl_subject_ids IS NULL OR acl_subject_ids && $5::text[])
+          AND ($5::text[] IS NULL OR ${pageAclFilter('pages', '$5')})
         ORDER BY slug LIMIT ${SIBLING_GROUP_CAP + 2}`,
       [sourceId, types, subject, like, opts.aclSubjectIds ?? null]);
     const members = rows.filter(r => normalizeAlias(titleName(r.title ?? '')) === subject);
@@ -107,12 +109,12 @@ export async function siblingCanonical(engine: BrainEngine, sourceId: string, sl
   try {
     const policy = await readMentionPolicy(engine);
     if (!policy.siblingMerge) return null;
-    const { privatePagesFilterFragment } = await import('../search/private-visibility.ts');
+    const { privatePagesFilterForCaller } = await import('../search/private-visibility.ts');
     const rows = await engine.executeRaw<{ slug: string; title: string | null; type: string | null; identity: unknown }>(
       `SELECT slug, title, type, frontmatter->>'identity' AS identity FROM pages
-        WHERE source_id = $1 AND deleted_at IS NULL AND slug = ANY($2::text[])${opts.excludePrivate ? ` AND ${privatePagesFilterFragment('pages')}` : ''}
-          AND ($3::text[] IS NULL OR acl_subject_ids IS NULL OR acl_subject_ids && $3::text[])`,
-      [sourceId, unique,opts.aclSubjectIds ?? null]);
+        WHERE source_id = $1 AND deleted_at IS NULL AND slug = ANY($2::text[])${opts.excludePrivate ? ` AND ${privatePagesFilterForCaller('pages')}` : ''}
+          AND ($3::text[] IS NULL OR ${pageAclFilter('pages', '$3')})`,
+      [sourceId, unique, opts.aclSubjectIds ?? null]);
     if (rows.length !== unique.length) return null;
     const pack = await loadSourcePack(engine, sourceId);
     const types = new Set(linkableTypesFor(pack, policy));
@@ -125,16 +127,54 @@ export async function siblingCanonical(engine: BrainEngine, sourceId: string, sl
 
 /**
  * Every `entity_slug` facts about this page may be stored under: the page,
- * its identity siblings and the slug of its title subject (what a fact saved
- * by name got before its siblings resolved). The entity card and recall read
- * all of them, so a saved fact shows up whichever sibling a reader asks for.
+ * its identity siblings, the slug of its title subject (what a fact saved
+ * by name got before its siblings resolved) and its bare basename
+ * (`companies/acme-example` -> `acme-example`, what a fact saved before the
+ * page existed got, #4828) when no other page claims that basename. The
+ * entity card and recall read all of them, so a saved fact shows up whichever
+ * sibling a reader asks for.
  */
 export async function factEntitySlugs(engine: BrainEngine, sourceId: string, slug: string, opts: { aclSubjectIds?: string[]; excludePrivate?: boolean } = {}): Promise<string[]> {
   const [page] = await engine.executeRaw<{ title: string | null }>(
-    'SELECT title FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL AND ($3::text[] IS NULL OR acl_subject_ids IS NULL OR acl_subject_ids && $3::text[])', [sourceId, slug,opts.aclSubjectIds ?? null]).catch(() => []);
-  if (!page) return [slug];
+    `SELECT title FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL AND ($3::text[] IS NULL OR ${pageAclFilter('pages', '$3')})`, [sourceId, slug, opts.aclSubjectIds ?? null]).catch(() => []);
+  const folded = await unheldFoldedSlug(engine, sourceId, slug);
+  if (!page) return folded ? [slug, folded] : [slug];
   const siblings = await readIdentitySiblings(engine, sourceId, { slug, title: page.title }, { excludePrivate: opts.excludePrivate ?? true, aclSubjectIds: opts.aclSubjectIds });
   const { slugify } = await import('../entities/resolve.ts');
   const subject = slugify(titleName(page.title ?? ''));
-  return [...new Set([slug, ...siblings.pages.map(p => p.slug), ...(subject && subject !== slug ? [subject] : [])])];
+  const basename = await unclaimedBasename(engine, sourceId, slug);
+  return [...new Set([slug, ...siblings.pages.map(p => p.slug), ...(subject && subject !== slug ? [subject] : []), ...(basename ? [basename] : []), ...(folded ? [folded] : [])])];
+}
+
+/**
+ * The accent-folded spelling of an accented path slug (`people/ünal-example` -> `people/unal-example`), what a fact saved by
+ * that reference got before the entity resolver kept accents (memory-07), so those facts stay readable. Null when the slug
+ * has no accent, or a live page holds the folded slug (a different entity's facts).
+ */
+async function unheldFoldedSlug(engine: BrainEngine, sourceId: string, slug: string): Promise<string | null> {
+  if (!slug.includes('/') || !/[^\x00-\x7f]/.test(slug)) return null;
+  const { fallbackSlugify } = await import('../entities/resolve.ts');
+  const folded = fallbackSlugify(slug);
+  if (!folded || folded === slug) return null;
+  try {
+    return (await engine.getPage(folded, { sourceId })) === null ? folded : null;
+  } catch (err) { // silent-read-ok: a folded slug whose holder cannot be read is not offered, so another entity's facts never show
+    rethrowCapabilityRefusal(err);
+    return null;
+  }
+}
+
+/** The page's bare basename, when its directory is in NAME_KEY_PAGE_DIRS and no page sits at it or at the same basename under another name-key directory. */
+async function unclaimedBasename(engine: BrainEngine, sourceId: string, slug: string): Promise<string | null> {
+  const cut = slug.lastIndexOf('/');
+  if (cut <= 0) return null;
+  const dir = slug.slice(0, cut);
+  const basename = slug.slice(cut + 1);
+  if (!basename) return null;
+  const { NAME_KEY_PAGE_DIRS } = await import('../entities/basename-dirs.ts');
+  if (!(NAME_KEY_PAGE_DIRS as readonly string[]).includes(dir)) return null;
+  const claimants = [basename, ...NAME_KEY_PAGE_DIRS.map(d => `${d}/${basename}`)].filter(s => s !== slug);
+  const rows = await engine.executeRaw<{ slug: string }>(
+    'SELECT slug FROM pages WHERE source_id = $1 AND deleted_at IS NULL AND slug = ANY($2::text[]) LIMIT 1', [sourceId, claimants]).catch(() => null);
+  return rows && rows.length === 0 ? basename : null;
 }

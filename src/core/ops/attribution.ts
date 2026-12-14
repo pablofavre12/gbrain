@@ -17,8 +17,9 @@ import { opError, type Operation, type OperationContext } from './contract.ts';
 import type { McpCall } from '../agent-output.ts';
 import { opTransport, paramUse, readFix } from './op-fix.ts';
 import { readHolders, readPolicyOpts } from './context.ts';
+import { isPageHiddenByRederive } from '../eligibility/sql.ts';
 import { storedTrustTier, type TrustTier, type WriteOrigin } from '../trust/tier.ts';
-import { privateProvenanceFilterFragment } from '../search/private-visibility.ts';
+import { ownerOnlyTakeAllowedSql, ownerOnlyTimelineAllowedSql, privateFactFilterForReader, worldOnlyFacts } from '../search/private-visibility.ts';
 
 const DOCS = 'docs/mcp/ADMIN.md#write-attribution';
 
@@ -32,10 +33,17 @@ interface StoredAttribution {
 
 interface StoredTrust { trust_tier: string | null; write_origin: unknown }
 /** jsonb reads back as an object on both engines; a text-shaped value (a driver path that hands jsonb back undecoded) is parsed. */
-function originObject(value: unknown): WriteOrigin | null {
+function originObject(value: unknown, remote = false): WriteOrigin | null {
   if (value === null || value === undefined) return null;
-  if (typeof value === 'string') { try { return JSON.parse(value) as WriteOrigin; } catch { return null; } }
-  return typeof value === 'object' ? value as WriteOrigin : null;
+  let obj: WriteOrigin | null = null;
+  if (typeof value === 'string') { try { obj = JSON.parse(value) as WriteOrigin; } catch { return null; } }
+  else if (typeof value === 'object') obj = value as WriteOrigin;
+  if (!obj) return null;
+  if (remote && typeof obj.source_uri === 'string' && /^file:/i.test(obj.source_uri.trim())) {
+    const { source_uri: _redacted, ...rest } = obj;
+    return rest;
+  }
+  return obj;
 }
 
 const iso = (value: Date | string | null | undefined): string | null =>
@@ -52,8 +60,8 @@ export async function resolveWriteAttributions(engine: BrainEngine, stored: Stor
   const requestIds = [...new Set(stored.map(s => s.request_id).filter((id): id is string => !!id))];
   const localIds = [...ids('local_cli'), ...ids('local_stdio')];
   const [requests, clients, tokens, writers] = await Promise.all([
-    requestIds.length ? engine.executeRaw<{ id: string; operation: string; completed_at: Date | string | null }>(
-      'SELECT id::text AS id, operation, completed_at FROM persistence_requests WHERE id = ANY($1::uuid[])', [requestIds]) : [],
+    requestIds.length ? engine.executeRaw<{ id: string; operation: string; completed_at: Date | string | null; agent_label: string | null }>(
+      "SELECT id::text AS id, operation, completed_at, authority->>'agentLabel' AS agent_label FROM persistence_requests WHERE id = ANY($1::uuid[])", [requestIds]) : [],
     ids('oauth_client').length ? engine.executeRaw<{ id: string; name: string }>(
       'SELECT client_id AS id, client_name AS name FROM oauth_clients WHERE client_id = ANY($1::text[])', [ids('oauth_client')]) : [],
     ids('legacy_token').length ? engine.executeRaw<{ id: string; name: string }>(
@@ -76,6 +84,7 @@ export async function resolveWriteAttributions(engine: BrainEngine, stored: Stor
       principal: s.principal_kind && s.principal_id
         ? { kind: s.principal_kind, id: s.principal_id, name: names.get(`${s.principal_kind}:${s.principal_id}`) ?? null } : null,
       at: iso(request?.completed_at ?? s.at),
+      ...(request?.agent_label ? { agent_label: request.agent_label } : {}),
       origin: s.request_id ? 'request' : 'maintenance',
     };
   });
@@ -137,12 +146,12 @@ const get_write_attribution: Operation = {
   description: 'Admin read: who created and who last changed a page, or one of its facts, takes or timeline entries. '
     + 'Each attribution names the request id, operation, principal (kind, id, current name), time and origin '
     + '(request, maintenance or unrecorded), plus the row\'s trust_tier and write_origin (for derived rows, the inputs that set the tier). '
-    + 'Remote callers stay inside their source grant and see only world facts.',
+    + 'Remote callers stay inside their source grant and see only world facts, except credentials bound to the brain owner.',
   params: {
     slug: { type: 'string', required: true, description: 'Slug of the page to attribute (or the page that holds the fact, take or timeline entry).' },
-    fact: { type: 'number', description: 'Attribute this fact id (a fact about or fenced on the page) instead of the page.' },
-    take: { type: 'number', description: 'Attribute the take at this row number of the page\'s takes table.' },
-    timeline: { type: 'number', description: 'Attribute this timeline entry id of the page.' },
+    fact: { type: 'number', minimum: 1, description: 'Attribute this fact id (a fact about or fenced on the page) instead of the page.' },
+    take: { type: 'number', minimum: 1, description: 'Attribute the take at this row number of the page\'s takes table.' },
+    timeline: { type: 'number', minimum: 1, description: 'Attribute this timeline entry id of the page.' },
     versions: { type: 'boolean', description: 'Also list every version snapshot with who wrote and who archived it.' },
   },
   scope: 'admin',
@@ -160,7 +169,7 @@ const get_write_attribution: Operation = {
     }
     const policy = await readPolicyOpts(ctx);
     const page = await ctx.engine.getPage(slug, policy);
-    if (!page?.id) {
+    if (!page?.id || await isPageHiddenByRederive(ctx.engine, page)) {
       throw opError('page_not_found', `No page '${slug}' is visible to this caller.`,
         'Find the exact slug by searching (fix), then call again with it. Pages outside your source grant read as missing.',
         { docs: DOCS, ...(SLUG.test(slug) ? { fix: readFix('Searches for pages near the slug you passed.', { argv: ['gbrain', 'search', slug], mcp: { tool: 'search', arguments: { query: slug } } }) } : {}) });
@@ -206,7 +215,7 @@ const get_write_attribution: Operation = {
     return {
       target, created: createdView, last: lastView,
       // CEO-1: the stored tier and its origin record (for a derived row, a bounded sample of the inputs that set it).
-      trust_tier: storedTrustTier(trust.trust_tier), write_origin: originObject(trust.write_origin),
+      trust_tier: storedTrustTier(trust.trust_tier), write_origin: originObject(trust.write_origin, ctx.remote !== false),
       live_revision: { knowledge_revision: live?.revision ?? null, written_by: liveView },
       ...(versions ? { versions } : {}),
     };
@@ -221,17 +230,17 @@ function rowTarget(ctx: OperationContext, pageId: number, slug: string, sourceId
   if (ids.fact !== undefined) {
     return { kind: 'fact', label: `fact #${ids.fact}`, list: { tool: 'recall', arguments: { entity: slug } },
       sql: `SELECT id, ${cols} FROM facts WHERE id = $1 AND source_id = $2 AND (entity_slug = $3 OR source_markdown_slug = $3)
-        ${ctx.remote === false ? '' : "AND visibility = 'world'"} ${excludePrivate ? `AND ${privateProvenanceFilterFragment('facts')}` : ''}`, params: [ids.fact, sourceId, slug] };
+        ${worldOnlyFacts(ctx.remote) ? "AND visibility = 'world'" : ''} ${excludePrivate ? `AND ${privateFactFilterForReader('facts')}` : ''}`, params: [ids.fact, sourceId, slug] };
   }
   if (ids.take !== undefined) {
     const holders = readHolders(ctx);
     return { kind: 'take', label: `take at row ${ids.take}`, list: { tool: 'takes_list', arguments: { page_slug: slug } },
-      sql: `SELECT id, ${cols} FROM takes WHERE page_id = $1 AND row_num = $2 ${holders ? 'AND holder = ANY($3::text[])' : ''}`,
+      sql: `SELECT id, ${cols} FROM takes WHERE page_id = $1 AND row_num = $2 ${holders ? 'AND holder = ANY($3::text[])' : ''}${excludePrivate ? ownerOnlyTakeAllowedSql('takes') : ''}`,
       params: holders ? [pageId, ids.take, holders] : [pageId, ids.take] };
   }
   if (ids.timeline !== undefined) {
     return { kind: 'timeline_entry', label: `timeline entry #${ids.timeline}`, list: { tool: 'get_timeline', arguments: { slug } },
-      sql: `SELECT id, ${cols} FROM timeline_entries WHERE id = $1 AND page_id = $2`, params: [ids.timeline, pageId] };
+      sql: `SELECT id, ${cols} FROM timeline_entries WHERE id = $1 AND page_id = $2${excludePrivate ? ownerOnlyTimelineAllowedSql('timeline_entries') : ''}`, params: [ids.timeline, pageId] };
   }
   return undefined;
 }

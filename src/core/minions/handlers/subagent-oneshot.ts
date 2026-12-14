@@ -31,11 +31,12 @@
  * a completed result.
  */
 
-import { retainToolWriteRequestId, awaitCommittedToolWrite, isPendingToolWrite } from '../tool-write-identity.ts';
+import { retainToolWriteRequestId, awaitCommittedToolWrite, assertToolWriteCommitted, isPendingToolWrite } from '../tool-write-identity.ts';
+import { pageBatchChildRequestId } from '../../persistence/page-batch-id.ts';
 import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../../engine.ts';
 import type { MinionJobContext, SubagentHandlerData, SubagentResult, ToolDef, ContentBlock, OneshotFallbackReason } from '../types.ts';
-import { chat as gatewayChat, type ChatResult } from '../../ai/gateway.ts';
+import { chat as gatewayChat, type ChatMessage, type ChatResult } from '../../ai/gateway.ts';
 import { parseLlmJson } from '../../llm-json.ts';
 import { PAGE_SLUG_SEG } from '../../cjk.ts';
 import { matchesSlugAllowList } from '../../ops/context.ts';
@@ -115,6 +116,9 @@ If nothing in the transcript meets the bar (Task D), respond with:
 {"pages": [], "skipped": true, "skip_reason": "<one line>"}
 
 Hard rules: at most ${MAX_PAGES_PER_RESPONSE} pages; slugs are lowercase, hyphen-separated, slash-delimited, no underscores, no file extensions; never invent wikilink targets that are not in LINK CANDIDATES or this response. Every field, especially body, must be a valid JSON string: escape quotes, backslashes, and line breaks; never place unescaped quotes or literal newlines inside a string.`;
+
+/** #9648: the one follow-up turn sent when the first answer is prose with no JSON at all. */
+export const ONESHOT_REASK = 'Your reply was not the JSON object the system message requires. Reply again with only that JSON object and nothing else. If nothing in the transcript meets the bar, reply {"pages": [], "skipped": true, "skip_reason": "<one line>"}.';
 
 export interface OneshotPage {
   slug: string;
@@ -213,6 +217,11 @@ export interface OneshotArgs {
   turnTimeoutMs?: number;
   /** The deferEmbeds-enabled brain_put_page ToolDef (same executor as the loop). */
   putPageTool: ToolDef | undefined;
+  /**
+   * GBRA-60: a trusted dream child's put_pages ToolDef; when set the pages are written as one batch (a Postgres
+   * consumer publishes them as one group), each still settled on its own ledger row under its batch child request id.
+   */
+  putPagesTool?: ToolDef;
   leaseKey: string;
   maxConcurrent: number;
   leaseTtlMs: number;
@@ -243,12 +252,68 @@ function isAbortShaped(e: unknown): boolean {
   return isAbortError(e) || (e instanceof Error && /\babort|\btimed?[ _-]?out/i.test(e.message));
 }
 
-interface LedgerRow { tool_use_id: string; ordinal: number | null; status: string; slug: string | null; content: string | null; request_id: string | null; skip_reason: string | null }
+interface LedgerRow { tool_use_id: string; ordinal: number | null; status: string; slug: string | null; content: string | null; request_id: string | null; skip_reason: string | null;
+  batch_id: string | null }
+
+/**
+ * The oneshot writes, each with the ledger row banked before it executes. Each page is ALWAYS serialized with the
+ * pinned type + parsed title: model-supplied frontmatter was stripped at parse time (R3-1), so no body can smuggle its
+ * own keys past normalization. GBRA-60: a trusted dream child (`dreamOutput`; a delegated job never reads a transcript
+ * path from its data) writes each page verified and stamped, so it is committed once, and its row records the
+ * verification for postprocessing; with a batch each page's request id is its batch child id, so its row reads like a
+ * put_page's.
+ */
+async function planOneshotWrites(engine: BrainEngine, jobId: number, dreamOutput: SubagentHandlerData['dream_output'], sourceId: string,
+  pages: OneshotPage[], batchId: string | null) {
+  const inv8 = randomUUID().replace(/-/g, '').slice(0, 8);
+  const drafts = pages.map(page => ({ slug: page.slug, content: serializeMarkdown({}, page.body, '', { type: page.type as PageType, title: page.title, tags: [] }) }));
+  const verified = dreamOutput ? await (await import('../../cycle/synthesize-child-verify.ts')).verifyChildPages(engine, dreamOutput, sourceId, drafts) : null;
+  return drafts.map((draft, i) => {
+    const toolUseId = `${ONESHOT_TOOL_USE_ID_PREFIX}${inv8}-p${i}`;
+    const input = { slug: draft.slug, content: verified?.[i]!.content ?? draft.content, ...(batchId ? { request_id: pageBatchChildRequestId(batchId, i) } : {}) };
+    retainToolWriteRequestId(input, jobId, 1, i, toolUseId, 'brain_put_page');
+    return { toolUseId, input, ledger: { ...input, ...(batchId ? { batch_id: batchId } : {}), ...(verified ? { dream_verify: verified[i]!.verification } : {}) } };
+  });
+}
+
+/**
+ * GBRA-60: the pages of one oneshot invocation written as one put_pages batch. The first page's write sends the whole
+ * batch (resent under the same request id while any page is still pending, which admits nothing new); each page then
+ * settles from its own entry, so a refused page fails alone and a committed one carries its state and revision.
+ */
+function batchPageWriter(ctx: MinionJobContext, engine: BrainEngine, tool: ToolDef, batchId: string, pages: Array<{ slug: string; content: string }>) {
+  let sent: Promise<Array<Record<string, unknown>>> | undefined;
+  return async (index: number): Promise<unknown> => {
+    const all = sent ??= awaitCommittedToolWrite(ctx, 'brain_put_page', async (): Promise<Array<Record<string, unknown>>> => {
+      const receipt = await tool.execute({ request_id: batchId, pages: pages.map(({ slug, content }) => ({ slug, content })) },
+        { engine, jobId: ctx.id, remote: true, signal: ctx.signal }) as { pages?: Array<Record<string, unknown>> };
+      const entries = receipt.pages ?? [];
+      for (const entry of entries) {
+        if (['queued', 'running', 'recovering'].includes(String(entry.state))) assertToolWriteCommitted({ request_id: entry.request_id, state: entry.state, retry_after_ms: 1000 }, 'brain_put_page');
+      }
+      return entries;
+    }) as Promise<Array<Record<string, unknown>>>;
+    const entry = (await all)[index];
+    if (entry?.state === 'committed') return entry;
+    const message = (entry?.error as { message?: unknown } | undefined)?.message;
+    throw new Error(`brain_put_pages: page ${index} ${typeof message === 'string' ? message : `ended ${String(entry?.state ?? 'not_admitted')}`}`);
+  };
+}
+
+/**
+ * GBRA-60: recovery's writer for each batch among a ledger's pending rows: the whole batch replayed under its request
+ * id (nothing is written twice), its pages taken from every row of the batch in page order.
+ */
+function ledgerBatchWriters(ctx: MinionJobContext, engine: BrainEngine, tool: ToolDef | undefined, ledger: LedgerRow[]) {
+  const writers = new Map<string, ReturnType<typeof batchPageWriter>>();
+  return (id: string) => writers.get(id) ?? writers.set(id, batchPageWriter(ctx, engine, tool!, id, ledger.filter(row => row.batch_id === id)
+    .sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0)).map(row => ({ slug: row.slug ?? '', content: row.content ?? '' })))).get(id)!;
+}
 
 async function loadOneshotLedger(engine: BrainEngine, jobId: number): Promise<LedgerRow[]> {
   return engine.executeRaw<LedgerRow>(
     `SELECT tool_use_id, ordinal, status, input->>'slug' AS slug, input->>'content' AS content, input->>'request_id' AS request_id,
-            input->>'skip_reason' AS skip_reason
+            input->>'skip_reason' AS skip_reason, input->>'batch_id' AS batch_id
        FROM subagent_tool_executions
       WHERE job_id = $1 AND tool_use_id LIKE $2
       ORDER BY id`,
@@ -285,19 +350,20 @@ export async function runSubagentOneshot(args: OneshotArgs): Promise<OneshotOutc
     // ledger would finalize 'completed' with zero pages — the exact
     // completed-means-zero-pages class #4217 exists to kill (flagged
     // independently by two ship reviewers).
+    const batchOf = ledgerBatchWriters(ctx, engine, args.putPagesTool, priorLedger);
     for (const row of priorLedger) {
       if (row.status !== 'pending') continue;
       const input = { slug: row.slug ?? '', content: row.content ?? '', ...(row.request_id ? { request_id: row.request_id } : {}) };
       retainToolWriteRequestId(input, ctx.id, 1, row.ordinal ?? 0, row.tool_use_id, 'brain_put_page');
-      if (!putPageTool || !input.slug || !input.content) {
+      if ((row.batch_id ? !args.putPagesTool : !putPageTool) || !input.slug || !input.content) {
         await persistToolExecFailed(engine, ctx.id, 1, row.ordinal ?? 0, row.tool_use_id, 'brain_put_page', input,
           'oneshot recovery: pending write could not be re-executed (missing tool or ledger input)');
         row.status = 'failed';
         continue;
       }
       try {
-        const output = await awaitCommittedToolWrite(ctx, 'brain_put_page',
-          () => putPageTool.execute(input, { engine, jobId: ctx.id, remote: true, signal: ctx.signal }));
+        const output = row.batch_id ? await batchOf(row.batch_id)(row.ordinal ?? 0) : await awaitCommittedToolWrite(ctx, 'brain_put_page',
+          () => putPageTool!.execute(input, { engine, jobId: ctx.id, remote: true, signal: ctx.signal }));
         await persistToolExecComplete(engine, ctx.id, 1, row.ordinal ?? 0, row.tool_use_id, output);
         row.status = 'complete';
       } catch (e) {
@@ -349,86 +415,96 @@ export async function runSubagentOneshot(args: OneshotArgs): Promise<OneshotOutc
     return { kind: 'fallback', reason: 'no_put_page_tool' };
   }
 
-  // ── Single provider call under a rate lease + sub-budget (OV-9) ─────────
+  // ── One provider call, and at most one re-ask, under a rate lease + sub-budget (OV-9) ─────────
   const budgetMs = args._budgetMs ?? (ctx.deadlineAtMs
     ? Math.min(args.turnTimeoutMs ?? ONESHOT_CALL_BUDGET_MS, Math.max(30_000, Math.floor((ctx.deadlineAtMs - Date.now()) / 4)))
     : ONESHOT_CALL_BUDGET_MS);
-  // Lease TTL must OUTLIVE the call it guards: the sub-budget hard-bounds
-  // the call (AbortSignal.timeout below), so ttl = budget + slack. With the
-  // bare 120s default TTL a 300s call's lease would be pruned mid-flight and
-  // the next acquirer would over-admit past maxConcurrent.
-  const lease = await acquireLease(engine, args.leaseKey, ctx.id, args.maxConcurrent, {
-    ttlMs: Math.max(args.leaseTtlMs, budgetMs + 30_000),
-  });
-  if (!lease.acquired) {
-    // A full bucket is a scheduling condition, not a model failure — throw
-    // RateLeaseUnavailableError so the worker / inline drain requeue the job
-    // WITHOUT burning an attempt (never fall back: the fallback would hit
-    // the same full bucket sixteen times over).
-    throw new RateLeaseUnavailableError(args.leaseKey, lease.activeCount, lease.maxConcurrent);
-  }
   const budgetAbort = AbortSignal.timeout(budgetMs);
   const callSignal = ctx.signal ? AbortSignal.any([ctx.signal, budgetAbort]) : budgetAbort;
-
-  let chatResult: ChatResult;
+  const messages: ChatMessage[] = [{ role: 'user', content: data.prompt }];
+  const tokens = { in: 0, out: 0, cache_read: 0, cache_create: 0 };
   const t0 = Date.now();
-  logSubagentHeartbeat({ job_id: ctx.id, event: 'llm_call_started', turn_idx: 0, mode: 'oneshot' });
-  try {
-    chatResult = await chat({
-      model,
-      system: ONESHOT_SYSTEM,
-      messages: [{ role: 'user', content: data.prompt }],
-      maxTokens: args.maxOutputTokens,
-      abortSignal: callSignal,
-      timeoutMs: budgetMs,
-      // cacheSystem marks the system block as a cache breakpoint. Note:
-      // ONESHOT_SYSTEM alone is under Anthropic's ~1024-token cache minimum,
-      // so cross-job prefix hits only materialize on providers/models with a
-      // lower floor — harmless no-op otherwise.
-      cacheSystem: true,
+  let chatResult!: ChatResult;
+  for (let turn = 0; ; turn++) {
+    // Lease TTL must OUTLIVE the call it guards: the sub-budget hard-bounds
+    // the call (AbortSignal.timeout below), so ttl = budget + slack. With the
+    // bare 120s default TTL a 300s call's lease would be pruned mid-flight and
+    // the next acquirer would over-admit past maxConcurrent.
+    const lease = await acquireLease(engine, args.leaseKey, ctx.id, args.maxConcurrent, {
+      ttlMs: Math.max(args.leaseTtlMs, budgetMs + 30_000),
     });
-  } catch (err) {
-    if (budgetAbort.aborted && !(ctx.signal?.aborted) && isAbortShaped(err)) {
-      // The oneshot sub-budget expired — the agentic fallback still has the
-      // rest of the job budget (OV-9). Never charge a slow single call
-      // against the whole job.
-      logSubagentHeartbeat({ job_id: ctx.id, event: 'oneshot_timeout', turn_idx: 0, ms_elapsed: Date.now() - t0 });
-      return { kind: 'fallback', reason: 'oneshot_timeout' };
+    if (!lease.acquired) {
+      // The re-ask keeps the first answer rather than requeue a job that already paid for a call.
+      if (turn > 0) break;
+      // A full bucket is a scheduling condition, not a model failure — throw
+      // RateLeaseUnavailableError so the worker / inline drain requeue the job
+      // WITHOUT burning an attempt (never fall back: the fallback would hit
+      // the same full bucket sixteen times over).
+      throw new RateLeaseUnavailableError(args.leaseKey, lease.activeCount, lease.maxConcurrent);
     }
-    // Same terminal classification as the gateway-loop path's
-    // runLoopConvertingLeaseLoss (subagent.ts): `chat()` here is the SAME
-    // gateway.chat() entrypoint, so a 400 "prompt is too long" arrives
-    // normalizeAIError()-wrapped the same way — isPromptTooLongError() walks
-    // the `.cause` chain to still match the SDK's inner shape. Without this,
-    // a prompt-too-long condition on the oneshot dispatch path retries like
-    // any other transient failure up to max_stalled, recreating the same
-    // dream-cycle queue-clog class the legacy and gateway-loop paths already
-    // fast-fail on.
-    // Single walk: extractPromptTooLongDetail is non-null exactly when
-    // isPromptTooLongError matches (both wrap the same matcher).
-    const detail = extractPromptTooLongDetail(err);
-    if (detail !== null) {
-      throw new UnrecoverableError(`prompt_too_long: ${detail}`);
+    logSubagentHeartbeat({ job_id: ctx.id, event: 'llm_call_started', turn_idx: turn, mode: 'oneshot' });
+    try {
+      chatResult = await chat({
+        model,
+        system: ONESHOT_SYSTEM,
+        messages,
+        maxTokens: args.maxOutputTokens,
+        abortSignal: callSignal,
+        timeoutMs: budgetMs,
+        // cacheSystem marks the system block as a cache breakpoint. Note:
+        // ONESHOT_SYSTEM alone is under Anthropic's ~1024-token cache minimum,
+        // so cross-job prefix hits only materialize on providers/models with a
+        // lower floor — harmless no-op otherwise.
+        cacheSystem: true,
+      });
+    } catch (err) {
+      if (budgetAbort.aborted && !(ctx.signal?.aborted) && isAbortShaped(err)) {
+        // The oneshot sub-budget expired — the agentic fallback still has the
+        // rest of the job budget (OV-9). Never charge a slow single call
+        // against the whole job.
+        logSubagentHeartbeat({ job_id: ctx.id, event: 'oneshot_timeout', turn_idx: 0, ms_elapsed: Date.now() - t0 });
+        return { kind: 'fallback', reason: 'oneshot_timeout' };
+      }
+      // A failed re-ask (prompt_too_long from the longer context, or a transport error) keeps the first answer.
+      if (turn > 0 && !ctx.signal?.aborted) break;
+      // Same terminal classification as the gateway-loop path's
+      // runLoopConvertingLeaseLoss (subagent.ts): `chat()` here is the SAME
+      // gateway.chat() entrypoint, so a 400 "prompt is too long" arrives
+      // normalizeAIError()-wrapped the same way — isPromptTooLongError() walks
+      // the `.cause` chain to still match the SDK's inner shape. Without this,
+      // a prompt-too-long condition on the oneshot dispatch path retries like
+      // any other transient failure up to max_stalled, recreating the same
+      // dream-cycle queue-clog class the legacy and gateway-loop paths already
+      // fast-fail on.
+      // Single walk: extractPromptTooLongDetail is non-null exactly when
+      // isPromptTooLongError matches (both wrap the same matcher).
+      const detail = extractPromptTooLongDetail(err);
+      if (detail !== null) {
+        throw new UnrecoverableError(`prompt_too_long: ${detail}`);
+      }
+      // Job-level abort or transport error: the job machinery owns these — a
+      // provider outage would break the fallback identically (don't double-pay).
+      throw err;
+    } finally {
+      await releaseLease(engine, lease.leaseId!).catch(() => { /* best-effort */ });
     }
-    // Job-level abort or transport error: the job machinery owns these — a
-    // provider outage would break the fallback identically (don't double-pay).
-    throw err;
-  } finally {
-    await releaseLease(engine, lease.leaseId!).catch(() => { /* best-effort */ });
-  }
 
-  await ctx.updateTokens({
-    input: chatResult.usage.input_tokens,
-    output: chatResult.usage.output_tokens,
-    cache_read: chatResult.usage.cache_read_tokens,
-  });
-  const tokens = {
-    in: chatResult.usage.input_tokens,
-    out: chatResult.usage.output_tokens,
-    cache_read: chatResult.usage.cache_read_tokens,
-    cache_create: chatResult.usage.cache_creation_tokens,
-  };
-  logSubagentHeartbeat({ job_id: ctx.id, event: 'llm_call_completed', turn_idx: 0, tokens: { in: tokens.in, out: tokens.out, cache_read: tokens.cache_read, cache_create: tokens.cache_create } });
+    await ctx.updateTokens({
+      input: chatResult.usage.input_tokens,
+      output: chatResult.usage.output_tokens,
+      cache_read: chatResult.usage.cache_read_tokens,
+    });
+    tokens.in += chatResult.usage.input_tokens;
+    tokens.out += chatResult.usage.output_tokens;
+    tokens.cache_read += chatResult.usage.cache_read_tokens;
+    tokens.cache_create += chatResult.usage.cache_creation_tokens;
+    logSubagentHeartbeat({ job_id: ctx.id, event: 'llm_call_completed', turn_idx: turn, tokens: { in: chatResult.usage.input_tokens, out: chatResult.usage.output_tokens, cache_read: chatResult.usage.cache_read_tokens, cache_create: chatResult.usage.cache_creation_tokens } });
+
+    // #9648: an answer in prose with no JSON at all is asked once for the JSON, so a skip is banked, not dead-lettered.
+    const stop = chatResult.stopReason, text = chatResult.text ?? '';
+    if (turn > 0 || stop === 'length' || stop === 'refusal' || stop === 'content_filter' || text.trim() === '' || text.includes('{')) break;
+    messages.push({ role: 'assistant', content: text }, { role: 'user', content: ONESHOT_REASK });
+  }
 
   // Post-call fallbacks carry the attempt's usage for the result rollup.
   const fb = (reason: OneshotFallbackReason): OneshotOutcome => ({ kind: 'fallback', reason, tokens });
@@ -534,17 +610,9 @@ export async function runSubagentOneshot(args: OneshotArgs): Promise<OneshotOutc
   }
 
   // ── Programmatic writes through the shared put_page executor ────────────
-  const inv8 = randomUUID().replace(/-/g, '').slice(0, 8);
-  const plannedWrites = parsed.pages.map((page, i) => {
-    // ALWAYS serialize with the pinned type + parsed title — model-supplied
-    // frontmatter was stripped at parse time (R3-1), so no body can smuggle
-    // its own keys past normalization.
-    const content = serializeMarkdown({}, page.body, '', { type: page.type as PageType, title: page.title, tags: [] });
-    const toolUseId = `${ONESHOT_TOOL_USE_ID_PREFIX}${inv8}-p${i}`;
-    const input = { slug: page.slug, content };
-    retainToolWriteRequestId(input, ctx.id, 1, i, toolUseId, 'brain_put_page');
-    return { toolUseId, input };
-  });
+  const batchId = args.putPagesTool ? randomUUID() : null;
+  const plannedWrites = await planOneshotWrites(engine, ctx.id, submitted ? undefined : data.dream_output, writeSourceId, parsed.pages, batchId);
+  const writeBatch = batchId ? batchPageWriter(ctx, engine, args.putPagesTool!, batchId, plannedWrites.map(w => w.input)) : null;
   // Bank the WHOLE batch as pending in ONE transaction BEFORE the first
   // write executes. Interleaved pending/execute would let a crash mid-batch
   // leave a truncated ledger, and recovery would then finalize 'completed'
@@ -562,7 +630,7 @@ export async function runSubagentOneshot(args: OneshotArgs): Promise<OneshotOutc
         `INSERT INTO subagent_tool_executions (job_id, message_idx, tool_use_id, tool_name, input, status, ordinal)
          VALUES ($1, 1, $2, 'brain_put_page', $3::text::jsonb, 'pending', $4)
          ON CONFLICT (job_id, message_idx, ordinal) DO NOTHING`,
-        [ctx.id, w.toolUseId, JSON.stringify(w.input), i],
+        [ctx.id, w.toolUseId, JSON.stringify(w.ledger), i],
       );
     }
   });
@@ -577,7 +645,7 @@ export async function runSubagentOneshot(args: OneshotArgs): Promise<OneshotOutc
     if (ctx.signal?.aborted) throw new DOMException('oneshot write loop aborted by job signal', 'AbortError');
     let output: unknown;
     try {
-      output = await awaitCommittedToolWrite(ctx, 'brain_put_page',
+      output = writeBatch ? await writeBatch(i) : await awaitCommittedToolWrite(ctx, 'brain_put_page',
         () => putPageTool.execute(input, { engine, jobId: ctx.id, remote: true, signal: ctx.signal }));
     } catch (e) {
       // Abort/transient-conn errors are not write verdicts (same rule as

@@ -1,4 +1,8 @@
+import { pageAclFilter } from '../search/page-acl.ts';
+import { alsoPrefixes } from './slug-params.ts';
+import { normalizeSlug } from '../utils.ts';
 import { submitPageMutation } from '../persistence/page-mutations.ts';
+import { recordFunnelEvent } from '../funnel.ts';
 import { MERGE_PRECONDITION_PARAMS, WRITE_REQUEST_PARAM } from '../persistence/params.ts';
 /**
  * Takes + think operation cluster — pure move from operations.ts (v0.46.x
@@ -10,6 +14,7 @@ import { MERGE_PRECONDITION_PARAMS, WRITE_REQUEST_PARAM } from '../persistence/p
 import { opError, type Operation, type OperationContext } from './contract.ts';
 import { MIN_TRUST_PARAM, resolveReadEligibility } from '../eligibility/policy.ts';
 import { stampRowTrust } from '../eligibility/stamp.ts';
+import { fenceTranscriptText, quotesTier, unquoteTranscriptText } from '../search/transcript-quote.ts';
 import { opTransport, paramUse } from './op-fix.ts';
 import {
   readPolicyOpts,
@@ -18,9 +23,10 @@ import {
   enforceClientSlugFence,
   validatePageSlug,
 } from './context.ts';
-import { embedQuery } from '../embedding.ts';
+import { embedQueryWithPrefix } from '../search/query-prefix.ts';
 import { ALL_SOURCES } from '../source-id.ts';
-import { privatePagesFilterFragment } from '../search/private-visibility.ts';
+import { ownerOnlyTakeAllowedSql, privatePagesFilterForCaller } from '../search/private-visibility.ts';
+import { keepRoomEvidence } from '../access/room.ts';
 
 /** Result pages whose takes D2 checks: the page a get_page read returned, or the first distinct pages of a search/query. */
 const HIDDEN_TAKES_PAGE_CAP = 3;
@@ -55,6 +61,24 @@ export async function takesHiddenFromResult(ctx: OperationContext, op: string, r
   const withTakes = counted.filter(c => c.count > 0);
   if (!withTakes.length) return null;
   return { pages: [...new Set(withTakes.map(c => c.slug))], count: withTakes.reduce((n, c) => n + c.count, 0) };
+}
+
+/** GST-687: a remote reader gets a claim below the owner's tier (an agent's take, an ingested one) quoted as its page's, with its free-text sources. */
+function quoteTakes<T extends { claim: string; page_slug: string; trust_tier: string; source?: string | null; resolved_source?: string | null }>(ctx: OperationContext, rows: T[]): Array<T | (T & { quoted: 'transcript' })> {
+  if (ctx.remote === false) return rows;
+  return rows.map(r => {
+    if (!quotesTier(r.trust_tier)) return r;
+    const fence = (text: string) => fenceTranscriptText(text, r.page_slug);
+    return { ...r, claim: fence(r.claim), ...(r.source ? { source: fence(r.source) } : {}), ...(r.resolved_source ? { resolved_source: fence(r.resolved_source) } : {}), quoted: 'transcript' as const };
+  });
+}
+
+/** #8377: a claim or source an agent copied out of a quoted takes read is written without the fence. */
+function unquotedTakeParams(ctx: OperationContext, p: Record<string, unknown>): Record<string, unknown> {
+  if (ctx.remote === false) return p;
+  const slug = normalizeSlug(String(p.slug));
+  const unquote = (key: string) => typeof p[key] === 'string' ? { [key]: unquoteTranscriptText(p[key] as string, slug) } : {};
+  return { ...p, ...unquote('claim'), ...unquote('source') };
 }
 
 // --- v0.28: Takes ---
@@ -95,7 +119,7 @@ const takes_list: Operation = {
       takesHoldersAllowList: readHolders(ctx),
       eligibility,
     });
-    return stampRowTrust(ctx.engine, 'takes', rows, r => r.id);
+    return quoteTakes(ctx, await stampRowTrust(ctx.engine, 'takes', rows, r => r.id));
   },
   cliHints: { name: 'takes-list' },
 };
@@ -120,7 +144,7 @@ const takes_search: Operation = {
       takesHoldersAllowList: readHolders(ctx),
       eligibility,
     });
-    return stampRowTrust(ctx.engine, 'takes', hits, h => h.take_id);
+    return quoteTakes(ctx, await stampRowTrust(ctx.engine, 'takes', hits, h => h.take_id));
   },
   cliHints: { name: 'takes-search', positional: ['query'] },
 };
@@ -145,17 +169,35 @@ const takes_scorecard: Operation = {
     domain_prefix: { type: 'string', description: 'Slug prefix (e.g. companies/) to scope the scorecard' },
     since: { type: 'string', description: 'Window start (YYYY-MM-DD)' },
     until: { type: 'string', description: 'Window end (YYYY-MM-DD)' },
+    group_by: { type: 'string', enum: ['holder', 'source'], description: 'Trusted local CLI only: per-group journal statistics' },
+    min_n: { type: 'number', minimum: 1, description: 'Trusted local CLI only: groups with fewer resolved predictions are flagged low_n (default 10)' },
   },
   handler: async (ctx, p) => {
+    // W7: the grouped journal statistics are private. A remote caller that
+    // asks for them is refused, never silently given today's output.
+    const grouped = p.group_by !== undefined || p.min_n !== undefined;
+    if (grouped && ctx.remote !== false) {
+      throw opError('scorecard_group_by_local_only', 'takes_scorecard: group_by and min_n read the private forecast journal and run only from the trusted local CLI.',
+        'Omit group_by and min_n, or ask the brain owner to run gbrain takes scorecard --group-by on the brain host.');
+    }
+    if (grouped && p.group_by !== 'holder' && p.group_by !== 'source') {
+      throw opError('invalid_params', 'takes_scorecard: group_by must be holder or source.', 'Pass group_by: "holder" or "source".');
+    }
+    if (p.min_n !== undefined && !(Number.isSafeInteger(p.min_n) && (p.min_n as number) >= 1)) {
+      throw opError('invalid_params', 'takes_scorecard: min_n must be a positive integer.', 'Pass min_n as a whole number, e.g. 10.');
+    }
+    const policy = await readPolicyOpts(ctx);
+    const holders = policy.takesHoldersAllowList;
     const card = await ctx.engine.getScorecard(
       {
-        ...await readPolicyOpts(ctx),
+        ...policy,
         holder: p.holder as string | undefined,
         domainPrefix: p.domain_prefix as string | undefined,
+        ...(typeof p.domain_prefix === 'string' ? alsoPrefixes('domainPrefixAlso', p.domain_prefix) : {}),
         since: p.since as string | undefined,
         until: p.until as string | undefined,
       },
-      readHolders(ctx),
+      holders,
     );
     // [OV8/EV5] Resolver-provenance visibility: remote resolutions are
     // server-stamped resolved_by='mcp:<client>' (takes_resolve below), and
@@ -163,7 +205,25 @@ const takes_scorecard: Operation = {
     // ground truth. Op-layer SQL (plain executeRaw both engines share) —
     // no engine method added, parity untouched. Unfiltered by the window/
     // domain params (coarse by design; documented).
-    return { ...card, mcp_resolved: await countMcpResolved(ctx) };
+    const base = { ...card, mcp_resolved: await countMcpResolved(ctx) };
+    if (!grouped) return base;
+    const { readScorecardGroups } = await import('../forecast-journal.ts');
+    const query = {
+      sourceIds: policy.sourceIds, sourceId: policy.sourceId, excludePrivate: policy.excludePrivate,
+      holders, holder: p.holder as string | undefined,
+      ...(p.domain_prefix ? { about: p.domain_prefix as string } : {}),
+      ...(p.since ? { since: p.since as string } : {}), ...(p.until ? { until: p.until as string } : {}),
+    };
+    const { groups, totals } = await readScorecardGroups(ctx.engine, {
+      ...query,
+      groupBy: p.group_by as 'holder' | 'source',
+      ...(p.min_n !== undefined ? { minN: p.min_n as number } : {}),
+    });
+    return {
+      ...base,
+      groups,
+      journal: totals,
+    };
   },
   cliHints: { name: 'takes-scorecard' },
 };
@@ -208,11 +268,11 @@ const takes_calibration: Operation = {
 async function countMcpResolved(ctx: OperationContext): Promise<number> {
   const scope = await readPolicyOpts(ctx);
   const where: string[] = [`t.resolved_at IS NOT NULL`, `t.resolved_by LIKE 'mcp:%'`];
-  if (scope.excludePrivate) where.push(privatePagesFilterFragment('p'));
+  if (scope.excludePrivate) where.push(`${privatePagesFilterForCaller('p')}${ownerOnlyTakeAllowedSql('t')}`);
   const params: unknown[] = [];
   if (scope.aclSubjectIds !== undefined) {
     params.push(scope.aclSubjectIds);
-    where.push(`(p.acl_subject_ids IS NULL OR p.acl_subject_ids && $${params.length}::text[])`);
+    where.push(`${pageAclFilter('p', `$${params.length}`)}`);
   }
   if (scope.sourceIds && scope.sourceIds.length > 0) {
     params.push(scope.sourceIds);
@@ -251,6 +311,25 @@ function thinkModelError(ctx: OperationContext, e: unknown): unknown {
     `Nothing was synthesized. Omit ${name} to use the configured think model (models.think, then models.default), or pass a model id this brain can reach.`);
 }
 
+export const THINK_REMOTE_MODELS_KEY = 'think.remote_models';
+
+/**
+ * GBRA-437: a remote caller's think model. The host's own think model and any model the host
+ * lists in think.remote_models run; anything else runs the host model and reports why.
+ */
+async function remoteThinkModel(engine: OperationContext['engine'], requested: string | undefined): Promise<{ model?: string; ignored?: 'not_allowed' | 'unusable' }> {
+  if (!requested) return {};
+  const [{ resolveModel }, { normalizeModelId }, { probeChatModel, isAvailable }] = await Promise.all([
+    import('../model-config.ts'), import('../model-id.ts'), import('../ai/gateway.ts'),
+  ]);
+  const resolve = async (cliFlag?: string) => normalizeModelId(await resolveModel(engine, { cliFlag, configKey: 'models.think', tier: 'deep', fallback: 'opus' }));
+  const [wanted, host, listed] = await Promise.all([resolve(requested), resolve(), engine.getConfig(THINK_REMOTE_MODELS_KEY)]);
+  if (wanted === host) return {};
+  const allowed = await Promise.all((listed ?? '').split(',').map(m => m.trim()).filter(Boolean).map(m => resolve(m)));
+  if (!allowed.includes(wanted)) return { ignored: 'not_allowed' };
+  return probeChatModel(wanted).ok && isAvailable('chat', wanted) ? { model: wanted } : { ignored: 'unusable' };
+}
+
 const think: Operation = {
   name: 'think',
   idempotent: false,
@@ -263,7 +342,7 @@ const think: Operation = {
     rounds: { type: 'number', description: 'Multi-pass: 1 (default). Round-loop scaffolding is in place; gap-driven retrieval ships in v0.29.' },
     save: { type: 'boolean', description: 'Persist a synthesis page (local-CLI only; ignored for MCP)' },
     take: { type: 'boolean', description: 'Append a take row to the anchor page (requires anchor)' },
-    model: { type: 'string', description: 'Model override (alias or full id). Falls through models.think → models.default → GBRAIN_MODEL → opus.' },
+    model: { type: 'string', description: 'Model override (alias or full id). Falls through models.think → models.default → GBRAIN_MODEL → opus. Remote callers get the host think model unless the host lists this one in think.remote_models.' },
     since: { type: 'string', description: 'Start of temporal window (YYYY-MM-DD or YYYY-MM). Omit both bounds and a question naming one explicit date (2026-09-15, 2026-09, September 2026) is bounded to it; the result says window_source.' },
     until: { type: 'string', description: 'End of temporal window' },
     reference_date: { type: 'string', description: 'YYYY-MM-DD the question\'s relative time words resolve against (default: today in brain.timezone).' },
@@ -282,21 +361,21 @@ const think: Operation = {
     // forwards to findTrajectory. CLI callers don't go through this op
     // and get default scope + remote=false from runThink's CLI path.
     const thinkScope = thinkSourceScopeOpts(ctx);
+    const requestedModel = p.model ? String(p.model) : undefined;
+    const thinkModel = remote ? await remoteThinkModel(ctx.engine, requestedModel) : { model: requestedModel };
     const { runThink, persistSynthesis } = await import('../think/index.ts');
     const result = await runThink(ctx.engine, {
       question: String(p.question),
       // #3734: MCP think must populate the question vector for takes retrieval.
-      embedQuestion: (q) => embedQuery(q),
+      embedQuestion: (q) => embedQueryWithPrefix(ctx.engine, q),
       anchor: p.anchor ? String(p.anchor) : undefined,
-      rounds: typeof p.rounds === 'number' ? (p.rounds as number) : undefined,
+      rounds: remote ? 1 : typeof p.rounds === 'number' ? (p.rounds as number) : undefined,
       save: safeSave,
       take: safeTake,
-      model: p.model ? String(p.model) : undefined,
-      // #1698 (C3): a remote caller that explicitly supplies a model gets the same
-      // hard-error-on-unresolvable behavior as the CLI (loud op error envelope),
-      // instead of silently degrading to a no-LLM stub answer. No model param →
-      // false → configured/default model keeps its graceful path.
-      modelExplicit: !!p.model,
+      model: thinkModel.model,
+      // #1698: the local CLI hard-errors on an unusable explicit model. A remote
+      // model is already resolved against the host's allow-list above, so it never errors.
+      modelExplicit: !remote && !!requestedModel,
       since: p.since ? String(p.since) : undefined,
       until: p.until ? String(p.until) : undefined,
       ...(typeof p.reference_date === 'string' ? { referenceDate: p.reference_date } : {}),
@@ -306,6 +385,8 @@ const think: Operation = {
       remote: ctx.remote !== false, // fail-closed: anything not strictly false is untrusted (CLAUDE.md invariant)
     }).catch((e: unknown) => { throw thinkModelError(ctx, e); });
     result.answer = result.answer.replace(' or pass `client`', ' on the brain host');
+    // A6: the fallback cause is a provider error line, host posture an HTTP caller is never told.
+    if (ctx.transport === 'http') delete result.fallback_reason;
     if (ctx.transport === 'http' && (result.synthesis_status === 'no_llm' || result.synthesis_status === 'model_unusable')) {
       // A6 HTTP view: a remote caller is never told the host's key names or provider posture. The stub
       // answer and gaps are prose for the operator; synthesis_status and the warning codes stay as data.
@@ -319,15 +400,23 @@ const think: Operation = {
     // Persist if --save was passed locally
     let savedSlug: string | undefined;
     let evidenceInserted = 0;
+    // GST-3612: a managed save or take accepted but still publishing keeps the answer; the warning names its receipt.
+    const { acceptedPendingReceipt } = await import('../persistence/accepted-pending.ts');
+    const pendingWarning = (code: string) => (e: unknown): null => {
+      const receipt = acceptedPendingReceipt(e);
+      if (!receipt) throw e;
+      result.warnings.push(`${code}: ${receipt.request_id}`);
+      return null;
+    };
     if (safeSave) {
       const persisted = await persistSynthesis(ctx.engine, result, {
         // '__all__' is a read scope, not a write destination: an unscoped save keeps the default source.
         sourceId: ctx.sourceId === ALL_SOURCES ? undefined : ctx.sourceId,
         ...(thinkScope.allowedSources ? { allowedSources: thinkScope.allowedSources } : {}),
-      });
-      savedSlug = persisted.slug;
-      evidenceInserted = persisted.evidenceInserted;
-      for (const w of persisted.warnings) result.warnings.push(w);
+      }).catch(pendingWarning('SAVE_PENDING'));
+      savedSlug = persisted?.slug;
+      evidenceInserted = persisted?.evidenceInserted ?? 0;
+      for (const w of persisted?.warnings ?? []) result.warnings.push(w);
     }
 
     // #2556: `take` was gated (safeTake) but never EXECUTED — runThink ignores
@@ -342,23 +431,29 @@ const think: Operation = {
         const { persistTakeFromSynthesis } = await import('../think/persist-take.ts');
         const persisted = await persistTakeFromSynthesis(ctx.engine, result, {
           anchor: String(p.anchor),
-          sourceId: ctx.sourceId,
+          sourceId: ctx.sourceId === ALL_SOURCES ? undefined : ctx.sourceId,
           lockTimeoutMs: 2000,
-        });
-        takeRow = persisted.take_row;
-        for (const w of persisted.warnings) result.warnings.push(w);
+        }).catch(pendingWarning('TAKE_PENDING'));
+        takeRow = persisted?.take_row ?? null;
+        for (const w of persisted?.warnings ?? []) result.warnings.push(w);
       }
     }
 
     // F8: the explanations the CLI formatter prints, as model-visible notices.
-    const { keylessThinkNotice, thinkNotSavedNotice } = await import('../interop-notices.ts');
+    const { keylessThinkNotice, thinkNotSavedNotice, modelOverrideIgnoredNotice } = await import('../interop-notices.ts');
     if (result.synthesis_status === 'no_llm') ctx.emitNotice?.(keylessThinkNotice());
+    if (thinkModel.ignored && result.synthesis_status !== 'no_llm') {
+      result.warnings.push(`MODEL_OVERRIDE_IGNORED:${thinkModel.ignored}`);
+      ctx.emitNotice?.(modelOverrideIgnoredNotice(thinkModel.ignored));
+    }
     if (remote && (Boolean(p.save) || Boolean(p.take))) ctx.emitNotice?.(thinkNotSavedNotice());
     const { recordThinkAnswer, feedbackMetaFields } = await import('../feedback/record.ts');
     const feedbackMeta = feedbackMetaFields(await recordThinkAnswer(ctx, 'think', result));
-    delete result.feedback_evidence; delete result.taint_refs;
-    const { persist: _persist, ...visible } = result;
-    return {
+    const evidence = result.taint_refs && [...result.taint_refs, ...(result.room_extra ?? [])];
+    delete result.feedback_evidence; delete result.taint_refs; delete result.room_extra;
+    const { persist: _persist, persist_base: _persistBase, ...visible } = result;
+    // GBRA-498: a think answer going into a room is marked at the strictest class of everything it was built from.
+    return keepRoomEvidence({
       ...visible,
       ...feedbackMeta,
       // #1698 (#10): the persist-skip signal returns slug '' — map it (and any
@@ -367,7 +462,7 @@ const think: Operation = {
       evidence_inserted: evidenceInserted,
       take_row: takeRow,
       remote_persisted_blocked: remote && (Boolean(p.save) || Boolean(p.take)),
-    };
+    }, evidence);
   },
   // hidden: 'think' is in CLI_ONLY (src/cli.ts) — the richer runThinkCli
   // handler owns the CLI surface; a non-hidden hint here is dead (CLI_ONLY
@@ -439,7 +534,7 @@ const takes_add: Operation = {
     enforceClientSlugFence(ctx, slug, 'takes_add');
     validatePageSlug(slug); // defense-in-depth, matching put_page
     if (ctx.dryRun) return { dry_run: true, action: 'takes_add', slug };
-    return submitPageMutation(ctx, { operation: 'takes_add', params: p });
+    return submitPageMutation(ctx, { operation: 'takes_add', params: unquotedTakeParams(ctx, p) });
   },
 };
 
@@ -470,7 +565,7 @@ const takes_update: Operation = {
     enforceClientSlugFence(ctx, slug, 'takes_update');
     validatePageSlug(slug); // defense-in-depth, matching put_page
     if (ctx.dryRun) return { dry_run: true, action: 'takes_update', slug, row_num: p.row_num };
-    return submitPageMutation(ctx, { operation: 'takes_update', params: p });
+    return submitPageMutation(ctx, { operation: 'takes_update', params: unquotedTakeParams(ctx, p) });
   },
 };
 
@@ -504,7 +599,9 @@ const takes_supersede: Operation = {
     enforceClientSlugFence(ctx, slug, 'takes_supersede');
     validatePageSlug(slug); // defense-in-depth, matching put_page
     if (ctx.dryRun) return { dry_run: true, action: 'takes_supersede', slug, row_num: p.row_num };
-    return submitPageMutation(ctx, { operation: 'takes_supersede', params: p });
+    const out = await submitPageMutation(ctx, { operation: 'takes_supersede', params: unquotedTakeParams(ctx, p) });
+    recordFunnelEvent('correction');
+    return out;
   },
 };
 

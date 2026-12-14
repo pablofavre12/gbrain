@@ -14,19 +14,30 @@
  * malformed fences removed) for every caller, at most EXCERPT_PAGE_CHARS per
  * page and EXCERPT_CARD_CHARS per card; a page that did not fit is listed in
  * `identity_excerpt_omitted`. The excerpt adds nothing to the mention index.
+ * A segmented page (body stored in segments) is excerpted from its trusted,
+ * withdrawal-overlaid lead, the first EXCERPT_LEAD_BYTES of its compiled truth
+ * ending on a whole line, so lines past that window are not considered.
  */
 
 import type { BrainEngine } from '../engine.ts';
 import { pageSnapshotKey } from '../page-snapshot-batch.ts';
 import type { PageSnapshot } from '../page-state/types.ts';
 import { sanitizeRemoteBody } from '../remote-body.ts';
+import { loadFenceChunkOverlay } from '../eligibility/fence-overlay.ts';
 import { ALIAS_ORIGIN_RANK, declarationsIn, titleName, type AliasOrigin } from '../mentions/aliases.ts';
 import { readIdentitySiblings, SIBLING_GROUP_CAP } from '../mentions/siblings.ts';
 import type { MentionPolicy, PackTypes } from '../mentions/policy.ts';
 import type { Notice } from '../agent-output.ts';
+import type { RecordGroupView } from './entity-references.ts';
+import { isSegmentedPage } from '../page-body/page-shape.ts';
+import { truthLead } from '../page-body/segment-blocks.ts';
+import { boundedRawPrefix } from '../page-window/bounded-lead.ts';
+import { BOUNDED_PREFIX_BYTES } from '../page-window/document.ts';
 
 export const EXCERPT_PAGE_CHARS = 600;
 export const EXCERPT_CARD_CHARS = 1200;
+/** How much of a segmented page's compiled truth the excerpt reads: the bounded lead every other lead reader uses. */
+export const EXCERPT_LEAD_BYTES = BOUNDED_PREFIX_BYTES;
 const EXCERPT_LINE_CHARS = 300;
 const NOT_NAMES = new Set(['USD', 'EUR', 'GBP', 'JPY', 'CAD', 'AUD', 'ARR', 'MRR', 'TBD', 'N/A', 'NA', 'CEO', 'CFO', 'CTO', 'COO', 'VP', 'UTC', 'PST', 'PDT', 'EST', 'ID']);
 const NAME_RUN_RE = /\b[A-Z][\p{L}\p{N}&'’-]*(?:\s+[A-Z][\p{L}\p{N}&'’-]*)+/gu;
@@ -98,7 +109,8 @@ export function excerptLines(body: string, title: string, budget = EXCERPT_PAGE_
 
 export interface CardIdentity {
   aka_sources: Array<{ origin: string; slug: string }>;
-  identity_siblings?: { pages: Array<{ slug: string; title: string; type: string | null; aka: string[] }>; capped: boolean };
+  /** Each sibling page; `records` (the full card's record view for that sibling) only when record types are enrolled. */
+  identity_siblings?: { pages: Array<{ slug: string; title: string; type: string | null; aka: string[]; records?: RecordGroupView[] }>; capped: boolean };
   identity_excerpt?: IdentityExcerptLine[];
   identity_excerpt_omitted?: string[];
   alias_guidance?: { text: string; requires_surface?: 'starter' };
@@ -125,9 +137,8 @@ export interface SiblingIdentity {
 export async function readSiblingIdentity(engine: BrainEngine, sourceId: string, row: { slug: string; title: string | null },
   opts: { aclSubjectIds?: string[]; excludePrivate: boolean; excludeQuarantined?: boolean; policy?: MentionPolicy; pack?: PackTypes | null }): Promise<SiblingIdentity> {
   const siblings = await readIdentitySiblings(engine, sourceId, row, opts);
-  const aliasRows = await engine.executeRaw<SiblingIdentity['aliasRows'][number]>(
-    `SELECT slug, alias_norm, origin, alias_text FROM page_aliases WHERE source_id = $1 AND slug = ANY($2::text[]) ORDER BY alias_norm`,
-    [sourceId, [row.slug, ...siblings.pages.map(p => p.slug)]]).catch(() => []);
+  const aliasRows: SiblingIdentity['aliasRows'] = await engine.readEntityAliasRows(sourceId, [row.slug, ...siblings.pages.map(p => p.slug)])
+    .catch(() => []);
   if (!siblings.pages.length && !siblings.capped) return { aliasRows };
   return {
     aliasRows,
@@ -138,10 +149,24 @@ export async function readSiblingIdentity(engine: BrainEngine, sourceId: string,
   };
 }
 
+/**
+ * The body an excerpt is cut from: the compiled truth, or a segmented page's lead (EXCERPT_LEAD_BYTES, cut back to a
+ * whole line when the truth goes on), read at the snapshot's revision.
+ */
+async function excerptSource(engine: BrainEngine, snapshot: PageSnapshot): Promise<string> {
+  const { page } = snapshot;
+  if (!isSegmentedPage(page)) return page.compiled_truth ?? '';
+  const lead = await truthLead(engine, page.id, EXCERPT_LEAD_BYTES, { revision: snapshot.revision, generation: snapshot.bodyGeneration });
+  const bounded = boundedRawPrefix(lead, EXCERPT_LEAD_BYTES);
+  if (bounded.length === lead.length && lead.length < EXCERPT_LEAD_BYTES) return lead;
+  return bounded.slice(0, Math.max(0, bounded.lastIndexOf('\n')));
+}
+
 /** The card's identity fields for `row`. Fail-soft: a failed read leaves the field out. */
 export async function readCardIdentity(engine: BrainEngine, sourceId: string,
   row: { slug: string; title: string | null; compiled_truth: string | null },
-  opts: { aclSubjectIds?: string[]; excludePrivate: boolean; excludeQuarantined?: boolean; surfaceCeiling?: 'verbs' | 'starter' | 'full'; aka: string[] }): Promise<CardIdentity> {
+  opts: { aclSubjectIds?: string[]; excludePrivate: boolean; excludeQuarantined?: boolean; surfaceCeiling?: 'verbs' | 'core' | 'starter' | 'full'; aka: string[];
+    /** GST-2891: the caller's fact reads are world-only, so the fence rows held from it leave the excerpt. */ hideHeld?: boolean }): Promise<CardIdentity> {
   const { aliasRows, identity_siblings } = await readSiblingIdentity(engine, sourceId, row, { aclSubjectIds: opts.aclSubjectIds, excludePrivate: opts.excludePrivate, excludeQuarantined: opts.excludeQuarantined });
   const siblingPages = identity_siblings?.pages ?? [];
   const slugs = [row.slug, ...siblingPages.map(p => p.slug)];
@@ -157,7 +182,7 @@ export async function readCardIdentity(engine: BrainEngine, sourceId: string,
   const bodies = new Map<string, { title: string; body: string }>();
   for (const slug of slugs) {
     const snapshot = snapshots.get(pageSnapshotKey(sourceId, slug));
-    if (snapshot) bodies.set(slug, { title: snapshot.page.title ?? slug, body: snapshot.page.compiled_truth ?? '' });
+    if (snapshot) bodies.set(slug, { title: snapshot.page.title ?? slug, body: await excerptSource(engine, snapshot).catch(() => '') });
   }
   const excerpt: IdentityExcerptLine[] = [];
   const omitted: string[] = [];
@@ -165,8 +190,10 @@ export async function readCardIdentity(engine: BrainEngine, sourceId: string,
   for (const slug of slugs) {
     const page = bodies.get(slug);
     if (!page) continue;
-    const lines = excerptLines(sanitizeRemoteBody(page.body), page.title, Math.min(EXCERPT_PAGE_CHARS, EXCERPT_CARD_CHARS - used));
-    const full = excerptLines(sanitizeRemoteBody(page.body), page.title, EXCERPT_PAGE_CHARS);
+    const omitRows = opts.hideHeld ? (await loadFenceChunkOverlay(engine, { sourceId, slug, compiled_truth: page.body }, { hideHeld: true }))?.held : undefined;
+    const safe = sanitizeRemoteBody(page.body, { omitRows });
+    const lines = excerptLines(safe, page.title, Math.min(EXCERPT_PAGE_CHARS, EXCERPT_CARD_CHARS - used));
+    const full = excerptLines(safe, page.title, EXCERPT_PAGE_CHARS);
     if (lines.length < full.length) omitted.push(slug);
     for (const line of lines) { excerpt.push({ slug, line }); used += line.length; }
   }

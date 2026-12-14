@@ -15,12 +15,13 @@
  * on starter/full, while the seven-verb surface remains memory-only.
  */
 
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, lstatSync, readFileSync } from 'fs';
 import { join } from 'path';
 
 import type { BrainEngine } from '../../core/engine.ts';
 import { loadConfig } from '../../core/config.ts';
 import { VERSION } from '../../version.ts';
+import { recordScaffoldBases } from '../../core/skillpack/safe-update.ts';
 import { autoDetectSkillsDir } from '../../core/repo-root.ts';
 import {
   claudeProjectSkillsDir,
@@ -59,6 +60,12 @@ import { findGbrainOrDie, resolveAbs, resolveWorkspace } from './shared.ts';
 import { installSharedBrainBridge } from '../../core/skillpack/shared-brain-bridge.ts';
 import { nativeSharedSkillsDirectory } from '../../core/harness/native-router.ts';
 import { confinedSkillChildWrite } from '../../core/skillpack/writer-guard.ts';
+import { movedSkillNotices } from '../../core/skillpack/moved.ts';
+
+/** OpenClaw's default: the brain-first core. OpenClaw lists every workspace
+ * skill's description in every prompt, so the full bundle (`all`) cost about
+ * 61k input tokens per trial in the HARN-5 install ladder and was never called. */
+const OPENCLAW_CORE_SKILLS = ['brain-ops', 'capture', 'data-loss-gate', 'query', 'resolve-before-asking'];
 
 const DEFAULT_PERSONA: Record<Exclude<BridgeHarness, 'openclaw'>, string> = {
   'claude-code': 'coding-agent',
@@ -217,13 +224,8 @@ function resolveSlugs(gbrainRoot: string, a: HarnessArgs): { slugs: string[]; pe
     validateSlugsAgainstLane(gbrainRoot, a.skills);
     return { slugs: [...new Set(a.skills)].sort(), persona: null };
   }
-  const persona =
-    a.persona ??
-    (a.all
-      ? 'all'
-      : a.harness === 'openclaw'
-        ? 'all'
-        : DEFAULT_PERSONA[a.harness as Exclude<BridgeHarness, 'openclaw'>]);
+  if (a.harness === 'openclaw' && a.persona === null && !a.all) return { slugs: OPENCLAW_CORE_SKILLS, persona: 'core' };
+  const persona = a.persona ?? (a.all ? 'all' : DEFAULT_PERSONA[a.harness as Exclude<BridgeHarness, 'openclaw'>]);
   return { slugs: resolvePersonaSlugs(gbrainRoot, persona), persona };
 }
 
@@ -317,14 +319,13 @@ async function stubPreflight(gbrainRoot: string, slugs: readonly string[]): Prom
     }
 
     // (3) surface warn — best-effort, local config only.
-    const dbSurface = await dualPlaneConfig(engine, 'mcp_surface');
-    const surface = dbSurface ?? (config as { mcp_surface?: string } | null)?.mcp_surface;
-    if (surface === 'verbs') {
+    const surface = (config as { mcp_surface?: string } | null)?.mcp_surface;
+    if (surface === 'verbs' || surface === 'core' || surface === 'starter') {
       console.error(
-        `warn: your configured MCP surface is '${surface}', which does not expose get_skill\n` +
-          '      The stubs need surface starter or full, plus explicit operation grants\n' +
-          '      and skill publishing. This check reads local configuration only;\n' +
-          '      inspect the actual connection capabilities after restarting.',
+        `warn: your configured MCP surface is '${surface}', which does not expose get_skill by default\n` +
+          '      The stubs need the opt-in skills pack (request_tools {"pack":"skills"}) on starter,\n' +
+          '      or surface full, plus explicit operation grants and skill publishing. This check\n' +
+          '      reads local configuration only; inspect the actual connection capabilities after restarting.',
       );
     }
   });
@@ -344,7 +345,8 @@ export async function cmdScaffoldHarness(args: string[]): Promise<void> {
         'skills dir. Additive; never overwrites your files (local edits win).\n\n' +
         '  --persona      Named curation from skills/plugin-lanes.json#personas,\n' +
         '                 or `all` for the full plugin lane. Defaults: claude-code/\n' +
-        '                 codex/opencode → coding-agent; openclaw → all.\n' +
+        '                 codex/opencode → coding-agent; openclaw → the five-skill\n' +
+        '                 brain-first core (--all for the full bundle).\n' +
         '  --all          Shorthand for the full plugin lane (same as persona all).\n' +
         '  --skill        Explicit slug picks (repeatable; overrides --persona).\n' +
         '  --dest         Install dir override. Required for codex/opencode (no\n' +
@@ -392,7 +394,7 @@ export async function cmdScaffoldHarness(args: string[]): Promise<void> {
       }
       const targetWorkspace = resolveWorkspace({ workspace: a.workspace });
       const { slugs, persona } = resolveSlugs(gbrainRoot, a);
-      const useFullBundle = a.skills.length === 0 && (a.persona === null || a.persona === 'all');
+      const useFullBundle = persona === 'all';
       // The workspace scaffold enumerates the OPENCLAW universe (paired
       // sources included) — plugin-lane ADDITIONS don't exist there, so a
       // persona slug outside openclaw.plugin.json#skills must be reported,
@@ -410,11 +412,14 @@ export async function cmdScaffoldHarness(args: string[]): Promise<void> {
         gbrainRoot,
         targetWorkspace,
         skillSlug: null,
-        // Full bundle (openclaw's default, today's behavior) enumerates the
-        // openclaw universe directly; persona/skill picks filter it.
+        // The full bundle (--all) enumerates the openclaw universe directly;
+        // the core default, persona and skill picks filter it.
         ...(useFullBundle ? {} : { skillSlugs: deliverable }),
         dryRun: a.dryRun,
       });
+      // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the operator's own workspace root, where runScaffold just wrote.
+      if (!a.dryRun) await recordScaffoldBases(join(targetWorkspace, 'skills'), result.files);
+      for (const notice of movedSkillNotices(deliverable)) console.error(notice);
       if (a.json) {
         console.log(
           JSON.stringify(
@@ -440,6 +445,7 @@ export async function cmdScaffoldHarness(args: string[]): Promise<void> {
             `skipped (plugin-lane additions, not in the openclaw bundle): ${laneOnly.join(', ')}`,
           );
         }
+        console.log('These skills are a fallback: OpenClaw agents seldom open a listed skill on their own. The primary route is the per-turn rule from `gbrain setup openclaw`.');
       }
       process.exit(0);
     }
@@ -460,6 +466,8 @@ export async function cmdScaffoldHarness(args: string[]): Promise<void> {
       dryRun: a.dryRun,
       nowIso: new Date().toISOString(),
     });
+    if (!result.dryRun) await recordScaffoldBases(dest, result.files.filter(file => file.slug !== null));
+    for (const notice of movedSkillNotices(slugs)) console.error(notice);
 
     // Coexistence: these same skills may also load from the gbrain plugin
     // snapshot (marketplace install) — duplicate names in one session.
@@ -557,6 +565,7 @@ export async function cmdReferenceHarness(args: string[]): Promise<void> {
         : ownedBridgeSlugs(entry).length > 0
           ? ownedBridgeSlugs(entry)
           : resolveSlugs(gbrainRoot, a).slugs;
+    for (const notice of movedSkillNotices(slugs)) console.error(notice);
 
     if (a.applyCleanHunks) {
       if ((!positional && a.skills.length !== 1) || (positional && a.skills.length > 0) || slugs.length !== 1) {
@@ -619,7 +628,9 @@ export async function cmdRemove(args: string[]): Promise<void> {
         'Remove files the harness bridge WROTE (the bridge-state ledger) — never\n' +
         'your own files: pre-existing and locally-created files were never\n' +
         'recorded as owned. Without --skill, removes every owned skill for the\n' +
-        '(harness, dest). Shared convention files stay (other skills use them).\n\n' +
+        '(harness, dest). Shared convention files stay (other skills use them);\n' +
+        'once no owned skill is left, the shared-skills migration no longer\n' +
+        'counts them as legacy copies.\n\n' +
         'This is NOT the removed-in-v0.33 workspace uninstall: workspace scaffolds\n' +
         'are user-owned outright (delete their directories yourself).',
     );
@@ -641,6 +652,7 @@ export async function cmdRemove(args: string[]): Promise<void> {
   }
   const dest = resolveDest(a);
   try {
+    const recordedBefore = loadBridgeState().entries.some(e => e.harness === a.harness && e.dest === dest);
     const result = removeHarnessBridge({
       harness: a.harness,
       destDir: dest,
@@ -648,14 +660,26 @@ export async function cmdRemove(args: string[]): Promise<void> {
       dryRun: a.dryRun,
       nowIso: new Date().toISOString(),
     });
-    // Silent-no-op guard: nothing owned at THIS (harness, dest), but the
-    // ledger knows other installs for the harness — name them instead of
-    // printing a success-shaped zero.
+    // Silent-no-op guard: nothing owned at THIS (harness, dest), so distinguish
+    // a shared-only record from an unrecorded destination (skipping the warning
+    // when this call just retired a deleted entry).
     if (result.removedFiles.length === 0 && result.keptEdited.length === 0 && result.notOwned.length === 0) {
-      const others = loadBridgeState()
-        .entries.filter(e => e.harness === a.harness && e.dest !== dest)
+      const entries = loadBridgeState().entries;
+      const remaining = entries.find(e => e.harness === a.harness && e.dest === dest);
+      const others = entries
+        .filter(e => e.harness === a.harness && e.dest !== dest)
         .map(e => e.dest);
-      if (others.length > 0) {
+      if (remaining && ownedBridgeSlugs(remaining).length === 0) {
+        let destMissing = false;
+        if (a.dryRun) {
+          try { lstatSync(dest); } catch (err) { destMissing = (err as NodeJS.ErrnoException).code === 'ENOENT'; }
+        }
+        console.error(
+          destMissing
+            ? `note: ${dest} has only shared files recorded and no longer exists; re-run without dry run to retire the ledger entry.`
+            : `note: ${dest} has only shared files recorded; shared convention files are kept.`,
+        );
+      } else if (!recordedBefore && others.length > 0) {
         console.error(
           `note: no bridge install recorded at ${dest}; this harness has installs at: ${others.join(', ')} (pass --dest).`,
         );
@@ -694,6 +718,8 @@ export interface BridgesStatusEntry {
   /** Set when the currency lens itself failed (moved dest, deleted skills) —
    *  zeros next to it mean "could not judge", not "all healthy". */
   lens_error?: string;
+  /** Notices for the owned skills (stub pointers included) that moved; absent while none did. */
+  moved?: string[];
 }
 
 /**
@@ -728,6 +754,7 @@ export function collectBridgesStatus(gbrainRoot: string): BridgesStatusEntry[] {
       // would read as healthy.
       lensError = (err as Error).message;
     }
+    const moved = movedSkillNotices(slugs);
     out.push({
       harness: entry.harness,
       dest: entry.dest,
@@ -738,6 +765,7 @@ export function collectBridgesStatus(gbrainRoot: string): BridgesStatusEntry[] {
       differs,
       missing,
       ...(lensError ? { lens_error: lensError } : {}),
+      ...(moved.length ? { moved } : {}),
     });
   }
   return out;
@@ -755,6 +783,7 @@ export function printBridgesStatus(gbrainRoot: string): void {
             ? `currency unavailable (${e.lens_error})`
             : `identical:${e.identical} differs:${e.differs} missing:${e.missing}`),
     );
+    for (const notice of e.moved ?? []) console.log(`    moved: ${notice}`);
   }
 }
 

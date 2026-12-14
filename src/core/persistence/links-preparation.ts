@@ -1,16 +1,29 @@
 import type { BrainEngine } from '../engine.ts';
-import { isUndefinedTableError } from '../utils.ts';
+import { isMissingSchemaObject } from '../utils.ts';
 import type { ParsedPage } from '../import-file.ts';
-import { buildBasenameIndex, extractPageLinks, isGlobalBasenameEnabled, makeResolver } from '../link-extraction.ts';
+import { buildBasenameIndex, extractPageLinks, isGlobalBasenameEnabled, makeResolver, type ExtractPageLinksOptions,
+  type PageLinksResult } from '../link-extraction.ts';
 import { loadActivePackForLocalEngine } from '../schema-pack/best-effort.ts';
 import { DerivedLinkEndpointChangedError } from '../derived-links.ts';
 import { capturedLinkEndpoints, indexLinkSources, loadLinkSourcePolicy, makeLinkSourceResolver } from '../link-reconciliation.ts';
 import { collectAuthoredLinkReferences } from '../authored-link-references.ts';
 import { replaceAuthoredLinkInventory } from '../authored-link-inventory.ts';
-import { collectWantedLinks, isWantedPagesEnabled, possibleWantedRows } from '../wanted-links.ts';
+import { collectWantedLinks, isWantedPagesEnabled, possibleWantedRows, wantedReadAt } from '../wanted-links.ts';
 import { readFix } from '../ops/op-fix.ts';
 import { readLineGrammarSettings, type LineGrammarSettings } from '../line-grammar.ts';
 import { primeRelationSemantics } from '../link-semantics-pack.ts';
+import { bodyUnread, isSegmentedPage } from '../page-body/page-shape.ts';
+import { extractSegmentedPageLinks, openSegmentedLinkSession, segmentedRoleText } from '../page-body/segment-links.ts';
+import { SegmentDerivationRaced } from '../page-body/segment-derive.ts';
+import { temporalBodyOf, type TemporalBody } from '../link-temporal-apply.ts';
+import { linksFenceProjectionRows, projectLinksFence } from '../links-fence-projection.ts';
+import { isQuarantined } from '../quarantine.ts';
+
+/** A body that moved under an incremental read: null, so the caller takes the full pass. */
+const raced = (error: unknown): null => {
+  if (error instanceof SegmentDerivationRaced) return null;
+  throw error;
+};
 
 async function liveSlugAliases(engine: BrainEngine, sourceId: string, targets: string[]): Promise<Map<string, string>> {
   if (!targets.length) return new Map();
@@ -21,7 +34,7 @@ async function liveSlugAliases(engine: BrainEngine, sourceId: string, targets: s
         AND EXISTS (SELECT 1 FROM pages c WHERE c.source_id=a.source_id AND c.slug=a.canonical_slug AND c.deleted_at IS NULL)`, [sourceId, [...new Set(targets)]]);
     return new Map(rows.map(row => [row.alias_slug, row.canonical_slug]));
   } catch (error) {
-    if (isUndefinedTableError(error)) return new Map();
+    if (isMissingSchemaObject(error, 'table', 'slug_aliases')) return new Map();
     throw error;
   }
 }
@@ -53,7 +66,7 @@ async function refreshSourceSlugIndex(engine: BrainEngine, sourceId: string, sta
  * changed, adds the new rows when only inserts happened, else rebuilds; so a
  * write from any process is seen exactly as the per-page slug read saw it.
  */
-async function sourceBasenameIndex(engine: BrainEngine, sourceId: string): Promise<Map<string, string[]>> {
+export async function sourceBasenameIndex(engine: BrainEngine, sourceId: string): Promise<Map<string, string[]>> {
   const bySource = sourceSlugIndexes.get(engine) ?? new Map<string, Promise<SourceSlugIndex | null>>();
   sourceSlugIndexes.set(engine, bySource);
   const next = (bySource.get(sourceId) ?? Promise.resolve(null)).then(state => refreshSourceSlugIndex(engine, sourceId, state));
@@ -67,60 +80,86 @@ async function sourceBasenameIndex(engine: BrainEngine, sourceId: string): Promi
  * The origin read and each source's residual read use (source_id, slug).
  */
 export const LINK_ENDPOINTS_SQL = `WITH own AS (
-    SELECT slug, source_id, type, knowledge_revision FROM pages WHERE source_id=$1 AND slug=ANY($2::text[]) AND deleted_at IS NULL),
+    SELECT slug, source_id, type, knowledge_revision,
+      to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_iso
+    FROM pages WHERE source_id=$1 AND slug=ANY($2::text[]) AND deleted_at IS NULL),
   elsewhere AS (SELECT array_agg(k) AS refs FROM unnest($2::text[]) k WHERE k=ANY($3::text[]) OR NOT EXISTS (SELECT 1 FROM own WHERE own.slug=k))
-  SELECT slug, source_id, type, knowledge_revision FROM own
+  SELECT slug, source_id, type, knowledge_revision, updated_at_iso FROM own
   UNION ALL
-  SELECT p.slug, p.source_id, p.type, p.knowledge_revision FROM elsewhere e, sources s, LATERAL (SELECT slug, source_id, type, knowledge_revision
+  SELECT p.slug, p.source_id, p.type, p.knowledge_revision, NULL::text AS updated_at_iso FROM elsewhere e, sources s, LATERAL (SELECT slug, source_id, type, knowledge_revision
     FROM pages WHERE source_id=s.id AND slug=ANY(e.refs) AND deleted_at IS NULL OFFSET 0) p
   WHERE s.id<>$1`;
 
 /**
  * `primeSemantics`: install the pack relation semantics now, during preparation, so apply's
  * replacement does not read them again inside the publication transaction.
+ * A stored segmented page (its body unread) is extracted block by block (page-body/segment-links.ts), incrementally:
+ * only the runs whose inputs changed are read, the rest come from their page_segment_derivations rows; a body that moves
+ * during the read falls back to the full pass. Its temporal inputs are collected here; publication never reads a segmented body.
  */
 export async function prepareAutomaticLinks(engine: BrainEngine, slug: string,
-  page: Pick<ParsedPage, 'type' | 'compiled_truth' | 'timeline' | 'frontmatter'>, sourceId: string, primeSemantics = false) {
+  page: Pick<ParsedPage, 'type' | 'compiled_truth' | 'timeline' | 'frontmatter'> & { id?: number }, sourceId: string, primeSemantics = false) {
   if (primeSemantics) await primeRelationSemantics(engine);
+  const readAt = await wantedReadAt(engine);
   const resolver = makeResolver(engine, { mode: 'live', sourceId, basenameIndex: () => sourceBasenameIndex(engine, sourceId) });
   // One settings snapshot for the whole extraction; publication validates it (derived-links.ts). An unreadable
   // setting leaves the page's links unpublished (stale) rather than extracted under defaults.
   const settings: LineGrammarSettings | null = await readLineGrammarSettings(engine).catch(() => null);
-  const opts = { collectAuthoredReferences: true, globalBasename: await isGlobalBasenameEnabled(engine),
+  const policy = await loadLinkSourcePolicy(engine, sourceId);
+  const opts = { globalBasename: await isGlobalBasenameEnabled(engine),
+    ...(policy.skipBodyLinks ? { skipBodyLinks: true } : {}),
     lineGrammar: { enabled: settings?.enabled ?? false, allowUndeclaredTypes: settings?.allowUndeclaredTypes ?? false },
     pack: (await loadActivePackForLocalEngine(engine, { sourceId }))?.manifest ?? null };
   if (!opts.pack || !settings) return { pageKeys: [{ sourceId, slug }], attendanceComplete: true, settings,
     apply: async () => ({ created: 0, removed: 0, errors: 1, unresolved_count: 1 }) };
-  const content = `${page.compiled_truth}\n${page.timeline}`;
+  const segmented = bodyUnread(page) ? { id: Number(page.id), slug, source_id: sourceId, type: page.type, frontmatter: page.frontmatter } : null;
+  // G5: re-derivation also restores the page's links fence edges (a body with no readable fence leaves them alone).
+  const fenceLinks = segmented || isQuarantined(page.frontmatter) ? null : await linksFenceProjectionRows(engine, sourceId, page);
+  let session = segmented ? await openSegmentedLinkSession(engine, segmented, resolver, opts).catch(raced) : null;
+  let roleText: string | undefined;
+  const extract = async (o: ExtractPageLinksOptions & { temporal?: boolean }): Promise<PageLinksResult & { temporalBody?: TemporalBody }> => {
+    if (!segmented) return extractPageLinks(slug, `${page.compiled_truth}\n${page.timeline}`, page.frontmatter, page.type, resolver, o);
+    const targetType = o.targetType;
+    const incremental = session && await (targetType ? session.finish({ ...o, targetType }) : session.targets(o)).catch(raced);
+    if (incremental) return incremental;
+    session = null;
+    roleText ??= await segmentedRoleText(engine, segmented);
+    return extractSegmentedPageLinks(engine, segmented, resolver, { ...o, roleText });
+  };
   const referenced = new Set([slug]);
-  const initial = await extractPageLinks(slug, content, page.frontmatter, page.type, resolver,
-    { ...opts, onResolvedFrontmatterTarget: target => referenced.add(target) });
+  const foreignTargets = new Set<string>();
+  const initial = await extract({ ...opts, onResolvedFrontmatterTarget: (target, targetSrc) => {
+    referenced.add(target);
+    if (targetSrc && targetSrc !== sourceId) foreignTargets.add(target);
+  } });
   // A link written against a renamed page's old slug follows its slug alias, like get_page does.
   const aliases = await liveSlugAliases(engine, sourceId, initial.candidates.map(c => c.targetSlug));
   const retarget = <T extends { targetSlug: string; targetSourceId?: string }>(c: T): T =>
     aliases.has(c.targetSlug) && (c.targetSourceId ?? sourceId) === sourceId ? { ...c, targetSlug: aliases.get(c.targetSlug)! } : c;
   const keys = [...new Set([...referenced, ...initial.candidates.map(retarget).flatMap(c => [c.targetSlug, c.fromSlug ?? slug])])].sort();
+  for (const c of initial.candidates) if (c.targetSourceId && c.targetSourceId !== sourceId) foreignTargets.add(c.targetSlug);
   // Another source's same-slug page only decides a slug the origin lacks (a counted cross_source drop) or one a link names there.
-  const endpointRows = await engine.executeRaw<{ slug: string; source_id: string; type: string; knowledge_revision: string }>(LINK_ENDPOINTS_SQL,
-    [sourceId, keys, [...new Set(initial.candidates.filter(c => c.targetSourceId && c.targetSourceId !== sourceId).map(c => c.targetSlug))]]);
+  const endpointRows = await engine.executeRaw<{ slug: string; source_id: string; type: string; knowledge_revision: string; updated_at_iso?: string | null }>(LINK_ENDPOINTS_SQL,
+    [sourceId, keys, [...foreignTargets]]);
   const endpoints = indexLinkSources(endpointRows);
-  const policy = await loadLinkSourcePolicy(engine, sourceId);
   const metadata = new Map(endpointRows.map(row => [`${row.source_id}\0${row.slug}`, row]));
   endpoints.allSlugs.add(slug);
   endpoints.slugToSources.set(slug, [...new Set([sourceId, ...(endpoints.slugToSources.get(slug) ?? [])])]);
   // #4680: the source policy decides the target's source (shared with the reconciliation sweep).
   const sources = makeLinkSourceResolver(slug, sourceId, endpoints, policy);
-  const { candidates, authoredCandidates, frontmatterReferences, unresolved, attendanceComplete } = await extractPageLinks(slug, content, page.frontmatter, page.type, resolver,
-    { ...opts, targetType: (targetSlug, targetSourceId) => {
+  // The written-reference inventory is collected from a whole body only: a segmented page keeps its stored inventory.
+  const { candidates, unresolved, attendanceComplete, temporalBody, authoredCandidates, frontmatterReferences } = await extract(
+    { ...opts, temporal: true, ...(segmented ? {} : { collectAuthoredReferences: true }), targetType: (targetSlug, targetSourceId) => {
       const resolved = sources.resolve({ targetSlug, targetSourceId, linkType: '', context: '' });
       return resolved.ok ? (targetSlug === slug && resolved.toSourceId === sourceId ? page.type
         : metadata.get(`${resolved.toSourceId}\0${targetSlug}`)?.type) : undefined;
     } });
   // The rows the store keeps (#6228/#6225), so the receipt's wanted preview never names a target no page can have.
-  const authoredReferences = collectAuthoredLinkReferences({
-    candidates: (authoredCandidates ?? candidates).map(retarget), frontmatterReferences, originSourceId: sourceId, originSlug: slug,
-    crossSourceAllowed: sources.crossSourceAllowed, resolve: sources.resolve });
-  const wanted = { authoredReferences, producers: ['body', 'frontmatter'] as const, rows: await isWantedPagesEnabled(engine)
+  // Published (replacing the stored inventory) only when this extraction collected it.
+  const authoredReferences = !segmented && authoredCandidates ? collectAuthoredLinkReferences({
+    candidates: authoredCandidates.map(retarget), frontmatterReferences, originSourceId: sourceId, originSlug: slug,
+    crossSourceAllowed: sources.crossSourceAllowed, resolve: sources.resolve }) : undefined;
+  const wanted = { ...(authoredReferences ? { authoredReferences } : {}), producers: ['body', 'frontmatter'] as const, readAt, rows: await isWantedPagesEnabled(engine)
     ? await possibleWantedRows(engine, sourceId, collectWantedLinks({ candidates: candidates.map(retarget), frontmatterUnresolved: unresolved,
       originSourceId: sourceId, crossSourceAllowed: sources.crossSourceAllowed, resolve: sources.resolve }))
     : [] };
@@ -131,20 +170,28 @@ export async function prepareAutomaticLinks(engine: BrainEngine, slug: string,
     if (admitted.reason === 'cross_source') skippedCrossSource++;
     return [];
   });
-  return { attendanceComplete, settings, pageKeys: [{ sourceId, slug }, ...rows.flatMap(row => [
+  const originRow = metadata.get(`${sourceId}\0${slug}`);
+  return { attendanceComplete, settings, originUpdatedAtIso: originRow?.updated_at_iso ?? null, originKnowledgeRevision: originRow?.knowledge_revision ?? null, pageKeys: [{ sourceId, slug }, ...rows.flatMap(row => [
     { sourceId: row.from_source_id!, slug: row.from_slug }, { sourceId: row.to_source_id!, slug: row.to_slug },
   ])], apply: async (tx: BrainEngine) => {
     const snapshot = await tx.readPageSnapshot(slug, { sourceId });
     if (!snapshot) throw new Error('Automatic link origin disappeared');
     if (!attendanceComplete) {
-      await replaceAuthoredLinkInventory(tx, { pageId: snapshot.page.id, sourceId, revision: snapshot.revision },
+      if (authoredReferences) await replaceAuthoredLinkInventory(tx, { pageId: snapshot.page.id, sourceId, revision: snapshot.revision },
         await possibleWantedRows(tx, sourceId, authoredReferences));
       return { created: 0, removed: 0, errors: 1, unresolved_count: Math.max(1, unresolved.length) };
     }
+    // A page stored in segments is never read here: its temporal inputs come from preparation.
+    const stored = isSegmentedPage(snapshot.page) ? { temporalBody: temporalBody ?? temporalBodyOf(page) } : {};
     try {
       const result = await tx.replaceDerivedLinks({ slug, sourceId, expectedRevision: snapshot.revision,
         sourceIncarnation: snapshot.sourceIncarnation, snapshot }, rows, { preserveExisting: true, semanticsPrimed: primeSemantics, lineGrammar: settings, wanted: { ...wanted, producers: [...wanted.producers] },
-        expectedEndpoints: capturedLinkEndpoints(rows, metadata, { slug, sourceId }) });
+        expectedEndpoints: capturedLinkEndpoints(rows, metadata, { slug, sourceId }), ...stored });
+      if (fenceLinks) {
+        const fence = await projectLinksFence(tx, snapshot.page, fenceLinks);
+        result.created += fence.created;
+        result.removed += fence.removed;
+      }
       return { ...result, errors: 0, unresolved_count: unresolved.length, skipped_cross_source: skippedCrossSource, wanted_count: wanted.rows.length,
         ...(wanted.rows.length ? { wanted: wanted.rows.slice(0, 10).map(row => ({ slug: row.target_ref, source_id: row.target_source_id })),
           wanted_message: 'These link targets have no page yet; each edge is created when its page is. Create the page if it is real, or fix the link if it is a typo.',

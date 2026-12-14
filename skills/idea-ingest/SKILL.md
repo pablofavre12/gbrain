@@ -1,7 +1,6 @@
 ---
 name: idea-ingest
 version: 1.2.0
-upstream: idea-ingest@fc834ee
 description: |
   Ingest links, articles, tweets, and ideas into the brain. Fetch content, save
   to brain with analysis, credit the author (people page only when they pass the
@@ -86,7 +85,7 @@ Format: `- **YYYY-MM-DD** | Referenced in [page title](path) — brief context`
    - Connections — does this involve known people/companies?
    - Don't just summarize. Tell the user things they wouldn't have noticed.
 
-6. **Sync.** `gbrain sync` to update the index.
+6. **Sync.** When autopilot is live, verify with `gbrain get <slug>` or nudge with `gbrain sync trigger --source <id>`; otherwise run `gbrain sync --source <id> --no-pull`.
 
 ## Output Format
 

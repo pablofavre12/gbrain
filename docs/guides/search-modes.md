@@ -12,6 +12,8 @@ Two decisions shape every gbrain lookup, and this guide covers both:
 
 To see how a specific result was ranked, or why an expected page is missing,
 see [Explaining search results](search-explain.md).
+To find every page containing a literal phrase or identifier (what you would
+otherwise grep for), use [exact search](exact-search.md): `gbrain search --exact`.
 
 ## The three mode bundles
 
@@ -31,7 +33,7 @@ and maintenance commands remain available.
 | `cache.ttl_seconds`           | 3600           | 3600       | 3600           |
 | `intentWeighting`             | true           | true       | true           |
 | `tokenBudget`                 | **4000**       | **12000**  | **off**        |
-| `expansion` (LLM multi-query) | false          | false      | **true**       |
+| `expansion` (LLM multi-query) | false          | false      | false          |
 | `expansion_variant_budget`    | `null` (legacy) | `null` (legacy) | `null` (legacy) |
 | `relationalRetrieval`         | false          | **true**   | **true**       |
 | `relational_rerank_pin`       | 3              | 3          | 3              |
@@ -44,19 +46,23 @@ and maintenance commands remain available.
 
 The `expansion` row is `gbrain query`'s default: `query` (the only verb that
 can expand) expands when a call leaves `expand` unset and the resolved row is
-on, so it expands by default in `tokenmax` and not in `balanced` or
-`conservative`. `--expand` / `expand: true` forces expansion in any mode and
+on. The row is off in all three modes, so `query` does not expand by default.
+`tokenmax` turned it off after the 2026-10-14 expansion-latency eval: on 300 LongMemEval-S questions with
+the reranker, `query` without expansion kept retrieval within the noise floor
+(strict recall@10 298 vs 299 of 300; the reference's own re-run scored 298)
+and its p50 fell from 2,022 to 227 ms (gbrain-evals GBRA-94 report,
+2026-10-14). `--expand` / `expand: true` forces expansion in any mode and
 `--no-expand` / `expand: false` skips it in any mode. The `search.expansion`
 config key overrides the row like any other knob. `gbrain search`, the memory
 verbs and the eval harnesses pin expansion per call, so `search` never
 expands, even with `search.expansion=true`. `gbrain search modes` reports the
 resolved row.
 
-To turn expansion off for one brain without changing its mode, run
-`gbrain config set search.expansion false` on the brain host. Every `query`
-call that leaves `expand` unset then skips it: the CLI, MCP over stdio and
+To turn expansion on for one brain without changing its mode, run
+`gbrain config set search.expansion true` on the brain host (`false` pins it
+off). Every `query` call that leaves `expand` unset then follows the key: the CLI, MCP over stdio and
 `gbrain serve --http` all resolve the same row. A call that passes
-`--expand` / `expand: true` still expands. `gbrain config unset search.expansion`
+`--expand` / `expand: true` or `--no-expand` / `expand: false` still wins. `gbrain config unset search.expansion`
 returns to the mode default. The key is per brain and lives in its database,
 so a thin client (`gbrain init --mcp-only`) can't set it; whoever runs the
 brain host sets it, and the host needs gbrain v0.60.188.0 or later, because
@@ -64,7 +70,7 @@ brain host sets it, and the host needs gbrain v0.60.188.0 or later, because
 
 Keyless retrieval takes the keyword-only path before expansion; configured
 embedding and expansion providers are prerequisites. Image-only retrieval also
-skips expansion. Check response metadata `expansion_applied` for actual
+skips expansion. Check response metadata `expansion_applied` (pass `include_meta: true` over remote MCP) for actual
 variant use, not just the requested setting. A configured cloud expander
 receives the query; its model's input/output charges are separate from
 downstream reading costs.
@@ -167,16 +173,20 @@ Several of the knobs deserve a sentence:
   keyword arm never matched at all. Operators with a noisy keyword arm can set
   a floor in `(0, 1]`; `off` restores the default.
 - **`keywordOrFallback`** (on in every mode; config key
-  `search.keywordOrFallback`) relaxes the keyword and title arms from AND
-  to OR when strict AND matching finds nothing, so a multi-word query still
-  gets keyword recall instead of leaning on vectors alone. Set the config
-  key to `false` to keep strict AND matching.
+  `search.keywordOrFallback`) relaxes the keyword arm from AND to OR when
+  strict AND matching finds nothing, so a multi-word query still gets keyword
+  recall instead of leaning on vectors alone (the title arm's own fallback is
+  unaffected). Set the config key to `false` to suppress the keyword arm's
+  broad OR retry while keeping exact identifier probes and slug-handle lookups
+  active in hybrid search.
 - **`cjk_keyword_deadline_ms`** (config key `search.cjk_keyword_deadline_ms`,
   integer milliseconds, default 3000, range 500 to 30000; for example
   `gbrain config set search.cjk_keyword_deadline_ms 5000`) is the total time
   budget of hybrid search's CJK keyword arm, split between full scoring and
-  one capped retry (see [multi-language FTS](multi-language-fts.md)). A cut
-  arm reports `keyword_candidates_incomplete`; another value is refused
+  one capped retry (see [multi-language FTS](multi-language-fts.md)), and of
+  keyword-only CJK search under `search.mcp_keyword_only` (`--match keyword`
+  stays under `keyword_statement_timeout_ms` and returns no rows when cut). Either
+  cut reports `keyword_candidates_incomplete` instead of an error; another value is refused
   with exit 2.
 - **`keyword_statement_timeout_ms`** (Postgres only; config key
   `search.keyword_statement_timeout_ms`, integer milliseconds, default 8000,
@@ -197,7 +207,7 @@ Several of the knobs deserve a sentence:
   order keeps closer in-filter candidates that strict order drops; results
   are re-sorted either way. `gbrain config set search.hnsw_iterative_scan
   strict_order` restores the older mode (restart serve and autopilot: it is
-  read once per process); another value is refused with exit 2.
+  read once per engine, so once per process on a one-brain server); another value is refused with exit 2.
 
 ### Setting and resolving the mode
 
@@ -240,7 +250,7 @@ more provider calls. Downstream prompt caching in the agent loop is independent.
 Mismatched pairings waste capacity in both directions — a tokenmax payload overwhelms a cheap model,
 a conservative payload starves an expensive one. The full methodology and
 realistic-scale walkthrough live in
-[`docs/eval/SEARCH_MODE_METHODOLOGY.md`](../eval/SEARCH_MODE_METHODOLOGY.md).
+[`internal/docs/eval/SEARCH_MODE_METHODOLOGY.md`](../../internal/docs/eval/SEARCH_MODE_METHODOLOGY.md).
 
 ### CLI surfaces
 
@@ -373,15 +383,14 @@ on user_asks_about(topic):
             full_page = gbrain get <slug_from_chunk>
 
     elif topic.is_semantic_question or topic.is_concept_or_landscape:
-        # MODE 2: Full hybrid -- adds multi-query LLM expansion on top of
-        # vector + keyword + RRF. Owns concept / landscape / "all-of-X"
-        # questions: expansion recovers synonym- and outcome-phrased
-        # matches a single embedding misses. Costs one LLM expansion call
-        # per query -- worth it for these question shapes.
+        # MODE 2: Full hybrid -- vector + keyword + RRF + reranking. Owns
+        # concept / landscape / "all-of-X" questions. Pass --expand to add
+        # one LLM expansion call when the original wording is weak; it is
+        # off by default because it measured no retrieval gain (GBRA-94).
         results = gbrain query "{natural language question}"
         # e.g., "Who do I know at fintech companies?" -> gbrain query "fintech contacts"
         # e.g., "all the companies doing offshore wind" -> gbrain query "..."
-        # Returns ranked chunks via vector + keyword + expansion + RRF
+        # Returns ranked chunks via vector + keyword + RRF (+ expansion with --expand)
 
         # Same rule: chunks first, then get full page if needed
         if chunk.confirms_relevance:
@@ -410,10 +419,11 @@ on user_asks_about(topic):
 
 1. **Search returns chunks, not full pages.** After `gbrain search` or `gbrain query`, you get excerpts. Always run `gbrain get <slug>` to load the full page when the chunk confirms relevance. Don't answer questions from chunks alone when the full context matters.
 2. **Search works without embeddings.** On day one before any embedding run, `gbrain search` still works (the keyword arm carries it; the vector arm joins once embeddings exist). Don't tell the user "search isn't available yet" -- search is always available.
-3. **Don't use full hybrid for known names.** `gbrain query "Alice Example"` wastes an LLM expansion call. Use `gbrain search "Alice Example"` or better yet `gbrain get alice-example` if you know the slug.
+3. **Don't use full hybrid for known names.** `gbrain query "Alice Example" --expand` wastes an LLM expansion call, and bare `query` returns the larger evidence payload. Use `gbrain search "Alice Example"` or better yet `gbrain get alice-example` if you know the slug.
 4. **Token budget awareness.** A full page via `gbrain get` can be large. Read the search chunks first to confirm relevance before pulling the full page. "Did anyone mention the Series A?" -- search results (chunks) are probably enough. "Tell me everything about Alice" -- get the full page.
 5. **Full hybrid needs embeddings to have been run.** If `gbrain query` returns nothing but `gbrain search` finds results, the embeddings haven't been generated yet. Run the embedding pipeline first.
-6. **A populated `gbrain search` result set is not proof you found everything.** Search runs without query expansion, so synonym- and outcome-phrased matches can be missed even when it returns plenty of hits. For "find every / all / the landscape of" questions, use `gbrain query`; for literal exhaustive enumeration ("list every page of type X"), use `list_pages` pagination. A nonzero count is not a completeness signal.
+6. **A populated `gbrain search` result set is not proof you found everything.** Neither verb expands by default, so synonym- and outcome-phrased matches can be missed even when a search returns plenty of hits. For "find every / all / the landscape of" questions, use `gbrain query`, adding `--expand` (one call to the configured expansion model, which needs an expansion provider) when the wording is likely to differ from the notes; expanded results are still a ranked top-K; for literal exhaustive enumeration ("list every page of type X"), use `list_pages` pagination. A nonzero count is not a completeness signal.
+7. **A remote `search` or `query` with no `limit` returns at most a few pages that matched only by meaning.** Over MCP (HTTP or stdio), every page that matched the query's words, a name, an alias or an exact identity comes back, but pages that only the vector arm found fill the result only up to `search.remote_page_cap` distinct pages in total (default 3). Without the cap, an embedding-backed search on a small brain returned most of the brain on every call, pages from other members' sources included. When the cap leaves pages out, a line after the results says how many (`_meta.retrieval.page_cap` counts them); pass `limit` for the full ranked list, which landscape and "find every" questions usually want. Local CLI calls, an explicit `limit`, paged calls, image queries and host-run subagent tool calls are never capped; a thin-client CLI call is remote, so it is capped and prints the line on stderr (pass `--limit`). Set the cap with `gbrain config set search.remote_page_cap <n>`; `0` turns it off.
 
 ### How to Verify
 

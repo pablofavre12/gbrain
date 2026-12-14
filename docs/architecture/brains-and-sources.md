@@ -49,6 +49,27 @@ source name) and never picks the repo, on a local brain, through a running
 `GBRAIN_SOURCE`, `.gbrain-source` or the defaults select, and the JSON result
 names it in `source_id`.
 
+### Git is the parent of a source with a checkout
+
+Most sources are a Git checkout (`local_path`) plus the pages gbrain derived
+from it. The files are the record people read, review and clone; the
+database is an index that gbrain can rebuild from them. How tightly the
+database follows Git depends on the source:
+
+| Source | Where the record is | How the database follows |
+|---|---|---|
+| Checkout, mixed (the default) | The files in Git | Sync imports what is committed (or the working tree when asked). A write publishes the file and its database row together (managed) or the row first (classic), and the Git commit follows later (a background Git effect once Git durability is on). When the two disagree, sync keeps the database version or holds the page for review. |
+| Checkout, strict (`canonical: git`, opt-in per source) | Git commits | Every write is committed to Git before its row. Sync indexes committed blobs only, and Git wins. Private pages, `storage.db_only` directories and ignored paths are declared database-only. |
+| Read-only mirror (`gbrain sources mirror-readonly`) | The upstream repository | Sync imports; gbrain never writes into the checkout. |
+| No checkout (connector sources, database-only sources) | The database | Nothing to derive from; back up the database. |
+
+Scripts, crons and people that write files in a checkout commit them with
+`gbrain git commit-push -- <paths>`, which takes the same writer lock. To make
+a source strict, or to see how far its database is from Git, read
+[git-canonical sources](../guides/git-canonical.md); `gbrain sources git-gap <id>`
+is the read-only check, and doctor's `db_ahead_of_git` and `git_index_lag`
+report it brain-wide.
+
 ### When does each axis move?
 
 | You want to | Adjust |
@@ -283,6 +304,40 @@ write ops are local-only. Retrieval-side union — `get_links` /
 by the `entity_identity.union` config key (default off) and never widens a
 federated caller's source grant.
 
+`gbrain dedupe` proposes such groups from shared ids and names and links
+one only when you confirm it (`gbrain dedupe confirm <group-id>`; `gbrain
+dedupe reject <group-id>` records "different people or companies"). Those rows carry
+`established_by: dedupe:confirm`; the decision behind them lives in
+`.gbrain/identity/<decision-id>.md` in the default source's repository (or
+in the `entity_identity_reviews` table when it has none), so a
+rebuilt database keeps it. The file names each member's source and slug, so a
+cross-source decision writes them into the default source's repository; there,
+a group with a page in an owner-only source is refused. `rank_entities` and enrichment tiering count a
+confirmed group once; hand-made groups count as before.
+
+Companies link without a confirm when the evidence is strong: each sync links
+the cross-source company groups its changed pages belong to when the group is
+`clean`, its pages share a LinkedIn company page or their own site's domain,
+and no two name different countries. Those rows carry `established_by:
+dedupe:auto`, live in the database only (sync and `gbrain dedupe reconcile`
+rebuild them from the pages and decisions), and count once like confirmed
+ones. A folder source without git links on each sync too, so a brain with no
+repository links them as it syncs; pages written by `gbrain import`, `put_page` or
+`capture` link at the next sync or reconcile. A linked page can be moved into another
+group by hand but not unlinked by hand: reject it instead. `gbrain dedupe reject <identity>` removes one and keeps the pair apart;
+the decision keeps a fingerprint (a hash of each page's name and ids, never
+the values), so a renamed or moved page is still kept apart. People are
+linked automatically only by `gbrain dedupe auto --apply` (a "same" decision
+recorded like a confirm, `decided_by: dedupe:auto:<class>`, for the classes
+that passed a labelled sample; two pages of one person in the same source are
+collapsed instead, the newer page pointing at the older one with
+`merged_into`, in one commit with a repository or through the page history
+without one; see
+[Duplicate people](../guides/duplicate-people.md#automatic-links)), and contact
+pages by exactly the same email or phone: Apple Contacts on every sync, and Google Contacts after
+`gbrain dedupe link-contacts --source <id> --apply`
+([Google connect](../guides/google-connect.md#link-each-contact-to-its-person-page)).
+
 ## Cross-source link edges
 
 Wikilink and markdown-link edges stay inside one source by default. When a
@@ -331,7 +386,7 @@ fail-closed and tested:
   (federated grant array > scalar source floor > nothing). A caller without a
   grant for a source cannot read its pages, chunks, or edges.
 - **Facts visibility** — facts carry `private`/`world` visibility; remote
-  callers see `world` only.
+  callers see `world` only, except the brain owner's `recall`.
 - **Takes holders** — per-token allow-lists (`gbrain auth permissions <token>
   set-takes-holders ...`) scope which held takes a remote caller sees.
 - **Write-side slug fences** — a client bound to slug prefixes can only write
@@ -349,14 +404,23 @@ The exact frontmatter value `private` hides that concrete page row;
 `visibility: local`, absent visibility, and other values do not, except on
 derived pages: an extracted atom or synthesized concept with no `visibility`
 is private, an atom whose origin page is private is hidden, and so is a
-synthesized concept built from a private atom. Trusted local CLI callers
-retain access. Operator settings can opt out of private-page
+synthesized concept built from a private atom or from an atom whose origin is
+private, even after a rename moved that origin. Trusted local CLI callers
+retain access, and so does a credential bound to the brain owner
+(`gbrain access owner set <member>`). Operator settings can opt out of private-page
 filtering, so source grants remain an independent boundary: keep content in an
 ungranted source when remote callers must have no access to that source.
+Every designation, who reads it and when to use it:
+[access designations](../guides/access-designations.md).
 
 ## Further reading
 
 - [`topologies.md`](./topologies.md) — where the DB lives (operator recipes
   for each deployment shape).
+- [`git-canonical.md`](../guides/git-canonical.md) — strict sources: Git
+  first, the database derived from the commits, and how to convert or roll
+  back a source.
+- [`multi-source-brains.md`](../guides/multi-source-brains.md) — adding,
+  scoping and hosting sources, and narrowing one request with `source_ids`.
 - `skills/conventions/brain-routing.md` — the agent-facing decision table.
 - `CHANGELOG.md` — release history for the `sources` and `mounts` primitives.

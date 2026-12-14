@@ -10,6 +10,7 @@ import { contentSetupKey, installPackagedSharedSkills, setupSharedBrainContent, 
 import type { DatabaseContentExportReceipt } from './migration-export.ts';
 import { inspectSharedMemberMigration, type SharedMemberMigration } from './migration-members.ts';
 import { sharedSkillSourcePolicyOrPreserve } from './setup-source-policy.ts';
+import { rootlessSourceContent } from './migration-host-work.ts';
 import { INVENTORY_LIMIT_CEILINGS, readInventoryLimits, type InventoryLimits } from './inventory-limits.ts';
 import { SHARED_SKILL_LIMITS } from './model.ts';
 
@@ -18,6 +19,8 @@ export interface SharedMigrationStage {
   stage: 'inventory' | 'ownership' | 'projection' | 'policy' | 'members';
   status: 'complete' | 'action_required' | 'conflict' | 'planned';
   reason?: string;
+  /** A conflict's stable code, for readers that must not parse `reason`. */
+  code?: string;
 }
 export interface SharedSourceMigration {
   source_id: string;
@@ -29,6 +32,8 @@ export interface SharedSourceMigration {
   status: 'complete' | 'action_required' | 'conflict' | 'planned';
   member_installations?: SharedMemberMigration[];
   parked?: SharedSourceParked;
+  /** The source's policy could not be read, so the migration preserved its files without inspecting them. */
+  policy_unverified?: true;
 }
 /**
  * A source whose pack exceeds an inventory bound. Later runs skip it without
@@ -125,12 +130,13 @@ export async function runSharedSkillsMigration(ctx: OperationContext, options: {
       root: source.local_path || (source.id === 'default' ? fallback : null), inventory: null, publication, stages: [], status: dryRun ? 'planned' : 'complete' };
     report.sources.push(row);
     const persist = async () => { if (!dryRun) await ctx.engine.setConfig(key, JSON.stringify(row)); };
-    const pending = async (stage: SharedMigrationStage['stage'], reason: string, conflict = false) => {
-      row.status = conflict ? 'conflict' : 'action_required';
-      row.stages.push({ stage, status: row.status, reason });
+    const pending = async (stage: SharedMigrationStage['stage'], reason: string, conflictCode?: string) => {
+      row.status = conflictCode ? 'conflict' : 'action_required';
+      row.stages.push({ stage, status: row.status, reason, ...(conflictCode ? { code: conflictCode } : {}) });
       await persist();
     };
     if (sourcePolicy.mode === 'preserve_files') {
+      if (sourcePolicy.unverified) row.policy_unverified = true;
       row.member_installations = await inspectSharedMemberMigration(ctx.engine, source.id, source.incarnation);
       await pending('projection', sourcePolicy.reason);
       continue;
@@ -138,6 +144,12 @@ export async function runSharedSkillsMigration(ctx: OperationContext, options: {
     if (!row.root) {
       if (sourcePolicy.mode === 'explicit_pack_required') {
         await pending('projection', sourcePolicy.reason);
+        continue;
+      }
+      if (await rootlessSourceContent(ctx.engine, source.id) === 'empty') {
+        row.stages.push({ stage: 'inventory', status: row.status, reason: 'no_pages: the source has no content root and holds no page, so there is nothing to export. '
+          + 'Once it holds pages, run gbrain apply-migrations --migration 0.53.0 --yes again.' });
+        await persist();
         continue;
       }
       await pending('inventory', 'db_only_export_required: preview gbrain apply-migrations --migration 0.53.0 --export-db-only --content-root <new-root> --export-source ' + source.id + ' --dry-run --json; approve quiescence and backup choice before exporting. Memory stays available.');
@@ -161,7 +173,7 @@ export async function runSharedSkillsMigration(ctx: OperationContext, options: {
       row.inventory = inventorySkillpack(row.root, limits);
       if (prior && (prior.source_incarnation !== source.incarnation || prior.root !== row.root)) {
         // #5569: an inventory that never completed has nothing to preserve, so it is taken again at the current root.
-        if (prior.stages?.some(stage => stage.stage === 'inventory' && stage.status === 'complete')) {
+        if (prior.stages?.some(stage => stage.stage === 'inventory' && stage.status === 'complete' && !stage.reason?.startsWith('no_pages'))) {
           throw opError('local_conflict', 'The source root changed since migration inventory.',
             `Source ${source.id} was recreated or moved since its migration inventory was taken; review the checkpoint with the user before continuing the migration.`);
         }
@@ -194,7 +206,8 @@ export async function runSharedSkillsMigration(ctx: OperationContext, options: {
         await pending('inventory', parkedReason(source.id, row.parked));
         continue;
       }
-      await pending('inventory', error instanceof OperationError ? error.message : 'The source pack cannot be inventoried safely; inspect its manifest and declared files.', true);
+      await pending('inventory', error instanceof OperationError ? error.message : 'The source pack cannot be inventoried safely; inspect its manifest and declared files.',
+        error instanceof OperationError ? error.code : 'local_conflict');
       continue;
     }
     row.stages.push({ stage: 'inventory', status: 'complete' });
@@ -216,7 +229,7 @@ export async function runSharedSkillsMigration(ctx: OperationContext, options: {
     await persist();
     if (!row.inventory) {
       if (existsSync(join(row.root, 'skills')) && readdirSync(join(row.root, 'skills')).length) {
-        await pending('projection', 'Unmanifested source-local skills require reviewed adoption; no files or private markers were replaced.', true);
+        await pending('projection', 'Unmanifested source-local skills require reviewed adoption; no files or private markers were replaced.', 'shared_skills_unmanifested');
         continue;
       }
       if (!dryRun) {

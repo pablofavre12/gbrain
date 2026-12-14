@@ -62,9 +62,6 @@ writes_to:
   - guides/
   - research/
 filing_exempt: true
-# The auto-fire gate section below was merged from an upstream
-# deep-analysis auto-filing skill:
-upstream: deep-analysis-brain-auto
 distinct_from:
   - name: brain-taxonomist
     reason: "brain-taxonomist classifies individual pages at write time (the filing GATE). EIIRP orchestrates the full post-work LIFECYCLE — inventory + taxonomy + schema + skillify + verify."
@@ -314,8 +311,7 @@ For each entity mentioned:
 - If not: create with enrichment.
 
 ### 4c. Commit and verify
-After ALL pages are written, run `gbrain sync` (or commit + push in the
-brain repo). Verify every link resolves.
+After ALL pages are written, commit and push in the brain repo; when autopilot is live, verify via `gbrain get <slug>` or `gbrain sync trigger --source <id>`, otherwise run `gbrain sync --source <id> --no-pull`. Verify every link resolves.
 
 ## Phase 5: SKILL GRAPH AUDIT — DRY + MECE on capabilities
 
@@ -519,11 +515,10 @@ Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) 
   analysis on a user-shared document is about to be delivered, file the
   brain page first, then deliver analysis + link in that same reply.
 - Filing routes through brain-taxonomist (active schema pack) +
-  `gbrain capture` instead of the donor's git-commit mechanics; the
-  donor's direct GitHub-API link check was dropped in favor of the
+  `gbrain capture` instead of the original skill's git-commit mechanics;
+  its direct GitHub-API link check was dropped in favor of the
   brain-link-discipline skill's link format + verify step.
-- Donor examples and origin story genericized per CLAUDE.md privacy
-  rules; added dedicated-pipeline exemptions and the per-user
+- Examples use placeholder names; added dedicated-pipeline exemptions and the per-user
   storage-policy off switch.
 
 ### v1.0.0 — gbrain v0.39.0.0

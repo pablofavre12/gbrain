@@ -10,6 +10,7 @@
 import { readFileSync, existsSync, readdirSync, statSync } from 'fs';
 import { join, resolve, relative, dirname, basename, extname } from 'path';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
+import { ORIGIN_INDEX } from '../../src/core/persistence/origin-index.ts';
 import * as db from '../../src/core/db.ts';
 import { importFromContent } from '../../src/core/import-file.ts';
 import { parseMarkdown } from '../../src/core/markdown.ts';
@@ -45,6 +46,15 @@ const ALL_TABLES = [
   // Fork authority and proposal fixtures must not retain sources across runs.
   'page_write_proposals',
   'oauth_clients',
+  // Per-member read access (members, groups, folder rules): a member left behind makes every later file's brain restricted.
+  'access_group_members',
+  'access_groups',
+  'access_members',
+  'access_pending_coverage',
+  'access_rules',
+  'access_policy_revisions',
+  'access_policy_migrations',
+  'access_policy_state',
   // C4 pinned questions: no FKs (pointers only); cleared so pins never leak across files.
   'question_evidence',
   'pinned_questions',
@@ -66,6 +76,7 @@ const ALL_TABLES = [
   // v0.43 (#2095): volunteered-context feedback log — no FK to pages (slug
   // join), but stale rows poison stats/count assertions across runs.
   'context_volunteer_events',
+  'document_publication_fences',
   'pages',       // last because of foreign keys
   'minion_attachments',
   'minion_inbox',
@@ -176,6 +187,9 @@ export async function setupDB(options: { replayMigrations?: boolean } = {}): Pro
   // MIGRATIONS array and only run when engine.initSchema() executes them.
   // Idempotent: re-running migrations on an already-migrated DB is a no-op.
   await engine.initSchema();
+  // #6948: a test that seeds legacy origin twins drops pages_live_origin_key, which the migrations do not rebuild on
+  // an already-migrated database; the emptied tables hold no twin, so every file starts with the index a fresh brain has.
+  await engine.executeRaw(ORIGIN_INDEX.sql);
   return engine;
 }
 
@@ -217,6 +231,17 @@ export async function setupLegacyEmbeddingDB(): Promise<PostgresEngine> {
     await tx.setConfig('embedding_dimensions', String(dims));
   });
   return target;
+}
+
+/**
+ * Delete the access members a file added. Two or more enabled members make the
+ * shared brain serve several people, and every later file's unbound remote
+ * reads are then refused with requester_scope_required. Deleting (not
+ * disabling) fires the serves trigger, which writes access.serves_derived
+ * back to one. Call in afterAll() before teardownDB().
+ */
+export async function removeMembers(ids: readonly string[]): Promise<void> {
+  await engine?.executeRaw('DELETE FROM access_members WHERE id = ANY($1::text[])', [ids]);
 }
 
 /**

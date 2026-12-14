@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, normalize, relative } from 'node:path';
 import { postgresArm, postgresLanes } from '../check-postgres-lane-coverage.ts';
+import { defaultWeightsPath } from '../sharding.ts';
 
 export const STRESS_DOCS = 'docs/TESTING.md#stress-gate';
 export const RACE_HUNT_DOCS = 'docs/TESTING.md#race-hunt';
@@ -244,6 +245,29 @@ export function expandHelper(root: string, helper: string, tests: string[], head
   return { helper, importers: importers.length, stressed, listedOnly: importers.filter(f => !stressed.includes(f)), mode: 'sampled' };
 }
 
+/** Files whose stress coverage requires the compiled addon, not an incidental shard neighbour. */
+export function stressNeedsAddon(file: string): boolean {
+  return /^test\/e2e\/shadow-write-compare(?:-[\w-]+)?\.test\.ts$/.test(file) || new Set([
+    'test/backup-rust-restore-format7-seed.test.ts', 'test/e2e/shadow-en-us-purge-readiness.test.ts',
+    'test/e2e/shadow-owner-only-marks-lock.test.ts', 'test/e2e/shadow-seed-state.test.ts',
+    'test/engine-parity/part7-seeded-embedding-withdrawal.test.ts',
+    'test/rust-engine-shadow-reseed-refusal.test.ts', 'test/rust-engine-store.test.ts',
+    'test/shadow-seed-command.test.ts', 'test/shadow-seed-pieces.test.ts', 'test/shadow-seed-state.test.ts',
+    'test/shadow-seed.test.ts', 'test/shadow-store-admission-format7.test.ts',
+    'test/shadow-store-admission.test.ts', 'test/shadow-write-compare.test.ts',
+  ]).has(file);
+}
+
+/** CI run 48275478930 addon-enabled maxima, rounded up; stale no-addon cache values must not win. */
+const ADDON_ITERATION_FLOORS: Record<string, number> = {
+  'test/shadow-seed-pieces.test.ts': 111_000,
+  'test/shadow-seed.test.ts': 53_000,
+  'test/shadow-seed-command.test.ts': 32_000,
+  'test/e2e/shadow-owner-only-marks-lock.test.ts': 47_000,
+  'test/shadow-write-compare.test.ts': 96_000,
+  'test/shadow-seed-state.test.ts': 10_000,
+};
+
 export interface WorkItem { file: string; first: number; count: number; estimateMs: number }
 export interface Shard { index: number; items: WorkItem[]; estimateMs: number }
 
@@ -252,11 +276,16 @@ export interface Shard { index: number; items: WorkItem[]; estimateMs: number }
  * them exceed the budget) and pack them into the fewest shards whose
  * estimates stay within `budgetMs`. No shard-count cap: runners queue.
  */
-export function planShards(files: Array<{ file: string; perIterationMs: number; setupMs?: number }>, iterations: number, budgetMs: number, firstIteration = 1): Shard[] {
+export function planShards(files: Array<{ file: string; perIterationMs: number; setupMs?: number; addon?: boolean; maxIterations?: number }>, iterations: number, budgetMs: number, firstIteration = 1): Shard[] {
+  // Different addon availability means different coverage and timings. Never mix the two profiles.
+  if (files.some(f => f.addon) && files.some(f => !f.addon)) {
+    return [false, true].flatMap(addon => planShards(files.filter(f => !!f.addon === addon), iterations, budgetMs, firstIteration))
+      .map((shard, index) => ({ ...shard, index: index + 1 }));
+  }
   const items: WorkItem[] = [];
   for (const f of files) {
     const per = f.perIterationMs + ITERATION_OVERHEAD_MS;
-    const chunk = Math.max(1, Math.min(iterations, Math.floor((budgetMs - (f.setupMs ?? 0)) / per)));
+    const chunk = Math.max(1, Math.min(iterations, f.maxIterations ?? iterations, Math.floor((budgetMs - (f.setupMs ?? 0)) / per)));
     for (let first = 0; first < iterations; first += chunk) {
       const count = Math.min(chunk, iterations - first);
       items.push({ file: f.file, first: firstIteration + first, count, estimateMs: (f.setupMs ?? 0) + per * count });
@@ -276,28 +305,74 @@ export function planShards(files: Array<{ file: string; perIterationMs: number; 
   }
 }
 
-export interface Weights { unit: Map<string, number>; serialSeconds: Map<string, number>; e2e: Map<string, number>; arms: Map<string, number> }
+export interface Weights { unit: Map<string, number>; serialSeconds: Map<string, number>; e2e: Map<string, number>; arms: Map<string, number>; stress?: Map<string, number> }
 
-const loadMap = (path: string): Map<string, number> => (existsSync(path) ? new Map(Object.entries(JSON.parse(readFileSync(path, 'utf8')) as Record<string, number>)) : new Map());
+/** Measured stress iterations (milliseconds), stored in CI cache / .context/shard-weights and mined by `gate.ts mine-iterations`; read before the lane maps. */
+export const STRESS_ITERATION_WEIGHTS = '.context/shard-weights/stress-iteration-weights.json';
+
+const loadMap = (path: string): Map<string, number> => {
+  if (!existsSync(path)) return new Map();
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return new Map();
+    const out = new Map<string, number>();
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) out.set(k, v);
+    }
+    return out;
+  } catch {
+    return new Map();
+  }
+};
 
 export function loadWeights(root: string): Weights {
   return {
-    unit: loadMap(join(root, 'scripts/test-weights.json')),
-    serialSeconds: loadMap(join(root, 'scripts/serial-weights.json')),
-    e2e: loadMap(join(root, 'scripts/e2e-weights.json')),
-    arms: loadMap(join(root, 'scripts/postgres-arm-weights.json')),
+    unit: loadMap(defaultWeightsPath('unit', root)),
+    serialSeconds: loadMap(defaultWeightsPath('serial', root)),
+    e2e: loadMap(defaultWeightsPath('e2e', root)),
+    arms: loadMap(defaultWeightsPath('pg-arms', root)),
+    stress: loadMap(defaultWeightsPath('stress', root)),
   };
 }
 
-const p75 = (values: number[]) => { const s = [...values].sort((a, b) => a - b); return s.length ? s[Math.min(s.length - 1, Math.ceil(0.75 * s.length) - 1)]! : 30_000; };
+const quantile = (values: number[], q: number, emptyDefault = 30_000) => { const s = [...values].sort((a, b) => a - b); return s.length ? s[Math.min(s.length - 1, Math.ceil(q * s.length) - 1)]! : emptyDefault; };
 
-/** Measured milliseconds for one iteration of `file` in `profile`, or the lane's p75 for an unmeasured file. */
-export function iterationEstimateMs(file: string, profile: ProfileName, w: Weights): number {
+/**
+ * Per-file median of the stress iterations in `logs` (stress shard job logs: `✓|✗ <file> iteration N (seed S) 12.3s`), in
+ * milliseconds. A stress iteration can cost more than the file's lane run (a fresh database per iteration).
+ */
+export function mineStressIterations(logs: string[]): Map<string, number> {
+  const samples = new Map<string, number[]>();
+  for (const log of logs) {
+    for (const m of log.matchAll(/[✓✗] (test\/[\w./-]+\.test\.ts) iteration \d+ \(seed \d+\) ([\d.]+)s/g)) {
+      samples.set(m[1]!, [...(samples.get(m[1]!) ?? []), Math.round(Number(m[2]) * 1000)]);
+    }
+  }
+  return new Map([...samples].map(([file, ms]) => {
+    const sorted = [...ms].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return [file, sorted.length % 2 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2)];
+  }));
+}
+
+/**
+ * Measured milliseconds for one iteration of `file` in `profile`: a measured stress iteration first, else the lane's
+ * weight, else the lane's `unmeasured` quantile (p75 unless the caller asks for a more conservative one).
+ */
+export function iterationEstimateMs(file: string, profile: ProfileName, w: Weights, unmeasured = 0.75): number {
+  if (stressNeedsAddon(file)) {
+    // Split E2E suites retain the 180-second file bound. Reserve that bound until measured separately.
+    const floor = ADDON_ITERATION_FLOORS[file] ?? (file.startsWith('test/e2e/shadow-write-compare') ? 180_000 : 0);
+    const cached = w.stress?.get(file) ?? (profile === 'e2e' ? w.e2e.get(file) : w.unit.get(file)) ?? 30_000;
+    return Math.max(floor, cached);
+  }
+  const stressed = w.stress?.get(file);
+  if (stressed !== undefined) return stressed;
   switch (profile) {
-    case 'postgres-arm': return w.arms.get(file) ?? p75([...w.arms.values()]);
-    case 'e2e': return w.e2e.get(file) ?? p75([...w.e2e.values()]);
-    case 'serial': return (w.serialSeconds.get(file) ?? p75([...w.serialSeconds.values()])) * 1000;
+    case 'postgres-arm': return w.arms.get(file) ?? quantile([...w.arms.values()], unmeasured);
+    case 'e2e': return w.e2e.get(file) ?? quantile([...w.e2e.values()], unmeasured);
+    case 'serial': return (w.serialSeconds.get(file) ?? quantile([...w.serialSeconds.values()], unmeasured, 30)) * 1000;
     case 'slow': return w.unit.get(file) ?? 120_000;
-    default: return w.unit.get(file) ?? p75([...w.unit.values()]);
+    default: return w.unit.get(file) ?? quantile([...w.unit.values()], unmeasured);
   }
 }

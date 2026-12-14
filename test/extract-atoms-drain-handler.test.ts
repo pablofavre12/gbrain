@@ -79,6 +79,16 @@ describe('extract-atoms-drain handler', () => {
     expect(formatDrainProviderFailure({ ...result, last_error: null })).not.toContain('last error');
   });
 
+  // #10474: the batch result counts item failures, which include a page-state write that failed or an input that
+  // changed during the call, so the text must not claim every provider call failed; last_error says where.
+  test('the provider_failure text does not blame provider calls for item failures', () => {
+    const lastError = 'notes/fixture: The atom generation was not activated because its input changed.';
+    const msg = formatDrainProviderFailure({ batches: 1, remaining: 1, last_error: lastError }, { final: true });
+    expect(msg).toStartWith('extract-atoms-drain: every item attempted this batch failed (batches=1, remaining=1)');
+    expect(msg).not.toContain('provider calls');
+    expect(msg).toContain(lastError);
+  });
+
   // The handler's own contract text: a deadline failure is final, so the
   // dead-lettered job's error must not promise a retry.
   test('the final provider_failure text drops "retrying"', () => {
@@ -132,6 +142,32 @@ describe('extract-atoms-drain handler', () => {
     expect(callSignals[0]?.aborted).toBe(true);
     expect(await engine.executeRaw('SELECT page_id FROM extract_atoms_page_state')).toEqual([]);
     expect(await lockRows()).toEqual([]);
+  });
+
+  // #6817: one stop mapping for the CLI and this handler. A permanent provider
+  // outage dead-letters once; a transient one keeps the retry under backoff.
+  test('an auth failure on every item dead-letters at once; a transient one retries (#6817)', async () => {
+    await seedEligiblePage('notes/provider-probe');
+    const cases = [
+      { error: () => Object.assign(new Error('401 Unauthorized: invalid x-api-key'), { status: 401 }), cls: 'auth' as const, final: true },
+      { error: () => new Error('provider unavailable'), cls: 'transient' as const, final: false },
+    ];
+    for (const c of cases) {
+      await engine.executeRaw('DELETE FROM gbrain_cycle_locks');
+      __setChatTransportForTests(async () => { throw c.error(); });
+      let direct: ExtractAtomsDrainResult;
+      let err: unknown;
+      try {
+        direct = await runExtractAtomsDrainForSource(engine, { sourceId: 'default', windowSeconds: 120 });
+        err = await makeExtractAtomsDrainHandler(engine)(drainJob(new AbortController().signal)).then(() => null, (e: unknown) => e);
+      } finally {
+        __setChatTransportForTests(null);
+      }
+      expect({ status: direct.status, cls: direct.provider_failure_class }).toEqual({ status: 'provider_failure', cls: c.cls });
+      expect(err).toBeInstanceOf(Error);
+      expect(err instanceof UnrecoverableError).toBe(c.final);
+      expect((err as Error).message.includes('retrying')).toBe(!c.final);
+    }
   });
 
   // #5832: withRefreshingLock aborts the signal it hands its work when the

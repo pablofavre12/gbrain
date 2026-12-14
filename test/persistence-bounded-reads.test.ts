@@ -16,7 +16,8 @@
  */
 import { expect, test } from 'bun:test';
 import type { BrainEngine } from '../src/core/engine.ts';
-import { boundedReads, isStatementTimeout, PreparationDeadlineError } from '../src/core/persistence/bounded-reads.ts';
+import { boundedReads, isStatementTimeout, PreparationDeadlineError, TYPED_PREPARATION_READS } from '../src/core/persistence/bounded-reads.ts';
+import { readDeadline } from '../src/core/read-deadline.ts';
 import { startClaimPhase, enterClaimStep } from '../src/core/persistence/claim-phase.ts';
 import { preparationAbortReason } from '../src/core/persistence/coordinator.ts';
 import { preparationReads } from '../src/core/persistence/group-publish.ts';
@@ -44,6 +45,23 @@ test('a raw statement runs with the remaining budget and the clock\'s signal; a 
   expect(calls[1]!.opts).toEqual({ signal: own.signal });
   // Other members are the engine's own.
   expect(typeof reads.getConfig).toBe('function');
+});
+
+test('a read issued after the deadline is refused before it is sent: the deadline, never a fast read that finished inside the 1 ms floor', async () => {
+  const { engine, calls } = fakeEngine('postgres', async () => [{ ok: true }]);
+  const clock = startClaimPhase(Date.now() - 5_000, undefined, 1_000);
+  enterClaimStep(clock, 'journal_sweep');
+  const error = await boundedReads(engine, clock).executeRaw('SELECT 1 FROM persistence_requests').then(() => null, (e: unknown) => e);
+  expect(error).toBeInstanceOf(PreparationDeadlineError);
+  expect(preparationAbortReason(error)).toBe('preparation_deadline');
+  expect((error as PreparationDeadlineError).sqlstate).toBeNull();
+  expect((error as PreparationDeadlineError).message).toContain('at step journal_sweep was not sent');
+  expect(calls).toHaveLength(0);
+  const cancel = new AbortController();
+  const aborted = startClaimPhase(Date.now() - 5_000, cancel.signal, 1_000);
+  cancel.abort(new Error('claim released'));
+  await expect(boundedReads(engine, aborted).executeRaw('SELECT 1 FROM persistence_requests')).rejects.toThrow('claim released');
+  expect(calls).toHaveLength(0);
 });
 
 test('without a deadline, or on PGLite, the view is the engine itself', () => {
@@ -92,4 +110,22 @@ test('a group\'s shared read answers a bounded read once, with the member\'s bou
   await boundedReads(shared, a).executeRaw('SELECT id FROM pages WHERE source_id=$1', ['default']);
   expect(calls[1]!.opts!.timeoutMs).toBeGreaterThan(0);
   expect(calls[1]!.opts!.signal).toBe(a.signal);
+});
+
+test('a typed preparation read runs under the clock\'s deadline in every preparer view and names itself on the claim stamp; other members stay the engine\'s', async () => {
+  const seen: Array<{ key: string; deadline: number | undefined }> = [];
+  const engine = { kind: 'postgres', executeRaw: async () => [],
+    getPageSealState: async () => { seen.push({ key: 'getPageSealState', deadline: readDeadline() }); return null; },
+    getStats: async () => { seen.push({ key: 'getStats', deadline: readDeadline() }); return null; } } as unknown as BrainEngine;
+  for (const opts of [{}, { engineReads: true }]) {
+    seen.length = 0;
+    const clock = startClaimPhase(Date.now(), undefined, 10_000);
+    const reads = boundedReads(engine, clock, opts);
+    expect(TYPED_PREPARATION_READS.has('getPageSealState')).toBe(true);
+    await reads.getPageSealState(7);
+    await reads.getStats();
+    expect(seen[0]).toEqual({ key: 'getPageSealState', deadline: clock.deadlineAt });
+    expect(seen[1]).toEqual({ key: 'getStats', deadline: 'engineReads' in opts ? clock.deadlineAt : undefined });
+    expect(clock.lastSql?.label).toBe('SELECT getPageSealState');
+  }
 });

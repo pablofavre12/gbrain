@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, jest, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -52,13 +52,23 @@ test('simultaneous bounded waiters retain one unresolved receipt read until sett
   const consumer = startPersistenceConsumer(proxy, { engine: 'pglite' });
   (consumer as unknown as { doTick(): Promise<void> }).doTick = async () => {};
   const row = { id: randomUUID(), request_id: randomUUID(), state: 'queued' } as import('../src/core/persistence/model.ts').WriteRequest;
+  // The waits' polls, deadlines and read timers run on fake time, advanced 5 ms a step: a runner stalled past the first poll at 50 ms
+  // ended every wait at its deadline before any read (reads read 0), which no real waiter shares with a 100 ms budget.
+  jest.useFakeTimers();
+  const settle = async <T>(wait: Promise<T>): Promise<T> => {
+    let settled = false;
+    void wait.finally(() => { settled = true; });
+    while (!settled) { jest.advanceTimersByTime(5); await new Promise(resolve => setImmediate(resolve)); }
+    return wait;
+  };
   try {
-    const results = await Promise.all(Array.from({ length: 12 }, () => waitForWrite(proxy, row, { engine: 'pglite' }, 100)));
+    const results = await settle(Promise.all(Array.from({ length: 12 }, () => waitForWrite(proxy, row, { engine: 'pglite' }, 100))));
     expect(results.every(value => value === row)).toBe(true);
     expect(reads).toBe(1);
-    await waitForWrite(proxy, row, { engine: 'pglite' }, 100);
+    await settle(waitForWrite(proxy, row, { engine: 'pglite' }, 100));
     expect(reads).toBe(1);
   } finally {
+    jest.useRealTimers();
     release.resolve([]);
     await disposePersistenceConsumer(proxy);
   }
@@ -834,12 +844,19 @@ test('healthy renewals during a long preparation keep the claim: one attempt, co
   const sources = await fixtures(engine, config);
   const row = await admitWrite(engine, admission(config, sources[0], 'claim-lease/healthy', 'healthy body'));
   const renewed: string[] = [];
-  const restore = interceptRenewals(id => { renewed.push(id); return undefined; });
+  const threeRenewals = Promise.withResolvers<void>();
+  const restore = interceptRenewals(id => {
+    renewed.push(id);
+    if (renewed.filter(seen => seen === row.id).length >= 3) threeRenewals.resolve();
+    return undefined;
+  });
   let attempts = 0;
   const errors: unknown[] = [];
   const consumer = new PersistenceConsumer(engine, { engine: 'pglite' }, async (_engine, current) => {
     attempts++;
-    await Bun.sleep(120);
+    // A long preparation: at least 120 ms and until the lease has renewed three times (at most 3 s). Only one renewal is
+    // in flight at a time, so a fixed 120 ms saw two when each renewal took over 40 ms on a loaded host.
+    await Promise.all([Bun.sleep(120), Promise.race([threeRenewals.promise, Bun.sleep(3_000)])]);
     return prepared(current, sources);
   }, { hostId: config.hostId, pollMs: 60_000, renewalIntervalMs: 10, phaseMs: 2_000, onError: error => errors.push(error) });
   try {
@@ -886,6 +903,11 @@ function countingProxy(target: PGLiteEngine, onRead?: (sql: string, params?: unk
       const replaced = onRead?.(sql, params);
       if (replaced !== undefined) return replaced;
       return base.executeRaw(sql, params as unknown[], opts as never);
+    };
+    // The full receipt read through the typed readWriteRequestById. Only the waiter's own reads count.
+    if (key === 'readWriteRequestById') return (id: string, opts?: { signal?: AbortSignal }) => {
+      if (new Error().stack?.includes('awaitWrite')) counts.full++;
+      return base.readWriteRequestById(id, opts);
     };
     const value = Reflect.get(base, key);
     return typeof value === 'function' ? value.bind(base) : value;
@@ -1002,6 +1024,31 @@ test('a recovery-blocked pending head is classified as blocked with its request 
       command: `gbrain sources writer status ${sources[0].id} --json` });
     expect(await waitForWrite(engine, row, { engine: 'pglite' }, 100)).toMatchObject({ id: row.id, state: 'queued', blocked_reason: 'recovery_required' });
   } finally {
+    await disposePersistenceConsumer(engine);
+    await cancelWriteRequest(engine, { kind: 'local_cli', id: config.principalIds[0] }, row.request_id);
+  }
+}), 10_000);
+
+test('awaitWrite post-abort settle is bounded even when waitMs is long and consumer holds the row', async () => withEnv(env, async () => {
+  const sources = await fixtures(engine, config);
+  const row = await admitWrite(engine, admission(config, sources[0], 'wait-abort-bounded', 'body'));
+  const consumer = startPersistenceConsumer(engine, { engine: 'pglite' }) as unknown as {
+    doTick(): Promise<void>;
+    holds(id: string): boolean;
+  };
+  consumer.doTick = async () => {};
+  const origHolds = consumer.holds.bind(consumer);
+  consumer.holds = (id: string) => id === row.id || origHolds(id);
+  const ac = new AbortController();
+  const started = performance.now();
+  setTimeout(() => ac.abort(), 40);
+  try {
+    const waited = await awaitWrite(engine, row, { engine: 'pglite' }, { waitMs: 5_000, signal: ac.signal });
+    const elapsed = performance.now() - started;
+    expect(waited.kind).toBe('pending');
+    expect(elapsed).toBeLessThan(2_000);
+  } finally {
+    consumer.holds = origHolds;
     await disposePersistenceConsumer(engine);
     await cancelWriteRequest(engine, { kind: 'local_cli', id: config.principalIds[0] }, row.request_id);
   }

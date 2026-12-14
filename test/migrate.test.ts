@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll, spyOn } from 'bun:test';
 import { LATEST_VERSION, runMigrations, MIGRATIONS, getIdleBlockers, hasPendingMigrations } from '../src/core/migrate.ts';
 import type { IdleBlocker } from '../src/core/migrate.ts';
+import { migrationStatementTimeoutMs } from '../src/core/migration-timeout.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { withColdPglite } from './helpers/with-snapshot.ts';
@@ -863,19 +864,6 @@ describe('migrate v66 — embed_stale_partial_index (D6)', () => {
     expect(v66Block).toContain('engine.kind');
   });
 
-  test('dropInvalidConcurrentIndex helper itself probes pg_index.indisvalid and issues a standalone DROP (no DO block)', async () => {
-    const src = surfaceFileSource('migrate', 'src/core/schema-migrations/helpers.ts');
-    const helperStart = src.indexOf('async function dropInvalidConcurrentIndex');
-    expect(helperStart).toBeGreaterThan(-1);
-    const helperBlock = src.slice(helperStart, helperStart + 1200);
-    expect(helperBlock).toContain('pg_index');
-    expect(helperBlock).toContain('indisvalid');
-    expect(helperBlock).toContain('executeRaw');
-    expect(helperBlock).toContain('DROP INDEX CONCURRENTLY IF EXISTS');
-    expect(helperBlock).not.toContain('DO $$');
-    expect(helperBlock).not.toContain('EXECUTE ');
-  });
-
   test('v66 idempotent flag is true (re-run safety)', () => {
     expect(v66!.idempotent).toBe(true);
   });
@@ -1453,8 +1441,16 @@ describe('PR #356 — non-transactional DDL runs via reserved connection', () =>
     const runFnIdx = source.indexOf('async function runMigrationSQL(');
     expect(runFnIdx).toBeGreaterThan(-1);
     const fnBody = source.slice(runFnIdx, runFnIdx + 2500);
-    expect(fnBody).toContain('withReservedConnection');
-    expect(fnBody).toContain("SET statement_timeout = '600000'");
+    // The else-branch runs through schema-migrations/helpers.ts runMigrationStatement, which a handler's own
+    // statement (v265's VALIDATE CONSTRAINT) shares.
+    expect(fnBody).toContain('await runMigrationStatement(engine, m.version, sql);');
+    const helpers = surfaceFileSource('migrate', 'src/core/schema-migrations/helpers.ts');
+    const helperIdx = helpers.indexOf('export async function runMigrationStatement(');
+    expect(helperIdx).toBeGreaterThan(-1);
+    const helperBody = helpers.slice(helperIdx, helperIdx + 1500);
+    expect(helperBody).toContain('withReservedConnection');
+    expect(helperBody).toContain("SET statement_timeout = '${migrationStatementTimeoutMs()}'");
+    expect(migrationStatementTimeoutMs()).toBe(600_000);
   });
 });
 
@@ -2411,6 +2407,8 @@ describe('v117 — context_volunteer_events_table', () => {
 
   test('insert + 90-day purge round-trip (purgeStaleVolunteerEvents)', async () => {
     const { insertVolunteerEvents, purgeStaleVolunteerEvents } = await import('../src/core/context/volunteer-events.ts');
+    await engine.putPage('people/alice-example', { type: 'person', title: 'Alice Example', compiled_truth: '', timeline: '' });
+    await engine.putPage('projects/acme-example', { type: 'project', title: 'Acme Example', compiled_truth: '', timeline: '' });
     await insertVolunteerEvents(engine, [
       { source_id: 'default', slug: 'people/alice-example', confidence: 0.9, match_arm: 'alias', rationale: 'alias match', channel: 'op' },
       { source_id: 'default', slug: 'projects/acme-example', confidence: 0.8, match_arm: 'title', rationale: 'exact title', channel: 'reflex', session_id: 's1', turn: 3 },

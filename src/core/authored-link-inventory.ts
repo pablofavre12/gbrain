@@ -35,7 +35,8 @@ export async function replaceAuthoredLinkInventory(engine: Pick<BrainEngine, 'ex
   [origin.pageId, origin.sourceId, origin.revision], [{ refs }]);
 }
 
-export type AuthoredInventoryReader = Pick<BrainEngine, 'executeRaw' | 'getAllSlugs' | 'getPage' | 'resolveSlugWithAlias' | 'findByTitleFuzzy' | 'searchKeyword'>;
+/** The link resolver reads through the whole engine surface, so the inventory reader is the engine. */
+export type AuthoredInventoryReader = BrainEngine;
 
 /** Full reader-relative wanted list; a missing inventory is incomplete knowledge, never an empty answer. */
 export async function listAuthoredWantedPages(engine: AuthoredInventoryReader,

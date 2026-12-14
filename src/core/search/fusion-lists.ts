@@ -60,6 +60,8 @@ export type VectorArmRole = 'original' | 'variant' | 'clause' | 'image';
 export interface VectorArm {
   list: SearchResult[];
   role: VectorArmRole;
+  /** Stable sub-query identifier ('q0' original, 'q1'.. variants) carried across salvage for MAX-RRF. */
+  subqueryId?: string;
 }
 
 /** One RRF input: `weight / (k + rank)` per row (weight defaults to 1). */
@@ -76,8 +78,8 @@ export interface FusionListEntry {
 }
 
 /** Tag-and-append helper: the single way hybrid.ts adds a vector arm. */
-export function pushVectorList(arms: VectorArm[], list: SearchResult[], role: VectorArmRole): void {
-  arms.push({ list, role });
+export function pushVectorList(arms: VectorArm[], list: SearchResult[], role: VectorArmRole, subqueryId?: string): void {
+  arms.push(subqueryId !== undefined ? { list, role, subqueryId } : { list, role });
 }
 
 /**
@@ -150,6 +152,8 @@ export interface ComposeFusionListsInput {
   keywordFusionList: SearchResult[];
   titleFusionList: SearchResult[];
   relationalList: SearchResult[];
+  /** Optional deterministic calendar-date rescue list (GST-6064). */
+  temporalList?: SearchResult[];
   /** False on image-modality queries (the relational arm is text-only). */
   includeRelational: boolean;
   /**
@@ -172,7 +176,7 @@ const isExpansionRole = (role: VectorArmRole): boolean => role === 'variant' || 
  * keyword, title, relational — the same order the pre-role mapping used.
  */
 export function composeFusionLists(input: ComposeFusionListsInput): FusionListEntry[] {
-  const { arms, keywordFusionList, titleFusionList, relationalList, includeRelational, ks, knobs } = input;
+  const { arms, keywordFusionList, titleFusionList, relationalList, temporalList, includeRelational, ks, knobs } = input;
 
   const hasImageArm = arms.some((a) => a.role === 'image');
   const hasTextArm = arms.some((a) => a.role !== 'image');
@@ -220,6 +224,9 @@ export function composeFusionLists(input: ComposeFusionListsInput): FusionListEn
   }
   if (includeRelational && relationalList.length > 0) {
     out.push({ list: relationalList, k: ks.baseRrfK, arm: 'relational' });
+  }
+  if (temporalList && temporalList.length > 0) {
+    out.push({ list: temporalList, k: ks.baseRrfK, arm: 'temporal_date' });
   }
   return out;
 }

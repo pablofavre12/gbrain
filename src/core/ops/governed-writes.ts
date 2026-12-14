@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { OperationError, type Operation, type OperationContext } from './contract.ts';
 import { resolveWriteSource, validatePageSlug } from './context.ts';
 import { requireVersionedDocumentWriteCapability } from './fork-page-policy.ts';
+import { validateForkPageWrite } from './fork-page-write.ts';
 import { pagesOperations } from './pages.ts';
 const PAGE_WRITE_PROPOSAL_TTL_MINUTES = 15;
 const PAGE_WRITE_PROPOSAL_MAX_BYTES = 5_000_000;
@@ -17,8 +18,9 @@ type PageWriteProposalRow = {
   content_hash: string;
   allowed_subject_ids: string[] | null;
   document_id: string | null;
-  document_version_sequence: number | null;
+  document_version_sequence: number | string | null;
   document_version_hash: string | null;
+  document_acl_generation: number | string | null;
   status: 'pending' | 'confirming' | 'confirmed' | 'cancelled' | 'expired' | 'failed';
   expires_at: Date | string;
   confirmed_at: Date | string | null;
@@ -88,6 +90,7 @@ const propose_page_write: Operation = {
     document_id: { type: 'string', required: false, description: 'Optional Platform document fence; must be supplied with version sequence and hash.' },
     document_version_sequence: { type: 'number', required: false, description: 'Optional Platform document version sequence.' },
     document_version_hash: { type: 'string', required: false, description: 'Optional Platform document version hash.' },
+    document_acl_generation: { type: 'number', required: false, description: 'Optional nonnegative ACL generation within the Platform document version.' },
   },
   mutating: true,
   scope: 'write',
@@ -103,10 +106,9 @@ const propose_page_write: Operation = {
     const contentHash = createHash('sha256').update(content).digest('hex');
     const proposalId = randomUUID();
     const expiresAt = new Date(Date.now() + PAGE_WRITE_PROPOSAL_TTL_MINUTES * 60_000);
-    const allowedSubjectIds = p.allowed_subject_ids === undefined ? null : p.allowed_subject_ids;
-    if (p.document_id !== undefined) {
-      requireVersionedDocumentWriteCapability(ctx);
-    }
+    if (p.document_acl_generation !== undefined) await validateForkPageWrite(ctx, p, sourceId);
+    else if (p.document_id !== undefined) requireVersionedDocumentWriteCapability(ctx);
+    const allowedSubjectIds = p.allowed_subject_ids ?? null;
 
     if (ctx.dryRun) {
       return proposalPreview({ proposal_id: proposalId, slug, source_id: sourceId, content, content_hash: contentHash, expires_at: expiresAt });
@@ -116,11 +118,11 @@ const propose_page_write: Operation = {
     await ctx.engine.executeRaw(
       `INSERT INTO page_write_proposals
         (proposal_id, actor_id, source_id, slug, content, content_hash, allowed_subject_ids,
-         document_id, document_version_sequence, document_version_hash, status, expires_at, base_revision)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8, $9, $10, 'pending', $11, $12::uuid)`,
+         document_id, document_version_sequence, document_version_hash, document_acl_generation, status, expires_at, base_revision)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8, $9, $10, $11, 'pending', $12, $13::uuid)`,
       [
         proposalId, actorId, sourceId, slug, content, contentHash, allowedSubjectIds,
-        p.document_id ?? null, p.document_version_sequence ?? null, p.document_version_hash ?? null, expiresAt, base?.revision ?? null,
+        p.document_id ?? null, p.document_version_sequence ?? null, p.document_version_hash ?? null, p.document_acl_generation ?? null, expiresAt, base?.revision ?? null,
       ],
     );
     return proposalPreview({ proposal_id: proposalId, slug, source_id: sourceId, content, content_hash: contentHash, expires_at: expiresAt });
@@ -138,7 +140,7 @@ async function loadOwnedPageWriteProposal(
   const rows = await ctx.engine.executeRaw<PageWriteProposalRow>(
     `SELECT confirming_client_id, base_revision, proposal_id, actor_id, source_id, slug, content, content_hash,
             allowed_subject_ids, document_id, document_version_sequence,
-            document_version_hash, status, expires_at, confirmed_at, confirming_at
+            document_version_hash, document_acl_generation, status, expires_at, confirmed_at, confirming_at
        FROM page_write_proposals
       WHERE proposal_id = $1 AND actor_id = $2`,
     [proposalId, actorId],
@@ -229,7 +231,7 @@ const confirm_page_write: Operation = {
             OR (status = 'confirming' AND (confirming_at IS NULL OR confirming_at < now() - ($3 * interval '1 second'))))
       RETURNING confirming_client_id, base_revision, proposal_id, actor_id, source_id, slug, content, content_hash,
                 allowed_subject_ids, document_id, document_version_sequence,
-                document_version_hash, status, expires_at, confirmed_at, confirming_at`,
+                document_version_hash, document_acl_generation, status, expires_at, confirmed_at, confirming_at`,
       [proposalId, actorId, PAGE_WRITE_CONFIRMING_STALE_SECONDS, confirmingClientId],
     );
     proposal = claimed[0] ?? await loadOwnedPageWriteProposal(ctx, proposalId, actorId);
@@ -262,8 +264,9 @@ const confirm_page_write: Operation = {
         ...(proposal.base_revision ? { expected_revision: proposal.base_revision } : { expected_absent: true }),
         ...(proposal.allowed_subject_ids ? { allowed_subject_ids: proposal.allowed_subject_ids } : {}),
         ...(proposal.document_id ? { document_id: proposal.document_id } : {}),
-        ...(proposal.document_version_sequence ? { document_version_sequence: proposal.document_version_sequence } : {}),
+        ...(proposal.document_version_sequence != null ? { document_version_sequence: Number(proposal.document_version_sequence) } : {}),
         ...(proposal.document_version_hash ? { document_version_hash: proposal.document_version_hash } : {}),
+        ...(proposal.document_acl_generation != null ? { document_acl_generation: Number(proposal.document_acl_generation) } : {}),
       });
 
       const confirmed = await ctx.engine.executeRaw<PageWriteProposalRow>(
@@ -272,7 +275,7 @@ const confirm_page_write: Operation = {
           WHERE proposal_id = $1 AND actor_id = $2 AND status = 'confirming'
         RETURNING confirming_client_id, base_revision, proposal_id, actor_id, source_id, slug, content, content_hash,
                   allowed_subject_ids, document_id, document_version_sequence,
-                  document_version_hash, status, expires_at, confirmed_at, confirming_at`,
+                  document_version_hash, document_acl_generation, status, expires_at, confirmed_at, confirming_at`,
         [proposalId, actorId],
       );
       return proposalConfirmation(confirmed[0] ?? { ...proposal, confirmed_at: new Date() }, false);
@@ -326,7 +329,7 @@ const cancel_page_write: Operation = {
         WHERE proposal_id = $1 AND actor_id = $2 AND status = 'pending'
       RETURNING confirming_client_id, base_revision, proposal_id, actor_id, source_id, slug, content, content_hash,
                 allowed_subject_ids, document_id, document_version_sequence,
-                document_version_hash, status, expires_at, confirmed_at, confirming_at`,
+                document_version_hash, document_acl_generation, status, expires_at, confirmed_at, confirming_at`,
       [proposalId, actorId],
     );
     if (cancelled.length === 0) {
