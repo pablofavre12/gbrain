@@ -21,7 +21,7 @@
 import type { BrainEngine } from '../engine.ts';
 import { loadActivePackForEngine } from '../schema-pack/engine-resolution.ts';
 
-export const ALWAYS_LINKABLE_TYPES = ['person', 'company', 'organization', 'organizacion', 'entity', 'establecimiento', 'atom'] as const;
+export const ALWAYS_LINKABLE_TYPES = ['person', 'company', 'organization', 'entity'] as const;
 const EXCLUDED_LINKABLE_ALIASES: ReadonlySet<string> = new Set(['product']);
 
 export interface PackTypes {

@@ -63,21 +63,6 @@ export interface LoadActivePackInput {
   dbConfig?: string;
 }
 
-/** Minimal engine surface needed to resolve DB-plane schema-pack config. */
-export interface SchemaPackConfigReader {
-  getConfig(key: string): Promise<string | null | undefined>;
-}
-
-export interface LoadActivePackForEngineInput
-  extends Omit<LoadActivePackInput, 'dbConfig' | 'perSourceDb'> {
-  engine: SchemaPackConfigReader;
-}
-
-export interface ActivePackForEngine {
-  pack: ResolvedPack;
-  resolution: ResolutionResult;
-}
-
 /**
  * Test seam — a function that maps a pack name to the file path on disk.
  * Production wires this to the built-in + ~/.gbrain/schema-packs lookup.
@@ -327,19 +312,4 @@ function buildResolutionInput(input: LoadActivePackInput): ResolutionInput {
     gbrainYml: input.gbrainYml,
     homeConfig,
   };
-}
-
-function normalizeConfigValue(value: string | null | undefined): string | undefined {
-  const normalized = value?.trim();
-  return normalized || undefined;
-}
-
-export async function loadActivePackForEngine(input: LoadActivePackForEngineInput): Promise<ActivePackForEngine> {
-  const perSourceDb = new Map<string, string>();
-  if (input.sourceId) {
-    const value = normalizeConfigValue(await input.engine.getConfig(`schema_pack.source.${input.sourceId}`));
-    if (value) perSourceDb.set(input.sourceId, value);
-  }
-  const resolved = { ...input, dbConfig: normalizeConfigValue(await input.engine.getConfig('schema_pack')), perSourceDb };
-  return { pack: await loadActivePack(resolved), resolution: resolveActivePackNameOnly(resolved) };
 }

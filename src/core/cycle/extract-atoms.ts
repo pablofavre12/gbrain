@@ -1245,7 +1245,6 @@ export async function runPhaseExtractAtoms(
               from_slug: item.slug,
               to_slug: slug,
               link_source: 'atom-provenance',
-              link_type: 'has_atom',
               from_source_id: sourceId,
               to_source_id: sourceId,
             });
@@ -1258,7 +1257,6 @@ export async function runPhaseExtractAtoms(
                 from_slug: fromSlug,
                 to_slug: slug,
                 link_source: 'atom-provenance',
-              link_type: 'has_atom',
                 from_source_id: sourceId,
                 to_source_id: sourceId,
               });

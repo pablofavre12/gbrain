@@ -24,7 +24,7 @@ or later. Validate the wrapper against the exact candidate before changing its p
 | OAuth writer attribution | Canonical persistence authority and engine page/ingest metadata |
 | Per-source schema packs | `schema-pack/engine-resolution.ts`; configured pack failures stop imports, sync and canonical publication |
 | Configured extraction models and Cohere | Model resolver, `ai/recipes/cohere.ts`, guarded Cohere endpoint overrides |
-| Domain entities and atom provenance | Mention policy includes Spanish domain types; extraction writes source-qualified `has_atom` edges |
+| Domain entities and atom provenance | Upstream mechanisms: the `perennia` pack declares `establecimiento` and `organizacion` as `primitive: entity`; atoms keep upstream `atom-provenance` edges. Historical `has_atom` rows are tolerated as ordinary typed links |
 | Timeline maintenance and optional contradiction probe | Canonical timeline operations; default-disabled autopilot probe |
 | Reader-specific temporal graph | Authorized assertions and transitions are filtered before deriving state, dates, counts and relationship notes |
 | Durable authored references | Revision- and source-incarnation-bound inventories preserve references independently of target visibility and resolution |
