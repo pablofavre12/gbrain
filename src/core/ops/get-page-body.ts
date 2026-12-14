@@ -37,7 +37,7 @@ import { PageSnapshotAmbiguousError, type PageSnapshot } from '../page-state/typ
 import { isPrivatePageForCaller, storedFactsShown, worldOnlyFacts } from '../search/private-visibility.ts';
 import { remoteReadStrips } from '../remote-body.ts';
 import { loadFenceChunkOverlay } from '../eligibility/fence-overlay.ts';
-import { federatedSearchScope, parseSourceIdParam, readHolders } from './context.ts';
+import { federatedSearchScope, parseSourceIdParam, readHolders, pageAccessOpts } from './context.ts';
 import { readPageEvents } from '../belief/page-at-time.ts';
 import { dropHeldFenceRows } from '../eligibility/stamp.ts';
 import { isPageHiddenByRederive } from '../eligibility/sql.ts';
@@ -964,13 +964,17 @@ export async function hasVisibleSoftDeletedPage(
   if (ctx.remote !== false && ctx.auth?.member) return null;
   if (ctx.remote !== false && ctx.isCallable && !ctx.isCallable('get_page', { slug, include_deleted: true })) return null;
   try {
+    // Perennia fork: the tombstone probe reads under the caller's page ACL. The twin preference reads
+    // other sources' candidates without it, so an ACL reader keeps the ACL-filtered snapshot.
+    const access = pageAccessOpts(ctx);
     const raw = await ctx.engine.readPageSnapshot(slug, {
       includeDeleted: true,
       excludePrivate: opts.excludePrivate,
       ...opts.sourceOpts,
+      ...access,
       resolveAlias: true,
     });
-    const snap = await (await import('./get-page-twin.ts')).resolvePreferredPageSnapshot(ctx, slug, {
+    const snap = access.aclSubjectIds !== undefined ? raw : await (await import('./get-page-twin.ts')).resolvePreferredPageSnapshot(ctx, slug, {
       snapshot: raw,
       sourceIdParam: opts.sourceIdParam,
       sourceOpts: opts.sourceOpts,

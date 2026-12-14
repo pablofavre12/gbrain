@@ -33,6 +33,7 @@ import {
   reclassifyMutationTimePageMiss,
   requireWritablePage,
   assertSourceInCallerScope,
+  sourceScopeOpts,
 } from './context.ts';
 import { listWantedPages } from '../wanted-links-store.ts';
 import { currentCallerAccess, privateLinkOriginFilterForCaller } from '../search/private-visibility.ts';

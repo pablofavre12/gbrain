@@ -48,7 +48,7 @@ const SKIPPED_TARGET_LIMIT = 50;
  * fails the effect or costs the page its valid edges; control characters in the
  * recorded slug are escaped so the outcome stays storable.
  */
-async function mentionTargets(engine: BrainEngine, snapshot: PageSnapshot, sourceId: string, readScope: PageReadScope) {
+async function mentionTargets(engine: BrainEngine, snapshot: PageSnapshot, sourceId: string, readScope?: PageReadScope) {
   const { page } = snapshot;
   const resolver = liveResolver(engine, sourceId, readScope);
   const opts = await mentionOptions(engine);

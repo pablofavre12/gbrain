@@ -1082,7 +1082,7 @@ export async function runMigrateEngine(sourceEngine: BrainEngine, args: string[]
 }
 
 async function transferLegacyBrain(sourceEngine: BrainEngine, opts: MigrateOpts, targetConfig: EngineConfig, config: GBrainConfig) {
-  const migration = { from: sourceEngine.kind, to: opts.targetEngine };
+  const migration = { from: sqlEngineKind(sourceEngine.kind, 'gbrain migrate'), to: opts.targetEngine };
   const targetId = migrationTargetId(targetConfig);
   // The Postgres copy and its protected-state check share one transaction.
   // Projection draining and routing need a committed target.

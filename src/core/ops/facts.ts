@@ -835,7 +835,7 @@ const context_pack: Operation = {
     // F1 records (pull verb only; the ambient push path never reads them): the count and enrolled-type records of each card.
     const { readPackReferences, renderRecordLines, RECORDS_HEADER } = await import('../verbs/entity-references.ts');
     type PackRefs = Awaited<ReturnType<typeof readPackReferences>>;
-    const packRefs: PackRefs = await readPackReferences(ctx.engine, sourceId, res.cards ?? [], { remote: !includePrivate, eligibility, surfaceCeiling: ctx.surfaceCeiling,
+    const packRefs: PackRefs = await readPackReferences(ctx.engine, sourceId, res.cards ?? [], { ...pageAccessOpts(ctx), remote: !includePrivate, eligibility, surfaceCeiling: ctx.surfaceCeiling,
       emitNotice: (n) => ctx.emitNotice?.(n) })
       .catch((): PackRefs => ({ bySlug: new Map(), notice: null }));
     if (packRefs.notice) ctx.emitNotice?.(packRefs.notice);
@@ -849,7 +849,7 @@ const context_pack: Operation = {
     const statusRefs = (res.cards ?? []).flatMap((c) => [c.entity.slug, ...(c.newer_mentions?.rows ?? []).map((r) => r.slug)].map((slug) => ({ source_id: c.entity.source_id, slug })));
     const { resolveExcludePrivatePages } = await import('../search/private-visibility.ts');
     const pageStatus = statusRefs.length && await readRowPageStatus(ctx.engine)
-      ? await readPageStatusByRef(ctx.engine, statusRefs, { excludePrivate: await resolveExcludePrivatePages(ctx.engine, includePrivate ? false : undefined), includeQuarantined })
+      ? await readPageStatusByRef(ctx.engine, statusRefs, { ...pageAccessOpts(ctx), excludePrivate: await resolveExcludePrivatePages(ctx.engine, includePrivate ? false : undefined), includeQuarantined })
         .catch(() => new Map<string, string>())
       : new Map<string, string>();
     const statusOf = (src: string, slug: string) => { const value = pageStatus.get(`${src}:${slug}`); return value ? { page_status: value } : {}; };

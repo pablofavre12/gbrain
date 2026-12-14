@@ -167,6 +167,18 @@ CREATE TABLE IF NOT EXISTS pages (
   -- rows against any current generation.
   contextual_retrieval_mode  TEXT,
   corpus_generation          TEXT,
+  -- Per-page ACL for Platform-owned versioned documents. NULL preserves the
+  -- historical source-level visibility contract; non-empty arrays require an
+  -- overlap with server-resolved caller subjects.
+  acl_subject_ids             TEXT[],
+  -- Monotonic destination fence for Platform document ingestion.
+  document_id                 TEXT,
+  document_version_sequence   BIGINT,
+  document_version_hash       TEXT,
+  document_acl_generation     BIGINT,
+  -- Fork migration v9002: OAuth client attribution of the last write (NULL when identity-less).
+  last_write_client_id        TEXT,
+  last_write_client_name      TEXT,
   -- v0.40.3.0 cache invalidation gate (migration v91). Monotonic per-page
   -- counter bumped by bump_page_generation_trg on INSERT (initial value =
   -- MAX(generation) + 1 so the bookmark fires for any cache row stored
@@ -179,8 +191,27 @@ CREATE TABLE IF NOT EXISTS pages (
   -- timeline_lead, the NULL-able compiled_truth/timeline and pages_body_storage_chk
   -- come from the migration on every install, after the migration-added pages
   -- columns, so fresh and upgraded brains share their ordinals.
+  CONSTRAINT pages_acl_nonempty_check
+    CHECK (acl_subject_ids IS NULL OR cardinality(acl_subject_ids) > 0),
+  CONSTRAINT pages_document_acl_generation_check CHECK (
+    document_acl_generation IS NULL OR (
+      document_acl_generation BETWEEN 0 AND 9007199254740991
+      AND document_id IS NOT NULL AND document_version_sequence IS NOT NULL
+      AND document_version_hash IS NOT NULL AND acl_subject_ids IS NOT NULL)
+  ),
+  CONSTRAINT pages_document_fence_shape_check CHECK (
+    (document_id IS NULL AND document_version_sequence IS NULL AND document_version_hash IS NULL)
+    OR
+    (document_id IS NOT NULL AND char_length(document_id) BETWEEN 1 AND 200
+      AND document_version_sequence >= 1
+      AND document_version_hash ~ '^[a-f0-9]{64}\$')
+  ),
   CONSTRAINT pages_source_slug_key UNIQUE (source_id, slug)
 );
+
+CREATE INDEX IF NOT EXISTS pages_acl_subject_ids_idx
+  ON pages USING GIN (acl_subject_ids)
+  WHERE acl_subject_ids IS NOT NULL;
 
 -- BEGIN GENERATED from src/core/page-body/schema.ts (PAGE_GENERATION_BUMP_FN_SQL). Edit that file, then run: bun run build:schema
 CREATE OR REPLACE FUNCTION bump_page_generation_fn() RETURNS trigger SET search_path = pg_catalog, public, pg_temp AS \$func\$
@@ -617,6 +648,16 @@ CREATE TABLE IF NOT EXISTS wanted_links (
 CREATE INDEX IF NOT EXISTS wanted_links_target_idx ON wanted_links (target_source_id, target_ref);
 CREATE INDEX IF NOT EXISTS wanted_links_source_idx ON wanted_links (source_id);
 
+-- Authored references survive successful resolution; reader policy determines wanted targets.
+CREATE TABLE IF NOT EXISTS authored_link_inventories (
+  origin_page_id INTEGER PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE,
+  source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  origin_revision UUID NOT NULL,
+  refs JSONB NOT NULL CHECK (jsonb_typeof(refs) = 'array'),
+  checked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS authored_link_inventories_source_idx ON authored_link_inventories(source_id);
+
 -- ============================================================
 -- tags
 -- ============================================================
@@ -715,7 +756,10 @@ CREATE TABLE IF NOT EXISTS ingest_log (
   -- Migration v254: the writing binary's version, host and segment-reader mark (NULL from a binary older than v254).
   writer_version TEXT,
   writer_host_id UUID,
-  writer_segment_reader BOOLEAN
+  writer_segment_reader BOOLEAN,
+  -- Fork migration v9002: OAuth client attribution of the writer (NULL when identity-less).
+  last_write_client_id   TEXT,
+  last_write_client_name TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_ingest_log_source_type_created
@@ -783,6 +827,7 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
   deleted_at              TIMESTAMPTZ,
   source_id               TEXT REFERENCES sources(id) ON DELETE RESTRICT,
   federated_read          TEXT[] NOT NULL DEFAULT '{}',
+  federated_write         TEXT[] NOT NULL DEFAULT '{}',
   -- v0.38 Slice 2 + 3: per-client daily budget cap (v84) + agent binding (v85).
   budget_usd_per_day      NUMERIC(10, 2) NULL,
   bound_tools             TEXT[] NULL,
@@ -810,10 +855,68 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
 -- v0.34.1 (#861, D13 + #876): source_id is the write-source scope;
 -- federated_read is the read-source array. Migrations v60-v65 land both
 -- columns on upgrade; fresh installs include them inline above.
+-- federated_write (v118) is the WRITE-side mirror of federated_read: the set
+-- of sources a token may write to (write ops choose the target per call,
+-- authorized against source_id ∪ federated_write). Empty '{}' = writes locked
+-- to source_id (the pre-v118 default).
 CREATE INDEX IF NOT EXISTS idx_oauth_clients_source_id
   ON oauth_clients(source_id) WHERE source_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_oauth_clients_federated_read
   ON oauth_clients USING GIN (federated_read);
+CREATE INDEX IF NOT EXISTS idx_oauth_clients_federated_write
+  ON oauth_clients USING GIN (federated_write);
+
+-- Governed native-knowledge writes: proposal payloads are durable but inert
+-- until the same server-authenticated actor confirms through put_page.
+CREATE TABLE IF NOT EXISTS document_publication_fences (
+  source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  document_id TEXT NOT NULL CHECK (char_length(document_id) BETWEEN 1 AND 200),
+  slug TEXT NOT NULL,
+  version_sequence BIGINT NOT NULL CHECK (version_sequence BETWEEN 1 AND 9007199254740991),
+  version_hash TEXT NOT NULL CHECK (version_hash ~ '^[a-f0-9]{64}\$'),
+  acl_generation BIGINT CHECK (acl_generation BETWEEN 0 AND 9007199254740991),
+  retired BOOLEAN NOT NULL CHECK (NOT retired OR acl_generation IS NOT NULL),
+  PRIMARY KEY (source_id, document_id)
+);
+
+CREATE TABLE IF NOT EXISTS page_write_proposals (
+  base_revision            UUID,
+  proposal_id               TEXT PRIMARY KEY,
+  actor_id                  TEXT NOT NULL,
+  source_id                 TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  slug                      TEXT NOT NULL,
+  content                   TEXT NOT NULL,
+  content_hash              TEXT NOT NULL CHECK (content_hash ~ '^[a-f0-9]{64}\$'),
+  allowed_subject_ids       TEXT[],
+  document_id               TEXT,
+  document_version_sequence BIGINT,
+  document_version_hash     TEXT,
+  document_acl_generation   BIGINT,
+  status                    TEXT NOT NULL DEFAULT 'pending'
+                            CHECK (status IN ('pending', 'confirming', 'confirmed', 'cancelled', 'expired')),
+  created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at                TIMESTAMPTZ NOT NULL,
+  confirming_at             TIMESTAMPTZ,
+  confirmed_at              TIMESTAMPTZ,
+  cancelled_at              TIMESTAMPTZ,
+  CONSTRAINT page_write_proposals_acl_nonempty_check
+    CHECK (allowed_subject_ids IS NULL OR cardinality(allowed_subject_ids) > 0),
+  CONSTRAINT page_write_proposals_document_acl_generation_check CHECK (
+    document_acl_generation IS NULL OR (
+      document_acl_generation BETWEEN 0 AND 9007199254740991
+      AND document_id IS NOT NULL AND document_version_sequence IS NOT NULL
+      AND document_version_hash IS NOT NULL AND allowed_subject_ids IS NOT NULL)
+  ),
+  CONSTRAINT page_write_proposals_document_fence_shape_check CHECK (
+    (document_id IS NULL AND document_version_sequence IS NULL AND document_version_hash IS NULL)
+    OR
+    (document_id IS NOT NULL AND char_length(document_id) BETWEEN 1 AND 200
+      AND document_version_sequence >= 1
+      AND document_version_hash ~ '^[a-f0-9]{64}\$')
+  )
+);
+CREATE INDEX IF NOT EXISTS page_write_proposals_actor_status_expires_idx
+  ON page_write_proposals (actor_id, status, expires_at);
 
 
 -- BEGIN GENERATED from src/core/grants/schema.ts (GRANT_AUDIT_SCHEMA_SQL). Edit that file, then run: bun run build:schema
@@ -1914,7 +2017,7 @@ BEGIN
     -- ACCESS EXCLUSIVE lock even when RLS is already on, so re-running this block on a live brain
     -- queued behind every open transaction; a table whose relrowsecurity is already set is skipped.
     FOREACH target IN ARRAY ARRAY[
-      'pages','content_chunks','links','wanted_links','tags','raw_data','timeline_entries',
+      'pages','content_chunks','links','wanted_links','authored_link_inventories','document_publication_fences','tags','raw_data','timeline_entries',
       'page_versions','ingest_log','config','files','minion_jobs','sources','file_migration_ledger',
       'access_tokens','mcp_request_log','minion_inbox','minion_attachments','subagent_messages',
       'subagent_tool_executions','subagent_rate_leases','gbrain_cycle_locks','dream_verdicts',

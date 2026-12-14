@@ -74,9 +74,35 @@ CREATE TABLE IF NOT EXISTS pages (
   database_only_reason  TEXT,
   contextual_retrieval_mode  TEXT,
   corpus_generation          TEXT,
+  acl_subject_ids             TEXT[],
+  document_id                 TEXT,
+  document_version_sequence   BIGINT,
+  document_version_hash       TEXT,
+  document_acl_generation     BIGINT,
+  last_write_client_id        TEXT,
+  last_write_client_name      TEXT,
   generation     BIGINT NOT NULL DEFAULT 1,
+  CONSTRAINT pages_acl_nonempty_check
+    CHECK (acl_subject_ids IS NULL OR cardinality(acl_subject_ids) > 0),
+  CONSTRAINT pages_document_acl_generation_check CHECK (
+    document_acl_generation IS NULL OR (
+      document_acl_generation BETWEEN 0 AND 9007199254740991
+      AND document_id IS NOT NULL AND document_version_sequence IS NOT NULL
+      AND document_version_hash IS NOT NULL AND acl_subject_ids IS NOT NULL)
+  ),
+  CONSTRAINT pages_document_fence_shape_check CHECK (
+    (document_id IS NULL AND document_version_sequence IS NULL AND document_version_hash IS NULL)
+    OR
+    (document_id IS NOT NULL AND char_length(document_id) BETWEEN 1 AND 200
+      AND document_version_sequence >= 1
+      AND document_version_hash ~ '^[a-f0-9]{64}\$')
+  ),
   CONSTRAINT pages_source_slug_key UNIQUE (source_id, slug)
 );
+
+CREATE INDEX IF NOT EXISTS pages_acl_subject_ids_idx
+  ON pages USING GIN (acl_subject_ids)
+  WHERE acl_subject_ids IS NOT NULL;
 
 CREATE OR REPLACE FUNCTION bump_page_generation_fn() RETURNS trigger SET search_path = pg_catalog, public, pg_temp AS \$func\$
 BEGIN
@@ -263,6 +289,15 @@ CREATE TABLE IF NOT EXISTS wanted_links (
 CREATE INDEX IF NOT EXISTS wanted_links_target_idx ON wanted_links (target_source_id, target_ref);
 CREATE INDEX IF NOT EXISTS wanted_links_source_idx ON wanted_links (source_id);
 
+CREATE TABLE IF NOT EXISTS authored_link_inventories (
+  origin_page_id INTEGER PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE,
+  source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  origin_revision UUID NOT NULL,
+  refs JSONB NOT NULL CHECK (jsonb_typeof(refs) = 'array'),
+  checked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS authored_link_inventories_source_idx ON authored_link_inventories(source_id);
+
 CREATE TABLE IF NOT EXISTS tags (
   id      SERIAL PRIMARY KEY,
   page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
@@ -322,7 +357,9 @@ CREATE TABLE IF NOT EXISTS ingest_log (
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   writer_version TEXT,
   writer_host_id UUID,
-  writer_segment_reader BOOLEAN
+  writer_segment_reader BOOLEAN,
+  last_write_client_id   TEXT,
+  last_write_client_name TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_ingest_log_source_type_created
@@ -379,6 +416,7 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
   deleted_at              TIMESTAMPTZ,
   source_id               TEXT REFERENCES sources(id) ON DELETE RESTRICT,
   federated_read          TEXT[] NOT NULL DEFAULT '{}',
+  federated_write         TEXT[] NOT NULL DEFAULT '{}',
   budget_usd_per_day      NUMERIC(10, 2) NULL,
   bound_tools             TEXT[] NULL,
   bound_source_id         TEXT NULL,
@@ -401,6 +439,58 @@ CREATE INDEX IF NOT EXISTS idx_oauth_clients_source_id
   ON oauth_clients(source_id) WHERE source_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_oauth_clients_federated_read
   ON oauth_clients USING GIN (federated_read);
+CREATE INDEX IF NOT EXISTS idx_oauth_clients_federated_write
+  ON oauth_clients USING GIN (federated_write);
+
+CREATE TABLE IF NOT EXISTS document_publication_fences (
+  source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  document_id TEXT NOT NULL CHECK (char_length(document_id) BETWEEN 1 AND 200),
+  slug TEXT NOT NULL,
+  version_sequence BIGINT NOT NULL CHECK (version_sequence BETWEEN 1 AND 9007199254740991),
+  version_hash TEXT NOT NULL CHECK (version_hash ~ '^[a-f0-9]{64}\$'),
+  acl_generation BIGINT CHECK (acl_generation BETWEEN 0 AND 9007199254740991),
+  retired BOOLEAN NOT NULL CHECK (NOT retired OR acl_generation IS NOT NULL),
+  PRIMARY KEY (source_id, document_id)
+);
+
+CREATE TABLE IF NOT EXISTS page_write_proposals (
+  base_revision            UUID,
+  proposal_id               TEXT PRIMARY KEY,
+  actor_id                  TEXT NOT NULL,
+  source_id                 TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  slug                      TEXT NOT NULL,
+  content                   TEXT NOT NULL,
+  content_hash              TEXT NOT NULL CHECK (content_hash ~ '^[a-f0-9]{64}\$'),
+  allowed_subject_ids       TEXT[],
+  document_id               TEXT,
+  document_version_sequence BIGINT,
+  document_version_hash     TEXT,
+  document_acl_generation   BIGINT,
+  status                    TEXT NOT NULL DEFAULT 'pending'
+                            CHECK (status IN ('pending', 'confirming', 'confirmed', 'cancelled', 'expired')),
+  created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at                TIMESTAMPTZ NOT NULL,
+  confirming_at             TIMESTAMPTZ,
+  confirmed_at              TIMESTAMPTZ,
+  cancelled_at              TIMESTAMPTZ,
+  CONSTRAINT page_write_proposals_acl_nonempty_check
+    CHECK (allowed_subject_ids IS NULL OR cardinality(allowed_subject_ids) > 0),
+  CONSTRAINT page_write_proposals_document_acl_generation_check CHECK (
+    document_acl_generation IS NULL OR (
+      document_acl_generation BETWEEN 0 AND 9007199254740991
+      AND document_id IS NOT NULL AND document_version_sequence IS NOT NULL
+      AND document_version_hash IS NOT NULL AND allowed_subject_ids IS NOT NULL)
+  ),
+  CONSTRAINT page_write_proposals_document_fence_shape_check CHECK (
+    (document_id IS NULL AND document_version_sequence IS NULL AND document_version_hash IS NULL)
+    OR
+    (document_id IS NOT NULL AND char_length(document_id) BETWEEN 1 AND 200
+      AND document_version_sequence >= 1
+      AND document_version_hash ~ '^[a-f0-9]{64}\$')
+  )
+);
+CREATE INDEX IF NOT EXISTS page_write_proposals_actor_status_expires_idx
+  ON page_write_proposals (actor_id, status, expires_at);
 
 
 CREATE TABLE IF NOT EXISTS oauth_grant_audit (
