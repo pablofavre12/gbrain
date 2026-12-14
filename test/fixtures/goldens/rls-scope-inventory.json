@@ -100,6 +100,17 @@
         ],
         "flagOnScopes": []
       },
+      "applyTimelineBaseline#empty": {
+        "flagOffLanes": [
+          "pool"
+        ],
+        "flagOffOpensTransaction": false,
+        "flagOn": "unscoped",
+        "flagOnLanes": [
+          "pool"
+        ],
+        "flagOnScopes": []
+      },
       "applyTransactionSettings#default": {
         "flagOffLanes": [
           "tx"
@@ -1384,6 +1395,56 @@
         ],
         "flagOnScopes": [
           "src-a,src-b"
+        ]
+      },
+      "getPageById#missing": {
+        "flagOffLanes": [
+          "pool"
+        ],
+        "flagOffOpensTransaction": false,
+        "flagOn": "unscoped",
+        "flagOnLanes": [
+          "pool"
+        ],
+        "flagOnScopes": []
+      },
+      "getPageById#scopedAcl": {
+        "flagOffLanes": [
+          "pool"
+        ],
+        "flagOffOpensTransaction": false,
+        "flagOn": "scoped",
+        "flagOnLanes": [
+          "pool",
+          "tx"
+        ],
+        "flagOnScopes": [
+          "default"
+        ]
+      },
+      "getPageLayers#missing": {
+        "flagOffLanes": [
+          "pool"
+        ],
+        "flagOffOpensTransaction": false,
+        "flagOn": "unscoped",
+        "flagOnLanes": [
+          "pool"
+        ],
+        "flagOnScopes": []
+      },
+      "getPageLayers#scopedAcl": {
+        "flagOffLanes": [
+          "pool"
+        ],
+        "flagOffOpensTransaction": false,
+        "flagOn": "scoped",
+        "flagOnLanes": [
+          "pool",
+          "tx"
+        ],
+        "flagOnScopes": [
+          "default"
         ]
       },
       "getPageTimestamps#default": {
@@ -4102,6 +4163,7 @@
         "applyForwardReferenceBootstrap": "none",
         "applyIdentityDecisions": "none",
         "applyRetrievalRatings": "none",
+        "applyTimelineBaseline": "none",
         "applyTransactionSettings": "none",
         "approveAccessPolicyRevision": "none",
         "archiveSource": "none",
@@ -4332,6 +4394,8 @@
         "getOnThisDay": "none",
         "getOntology": "none",
         "getPage": "via:readPageSnapshot",
+        "getPageById": "none",
+        "getPageLayers": "none",
         "getPageSealState": "none",
         "getPageTimestamps": "none",
         "getPoolDiagnostics": "none",

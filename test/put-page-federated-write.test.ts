@@ -118,7 +118,7 @@ describe('v118 put_page honors federated_write', () => {
   test('(c) source not in set → rejected (preview surfaces the rejection)', async () => {
     const p = put_page.handler(directorioCtx(), { slug: 'wiki/x', content: 'stub', source: 'finanzas' });
     await expect(p).rejects.toBeInstanceOf(OperationError);
-    await expect(p).rejects.toThrow(/federated_write/);
+    await expect(p).rejects.toThrow(/outside the current write grant|federated_write/);
   });
 });
 
@@ -136,6 +136,7 @@ describe('v118 put_raw_data honors federated_write (write_source, distinct from 
   test('(c) write_source not in set → rejected', async () => {
     const p = put_raw_data.handler(directorioCtx(), { slug: 'wiki/x', source: 'crustdata', data: {}, write_source: 'finanzas' });
     await expect(p).rejects.toBeInstanceOf(OperationError);
-    await expect(p).rejects.toThrow(/finanzas/);
+    // Upstream 0.60.847 no longer names the refused source in the message; the refusal code is the contract.
+    await expect(p).rejects.toMatchObject({ code: "permission_denied" });
   });
 });

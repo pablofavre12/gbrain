@@ -14,7 +14,9 @@ describe('independent fork migration cursor', () => {
   test('detects low-band work behind a current high-band bookmark and resumes a failed handler', async () => {
     const page = await engine.putPage('fixtures/migration', {type:'note',title:'Fixture',compiled_truth:'preserved'});
     await engine.setConfig('models.default', 'fixture-configured-model');
-    await engine.setConfig(UPSTREAM_SCHEMA_KEY, String(LATEST_UPSTREAM_SCHEMA_VERSION-1));
+    // v245's handler clears a config key, which the fixture turns into a failure; every later upstream migration is pending behind it.
+    const behind = 244;
+    await engine.setConfig(UPSTREAM_SCHEMA_KEY, String(behind));
     expect(await hasPendingMigrations(engine)).toBe(true);
     const original = engine.unsetConfig.bind(engine);
     let failed = false;
@@ -26,8 +28,8 @@ describe('independent fork migration cursor', () => {
     finally { engine.unsetConfig = original; }
     expect(failed).toBe(true);
     expect(await engine.getConfig('version')).toBe(String(LATEST_SCHEMA_VERSION));
-    expect(await engine.getConfig(UPSTREAM_SCHEMA_KEY)).toBe(String(LATEST_UPSTREAM_SCHEMA_VERSION-1));
-    expect((await runMigrations(engine)).applied).toBe(1);
+    expect(await engine.getConfig(UPSTREAM_SCHEMA_KEY)).toBe(String(behind));
+    expect((await runMigrations(engine)).applied).toBe(LATEST_UPSTREAM_SCHEMA_VERSION - behind);
     expect(await hasPendingMigrations(engine)).toBe(false);
     expect((await runMigrations(engine)).applied).toBe(0);
     expect((await engine.getPage(page.slug))?.content_hash).toBe(page.content_hash);
