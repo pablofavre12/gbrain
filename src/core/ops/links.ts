@@ -531,7 +531,11 @@ const list_link_sources: Operation = {
     const params: unknown[] = [];
     const where: string[] = ['f.deleted_at IS NULL', 't.deleted_at IS NULL',
       pageReadFilter('f', readScope, params), pageReadFilter('t', readScope, params),
-      `(l.origin_page_id IS NULL OR EXISTS (SELECT 1 FROM pages lo WHERE lo.id = l.origin_page_id AND lo.deleted_at IS NULL AND ${pageReadFilter('lo', readScope, params)}))`];
+      `(l.origin_page_id IS NULL OR EXISTS (SELECT 1 FROM pages lo WHERE lo.id = l.origin_page_id AND lo.deleted_at IS NULL AND ${pageReadFilter('lo', readScope, params)}
+        AND NOT EXISTS (SELECT 1 FROM sources los WHERE los.id = lo.source_id AND los.archived)))`,
+      // An archived source stays in a grant but its pages are not readable: no endpoint or origin may sit in one.
+      'NOT EXISTS (SELECT 1 FROM sources fs WHERE fs.id = f.source_id AND fs.archived)',
+      'NOT EXISTS (SELECT 1 FROM sources ts WHERE ts.id = t.source_id AND ts.archived)'];
     if (policy.excludePrivate) where.push(privateLinkOriginFilterForCaller('l'));
     const rows = await scopedRawRead<{ link_source: string | null; count: number }>(
       ctx.engine,
