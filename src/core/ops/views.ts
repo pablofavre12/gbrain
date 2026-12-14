@@ -6,7 +6,7 @@
 import type { Operation, OperationContext } from './contract.ts';
 import { opError } from './contract.ts';
 import { opTransport } from './op-fix.ts';
-import { normalizeSlugPrefix, parseSourceIdParam, slugOutsideCallerFence, sourceScopeOpts } from './context.ts';
+import { normalizeSlugPrefix, pageAccessOpts, parseSourceIdParam, slugOutsideCallerFence, sourceScopeOpts } from './context.ts';
 import { requestSourceScope } from './search-source-scope.ts';
 import type { ViewReadOpts } from '../entity-views.ts';
 
@@ -40,6 +40,7 @@ async function readOpts(ctx: OperationContext, op: string, p: Record<string, unk
     sourceIds: scope.sourceIds ?? (scope.sourceId ? [scope.sourceId] : null),
     worldOnlyFacts: worldOnlyFacts(ctx.remote),
     excludePrivate: await resolveExcludePrivatePages(ctx.engine, ctx.remote),
+    ...pageAccessOpts(ctx),
     ...(fenced ? { pageAllowed: (slug: string) => !slugOutsideCallerFence(ctx, slug), allowedSlugLike } : {}),
   };
 }

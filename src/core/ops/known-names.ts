@@ -224,7 +224,7 @@ const known_names: Operation = {
     // rather than answer for part of the brain. Pages the caller cannot read never count, so the refusal reveals nothing hidden.
     if (ambient) {
       const reached = new Set(sourceIds);
-      const untrusted = { excludePrivate: policy.excludePrivate, minTrust: policy.minTrust, suppressFlagged: policy.suppressFlagged };
+      const untrusted = { aclSubjectIds: policy.aclSubjectIds, excludePrivate: policy.excludePrivate, minTrust: policy.minTrust, suppressFlagged: policy.suppressFlagged };
       if ((await ctx.engine.countPagesBy({ untrusted })).bySourceType.some(r => r.pages > 0 && !reached.has(r.source_id))) {
         throw unavailable('source_bound', binding
           ? `This connection is bound to source ${binding.sourceId} (${binding.via}) and cannot read every source that holds pages, so the list would cover part of the brain.`

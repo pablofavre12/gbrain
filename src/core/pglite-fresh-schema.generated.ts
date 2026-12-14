@@ -6011,7 +6011,7 @@ ALTER TABLE public.page_write_proposals ADD CONSTRAINT page_write_proposals_acl_
 
 ALTER TABLE public.page_write_proposals ADD CONSTRAINT page_write_proposals_content_hash_check CHECK ((content_hash ~ '^[a-f0-9]{64}\$'::text));
 
-ALTER TABLE public.page_write_proposals ADD CONSTRAINT page_write_proposals_document_acl_generation_check CHECK (((document_acl_generation IS NULL) OR (((document_acl_generation >= 0) AND (document_acl_generation <= '9007199254740991'::bigint)) AND (document_id IS NOT NULL) AND (document_version_sequence IS NOT NULL) AND (document_version_hash IS NOT NULL) AND (allowed_subject_ids IS NOT NULL))));
+ALTER TABLE public.page_write_proposals ADD CONSTRAINT page_write_proposals_document_acl_generation_check CHECK (((document_acl_generation IS NULL) OR ((document_acl_generation >= 0) AND (document_acl_generation <= '9007199254740991'::bigint) AND (document_id IS NOT NULL) AND (document_version_sequence IS NOT NULL) AND (document_version_hash IS NOT NULL) AND (allowed_subject_ids IS NOT NULL))));
 
 ALTER TABLE public.page_write_proposals ADD CONSTRAINT page_write_proposals_document_fence_shape_check CHECK ((((document_id IS NULL) AND (document_version_sequence IS NULL) AND (document_version_hash IS NULL)) OR ((document_id IS NOT NULL) AND ((char_length(document_id) >= 1) AND (char_length(document_id) <= 200)) AND (document_version_sequence >= 1) AND (document_version_hash ~ '^[a-f0-9]{64}\$'::text))));
 
@@ -6023,7 +6023,7 @@ ALTER TABLE public.pages ADD CONSTRAINT pages_acl_nonempty_check CHECK (((acl_su
 
 ALTER TABLE public.pages ADD CONSTRAINT pages_body_storage_chk CHECK ((((body_storage = 'inline'::text) AND (compiled_truth IS NOT NULL) AND (timeline IS NOT NULL) AND (truth_lead IS NULL)) OR ((body_storage = 'segmented'::text) AND (compiled_truth IS NULL) AND (timeline IS NULL) AND (body_bytes IS NOT NULL))));
 
-ALTER TABLE public.pages ADD CONSTRAINT pages_document_acl_generation_check CHECK (((document_acl_generation IS NULL) OR (((document_acl_generation >= 0) AND (document_acl_generation <= '9007199254740991'::bigint)) AND (document_id IS NOT NULL) AND (document_version_sequence IS NOT NULL) AND (document_version_hash IS NOT NULL) AND (acl_subject_ids IS NOT NULL))));
+ALTER TABLE public.pages ADD CONSTRAINT pages_document_acl_generation_check CHECK (((document_acl_generation IS NULL) OR ((document_acl_generation >= 0) AND (document_acl_generation <= '9007199254740991'::bigint) AND (document_id IS NOT NULL) AND (document_version_sequence IS NOT NULL) AND (document_version_hash IS NOT NULL) AND (acl_subject_ids IS NOT NULL))));
 
 ALTER TABLE public.pages ADD CONSTRAINT pages_document_fence_shape_check CHECK ((((document_id IS NULL) AND (document_version_sequence IS NULL) AND (document_version_hash IS NULL)) OR ((document_id IS NOT NULL) AND ((char_length(document_id) >= 1) AND (char_length(document_id) <= 200)) AND (document_version_sequence >= 1) AND (document_version_hash ~ '^[a-f0-9]{64}\$'::text))));
 

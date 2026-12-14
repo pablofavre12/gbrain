@@ -1509,7 +1509,7 @@
         {
           "category": "meta",
           "elapsed_ms": "<volatile>",
-          "message": "1463 column(s) verified against live schema",
+          "message": "1502 column(s) verified against live schema",
           "name": "schema_columns",
           "priority": "hygiene",
           "status": "ok"
@@ -1517,7 +1517,7 @@
         {
           "category": "meta",
           "elapsed_ms": "<volatile>",
-          "message": "All 204 table(s) the applied migrations create exist.",
+          "message": "All 207 table(s) the applied migrations create exist.",
           "name": "schema_missing_tables",
           "priority": "p0",
           "status": "ok"
@@ -5030,7 +5030,7 @@
         {
           "category": "brain",
           "elapsed_ms": "<volatile>",
-          "message": "No retrieval-affecting files changed in working tree.",
+          "message": "<working-tree retrieval drift>",
           "name": "eval_drift",
           "priority": "hygiene",
           "status": "ok"
@@ -5178,7 +5178,7 @@
             "counts": {
               "global": 20,
               "mixed": 2,
-              "source": 12
+              "source": 13
             },
             "phase_scope_map": {
               "backlinks": "source",
@@ -5214,11 +5214,12 @@
               "synthesize": "mixed",
               "synthesize_concepts": "global",
               "synthesize_people": "global",
+              "timeline_apply": "source",
               "unindexed_files": "global"
             }
           },
           "elapsed_ms": "<volatile>",
-          "message": "Phase taxonomy: 12 source-scoped, 20 brain-global, 2 mixed. Source-safe: [lint, backlinks, sync, extract, extract_facts, extract_atoms, recompute_emotional_weight, consolidate, propose_takes, conversation_facts_backfill, enrich_thin, schema-suggest]. Brain-global: [fence_repair, content_repair, unindexed_files, resolve_symbol_edges, synthesize_concepts, grade_takes, calibration_profile, edge_contradictions, claim_conflicts, synthesize_people, drift, standing_questions, chronicle, facts_drain, skillopt, embed, orphans, learning_derive, purge, bookkeeping_gc]. Mixed: [synthesize, patterns].",
+          "message": "Phase taxonomy: 13 source-scoped, 20 brain-global, 2 mixed. Source-safe: [lint, backlinks, sync, extract, extract_facts, extract_atoms, recompute_emotional_weight, consolidate, propose_takes, conversation_facts_backfill, enrich_thin, timeline_apply, schema-suggest]. Brain-global: [fence_repair, content_repair, unindexed_files, resolve_symbol_edges, synthesize_concepts, grade_takes, calibration_profile, edge_contradictions, claim_conflicts, synthesize_people, drift, standing_questions, chronicle, facts_drain, skillopt, embed, orphans, learning_derive, purge, bookkeeping_gc]. Mixed: [synthesize, patterns].",
           "name": "cycle_phase_scope",
           "priority": "hygiene",
           "status": "ok"

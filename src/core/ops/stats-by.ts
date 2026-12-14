@@ -63,7 +63,7 @@ export async function statsBy(
 /** The read policy page counts apply: none for a trusted local caller, else the caller's `readPolicyOpts` policy. */
 async function countReadPolicy(ctx: OperationContext, scope: { sourceId?: string; sourceIds?: string[] }): Promise<UntrustedReadPolicy | undefined> {
   const policy = ctx.remote === false && !ctx.applyRemoteReadPolicy ? undefined : await readPolicyOpts(ctx, scope);
-  return policy && { excludePrivate: policy.excludePrivate, minTrust: policy.minTrust, suppressFlagged: policy.suppressFlagged };
+  return policy && { aclSubjectIds: policy.aclSubjectIds, excludePrivate: policy.excludePrivate, minTrust: policy.minTrust, suppressFlagged: policy.suppressFlagged };
 }
 
 /**

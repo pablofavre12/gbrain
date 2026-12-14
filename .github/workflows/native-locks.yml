@@ -79,7 +79,7 @@ jobs:
 
   native:
     name: ${{ matrix.target }} / Bun ${{ matrix.bun }}
-    runs-on: ${{ fromJSON('{"linux-x64-glibc":"ubicloud-standard-4-ubuntu-2404","linux-arm64-glibc":"ubicloud-standard-4-arm-ubuntu-2404","darwin-arm64":"macos-26","darwin-x64":"macos-26-intel","win32-x64":"windows-2022","win32-arm64":"windows-11-arm"}')[matrix.target] }}
+    runs-on: ${{ fromJSON('{"linux-x64-glibc":"ubuntu-24.04","linux-arm64-glibc":"ubuntu-24.04-arm","darwin-arm64":"macos-26","darwin-x64":"macos-26-intel","win32-x64":"windows-2022","win32-arm64":"windows-11-arm"}')[matrix.target] }}
     timeout-minutes: 15
     # Advisory on macOS (GST-3494): a darwin cell runs and reports, but its failure fails neither native-locks nor
     # full-suite, because the darwin-x64 runner wedges and macOS slots queue (docs/ci-event-parity.md#advisory-native-cells).
@@ -388,7 +388,7 @@ jobs:
     name: ${{ matrix.target }} / Bun ${{ matrix.bun }}
     # Named exception: PR scope reduction, covered by scope=full runs (docs/TESTING.md#event-parity).
     if: ${{ inputs.scope != 'smoke' && inputs.darwin != 'only' }}
-    runs-on: ${{ fromJSON('{"linux-x64-musl":"ubicloud-standard-4-ubuntu-2404","linux-arm64-musl":"ubicloud-standard-4-arm-ubuntu-2404"}')[matrix.target] }}
+    runs-on: ${{ fromJSON('{"linux-x64-musl":"ubuntu-24.04","linux-arm64-musl":"ubuntu-24.04-arm"}')[matrix.target] }}
     timeout-minutes: 15
     strategy:
       fail-fast: false

@@ -195,7 +195,7 @@ CREATE TABLE IF NOT EXISTS pages (
     CHECK (acl_subject_ids IS NULL OR cardinality(acl_subject_ids) > 0),
   CONSTRAINT pages_document_acl_generation_check CHECK (
     document_acl_generation IS NULL OR (
-      document_acl_generation BETWEEN 0 AND 9007199254740991
+      document_acl_generation >= 0 AND document_acl_generation <= 9007199254740991
       AND document_id IS NOT NULL AND document_version_sequence IS NOT NULL
       AND document_version_hash IS NOT NULL AND acl_subject_ids IS NOT NULL)
   ),
@@ -903,7 +903,7 @@ CREATE TABLE IF NOT EXISTS page_write_proposals (
     CHECK (allowed_subject_ids IS NULL OR cardinality(allowed_subject_ids) > 0),
   CONSTRAINT page_write_proposals_document_acl_generation_check CHECK (
     document_acl_generation IS NULL OR (
-      document_acl_generation BETWEEN 0 AND 9007199254740991
+      document_acl_generation >= 0 AND document_acl_generation <= 9007199254740991
       AND document_id IS NOT NULL AND document_version_sequence IS NOT NULL
       AND document_version_hash IS NOT NULL AND allowed_subject_ids IS NOT NULL)
   ),

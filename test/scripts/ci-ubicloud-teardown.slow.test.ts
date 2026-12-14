@@ -17,7 +17,7 @@
 // a 4.6 GB one never reached it within 120 s.
 
 import { afterEach, describe, expect, it } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { makeGitFixture } from "../helpers/git-fixture.ts";
@@ -37,7 +37,9 @@ afterEach(() => {
 
 describe("ci:ubicloud teardown", () => {
   for (const [signal, destroyFails] of [["SIGTERM", false], ["SIGHUP", false], ["SIGTERM", true]] as const) it(`${signal} mid-provision destroys every VM it asked for, including creates still in flight${destroyFails ? "; a destroy that fails reads UBICLOUD: left=3" : ""}`, async () => {
-    dir = mkdtempSync(join(tmpdir(), "ci-ubicloud-teardown-"));
+    // realpath: on macOS tmpdir() is /var/... but the orchestrator reports its
+    // run dir through import.meta.dir, which resolves to /private/var/...
+    dir = realpathSync(mkdtempSync(join(tmpdir(), "ci-ubicloud-teardown-")));
     const repo = join(dir, "repo");
     mkdirSync(repo);
     await makeGitFixture(repo);

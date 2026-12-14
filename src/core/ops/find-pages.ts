@@ -83,7 +83,7 @@ const find_pages: Operation = {
       types,
       limit,
       ...scope,
-      untrusted: policy && { excludePrivate: policy.excludePrivate, minTrust: policy.minTrust, suppressFlagged: policy.suppressFlagged },
+      untrusted: policy && { aclSubjectIds: policy.aclSubjectIds, excludePrivate: policy.excludePrivate, minTrust: policy.minTrust, suppressFlagged: policy.suppressFlagged },
       excludeSlugPrefixes: hiddenPrefixes,
     });
     return {

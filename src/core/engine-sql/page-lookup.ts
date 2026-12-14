@@ -24,6 +24,7 @@ import type { FindPagesQuery, FoundPage, FoundPages, UntrustedReadPolicy } from 
 import type { PageCountQuery, PageCounts, TypeGrouper } from '../page-counts.ts';
 import { rederiveHiddenSql } from '../eligibility/sql.ts';
 import { pageReadFilter } from '../search/read-policy-sql.ts';
+import { pageAclFragment } from './page-acl.ts';
 import { buildHardExcludeClause } from '../search/sql-ranking.ts';
 import type { ScopedRead } from './brands.ts';
 import { sqlFragment, trustedSql, type SqlFragment } from './fragment.ts';
@@ -35,8 +36,11 @@ function visiblePages(scope: { sourceId?: string; sourceIds?: string[]; untruste
     : scope.sourceId
       ? sqlFragment`AND p.source_id = ${scope.sourceId}`
       : sqlFragment``;
-  const policy = scope.untrusted ? trustedSql(`AND ${pageReadFilter('p', scope.untrusted, [], true)}`) : sqlFragment``;
-  return sqlFragment`p.deleted_at IS NULL AND NOT s.archived AND ${trustedSql(rederiveHiddenSql('pages', 'p'))} ${source} ${policy}`;
+  // pageReadFilter binds no parameters here, so the reader's page ACL is bound as its own fragment.
+  const { aclSubjectIds, ...untrusted } = scope.untrusted ?? {};
+  const policy = scope.untrusted ? trustedSql(`AND ${pageReadFilter('p', untrusted, [], true)}`) : sqlFragment``;
+  const acl = aclSubjectIds === undefined ? sqlFragment`` : sqlFragment`AND ${pageAclFragment('p', aclSubjectIds)}`;
+  return sqlFragment`p.deleted_at IS NULL AND NOT s.archived AND ${trustedSql(rederiveHiddenSql('pages', 'p'))} ${source} ${policy} ${acl}`;
 }
 
 const normalizeFound = compileRowNormalizer<FoundPage & { total: number }>({ total: 'bigint' });

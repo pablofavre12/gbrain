@@ -196,7 +196,8 @@ describe('page-level ACL is fail-closed on PGLite read surfaces', () => {
     const visible = await op('get_page').handler(remoteCtx(['user:alice']), {
       slug: 'docs/private',
     }) as any;
-    expect(visible.compiled_truth).toBe('historical private body');
+    // Upstream GST-687: a remote reader gets below-owner-tier text quoted; the body is still the page's own.
+    expect(visible.compiled_truth).toContain('historical private body');
 
     expect(await op('get_versions').handler(remoteCtx(['user:bob']), {
       slug: 'docs/private',
@@ -205,7 +206,7 @@ describe('page-level ACL is fail-closed on PGLite read surfaces', () => {
       slug: 'docs/private', include_body: true,
     }) as any[];
     expect(history).toHaveLength(1);
-    expect(history[0].compiled_truth).toBe('historical private body');
+    expect(history[0].compiled_truth).toContain('historical private body');
   });
 
   test('remote history applies the same Takes and Facts redaction as get_page', async () => {

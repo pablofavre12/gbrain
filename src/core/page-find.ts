@@ -28,7 +28,8 @@ import type { PageReadScope } from './types.ts';
  * quarantine, soft deletes and archived sources. Absent for the trusted local
  * CLI, which sees every live page in an unarchived source.
  */
-export type UntrustedReadPolicy = Pick<PageReadScope, 'excludePrivate' | 'minTrust' | 'suppressFlagged'> & { includeQuarantined?: boolean };
+/** Fork (page ACL): `aclSubjectIds` carries the reader's subjects; `[]` reads only public pages (fail-closed). */
+export type UntrustedReadPolicy = Pick<PageReadScope, 'aclSubjectIds' | 'excludePrivate' | 'minTrust' | 'suppressFlagged'> & { includeQuarantined?: boolean };
 
 export type FindPatternKind = 'glob' | 'prefix' | 'name';
 

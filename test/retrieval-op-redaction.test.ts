@@ -75,8 +75,10 @@ beforeAll(async () => {
     type: 'person', title: planted('person'), compiled_truth: planted('person body'),
     timeline: `- ${TODAY}: ${planted('timeline')}`, frontmatter: { summary: planted('summary') },
   }, { sourceId: SRC });
+  // The body authors the notes/n1 → alice edge too: the wanted_pages sweep re-extracts notes/n1, which replaces
+  // body-sourced links, and rank_entities (swept later) ranks alice by that inbound edge.
   await engine.putPage('notes/n1', {
-    type: 'note', title: planted('note'), compiled_truth: `${planted('note body')}\n${planted('link')}\nGITHUB_TOKEN=${rand(31)}7\nSee [[${WANTED_TARGET}]].`,
+    type: 'note', title: planted('note'), compiled_truth: `${planted('note body')}\n${planted('link')}\nGITHUB_TOKEN=${rand(31)}7\nSee [[${WANTED_TARGET}]] and [[people/alice-example]].`,
     timeline: `- ${TODAY}: ${planted('note timeline')}`, frontmatter: {},
   }, { sourceId: SRC });
   await engine.putPage('misc/orphan', { type: 'note', title: planted('orphan'), compiled_truth: planted('orphan body'), frontmatter: {} }, { sourceId: SRC });

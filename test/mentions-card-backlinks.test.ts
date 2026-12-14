@@ -181,7 +181,10 @@ describe('coverage states', () => {
     expect(proj.notices.join('\n')).toContain('mentions.entity_types');
     await engine.executeRaw("UPDATE mention_index_status SET state = 'failed', error = 'x'");
     expect((await call('entity', { name: 'QUCO' })).json.card.coverage.state).toBe('failed');
-    expect((await call('entity', { name: 'QUCO' }, remote)).json.card.coverage).toMatchObject({ state: 'complete', pending_pages: 0, last_pass_at: null });
+    // A restricted reader never sees the shared pass state ('failed' may come from hidden pages): it gets
+    // its own scoped count. Upstream GST-4959 lean payloads omit a complete coverage unless include_meta.
+    expect((await call('entity', { name: 'QUCO' }, remote)).json.card.coverage).toBeUndefined();
+    expect((await call('entity', { name: 'QUCO', include_meta: true }, remote)).json.card.coverage).toMatchObject({ state: 'complete', pending_pages: 0, last_pass_at: null });
     await engine.setConfig('mentions.auto_link', 'false');
     const off = await call('entity', { name: 'QUCO' }, remote);
     expect(off.json.card.coverage).toMatchObject({ state: 'disabled', degraded: true });

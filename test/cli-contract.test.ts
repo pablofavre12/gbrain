@@ -21,7 +21,7 @@
  * Serial: spawns the CLI and writes temporary GBRAIN_HOMEs.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CLI_COMMANDS } from '../src/cli/command-table.ts';
@@ -32,7 +32,8 @@ const BASELINE = join(import.meta.dir, 'fixtures', 'cli-contract', 'help-baselin
 const STUB = 'run gbrain --help for the full command list';
 
 const emptyHome = mkdtempSync(join(tmpdir(), 'gbrain-cli-contract-empty-'));
-const brainHome = mkdtempSync(join(tmpdir(), 'gbrain-cli-contract-brain-'));
+// realpath: macOS tmpdir is a symlink (/var -> /private/var) and managed import refuses symlinked roots.
+const brainHome = realpathSync(mkdtempSync(join(tmpdir(), 'gbrain-cli-contract-brain-')));
 afterAll(() => {
   rmSync(emptyHome, { recursive: true, force: true });
   rmSync(brainHome, { recursive: true, force: true });

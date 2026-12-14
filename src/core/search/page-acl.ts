@@ -30,3 +30,13 @@ export function pageAclFilter(alias: string, subjects: string): string {
             OR (${alias}_acl_input.type='concept' AND ${alias}_acl_input.frontmatter->>'synthesized_by' IS NOT NULL)
             OR NOT ${own(`${alias}_acl_input`)} OR NOT ${atom(`${alias}_acl_input`)})) ELSE true END))`;
 }
+
+/**
+ * The reader's subjects as an inline SQL text[] expression, for raw SQL whose filters are built without bound
+ * parameters (entity-views.ts). Each subject is hex-encoded, so no subject text reaches the SQL source.
+ */
+export function aclSubjectsSql(subjects: readonly string[]): string {
+  if (subjects.length === 0) return `ARRAY[]::text[]`;
+  const hex = subjects.map((s) => `'${Buffer.from(s, 'utf8').toString('hex')}'`).join(',');
+  return `ARRAY(SELECT convert_from(decode(acl_subject_hex, 'hex'), 'UTF8') FROM unnest(ARRAY[${hex}]::text[]) AS acl_subject_hex)`;
+}

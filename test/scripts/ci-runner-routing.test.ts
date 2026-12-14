@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { load as loadYaml } from 'js-yaml';
@@ -14,24 +14,38 @@ const load = (name: string) => loadYaml(readFileSync(join(root, '.github/workflo
   jobs: Record<string, Job>;
 };
 // Perennia fork: Linux validation runs on GitHub-hosted runners (no Ubicloud account).
+// Upstream sizes each lane on a Ubicloud Standard tier (2/4/8/16/30 vCPUs); the fork
+// collapses every tier onto ubuntu-24.04 (x64) and ubuntu-24.04-arm (arm64). The
+// constants keep upstream's lane names so the per-job routing below still pins
+// which jobs exist and that none drifted back to a Ubicloud label.
 const normal = 'ubuntu-24.04';
 const heavy = 'ubuntu-24.04';
 const small = 'ubuntu-24.04';
 const report = 'ubuntu-24.04';
 const single = report;
-const pooled = 'ubicloud-standard-8-ubuntu-2404';
-const arm = 'ubicloud-standard-4-arm-ubuntu-2404';
+const pooled = 'ubuntu-24.04';
+const arm = 'ubuntu-24.04-arm';
+const workflowsDir = join(root, '.github/workflows');
 const targetRunners = (job: Job) =>
   JSON.parse(/fromJSON\('([^']+)'\)\[matrix\.target\]/.exec(job['runs-on']!)![1]!) as Record<string, string>;
 
 describe('CI runner routing', () => {
-  test('high-concurrency validation suites stay on Ubicloud Standard while low-concurrency workflows run on free ubuntu-latest (R148)', () => {
+  test('fork: validation suites run on GitHub-hosted ubuntu-24.04 while low-concurrency workflows run on free ubuntu-latest (R148)', () => {
     for (const file of ['test.yml', 'e2e.yml', 'heavy-tests.yml', 'persistence-validation.yml', 'native-locks.yml', 'sync-freshness-gate.yml']) {
       for (const job of Object.values(load(file).jobs)) {
         const runner = job['runs-on'];
         if (!runner || runner.startsWith('${{')) continue;
-        expect(runner, file).toMatch(/^ubicloud-standard-(2|4|8|16|30)-ubuntu-2404$/);
+        expect(runner, file).toBe(normal);
       }
+    }
+    // No workflow may route a job to a Ubicloud label: the fork has no Ubicloud account,
+    // so such a job would queue forever. Comments may still cite upstream measurements.
+    for (const file of readdirSync(workflowsDir).filter((f) => /\.ya?ml$/.test(f))) {
+      const code = readFileSync(join(workflowsDir, file), 'utf8')
+        .split('\n')
+        .filter((line) => !line.trimStart().startsWith('#'))
+        .join('\n');
+      expect(code, file).not.toMatch(/ubicloud-standard/);
     }
     const freeWorkflows = [
       'upgrade-matrix.yml',
@@ -85,8 +99,8 @@ describe('CI runner routing', () => {
     expect(load('osv-scanner.yml').jobs['osv-scan']!['runs-on']).toBeUndefined();
   });
 
-  test('single-process lanes use 4 vCPUs, persistence soak and reconciliation 2, pooled lanes 8, and the label-gated heavy suite keeps 30', () => {
-    // Measured: a unit shard is one bun process (1.1-1.5 busy cores on average)
+  test('single-process, soak, reconciliation, pooled and heavy lanes keep their jobs (fork: one GitHub-hosted runner for every tier)', () => {
+    // Upstream sizing (Ubicloud) measured: a unit shard is one bun process (1.1-1.5 busy cores on average)
     // and took the same time on 4, 8 and 16 vCPUs; verify matches 16 vCPUs at 8.
     for (const name of ['slow-brainbench-e2e', 'brainbench', 'slow-entity-resolve-perf', 'admin-browser', 'shared-skills-compatibility']) {
       expect(load('test.yml').jobs[name]!['runs-on'], name).toBe(single);
@@ -162,9 +176,9 @@ describe('CI runner routing', () => {
     expect(load('e2e.yml').jobs['coverage-full-report']!['runs-on']).toBe(report);
   });
 
-  test('actionlint recognizes every configured custom label and watches its configuration', () => {
+  test('actionlint needs no custom runner labels (fork: GitHub-hosted only) and watches its configuration', () => {
     const config = loadYaml(readFileSync(join(root, '.github/actionlint.yaml'), 'utf8')) as { 'self-hosted-runner': { labels: string[] } };
-    expect(config['self-hosted-runner'].labels.sort()).toEqual([small, report, pooled, normal, heavy, arm].sort());
+    expect(config['self-hosted-runner'].labels).toEqual([]);
     const workflow = loadYaml(readFileSync(join(root, '.github/workflows/actionlint.yml'), 'utf8')) as { on: Record<string, { paths: string[] }> };
     for (const event of ['push', 'pull_request']) expect(workflow.on[event]!.paths).toContain('.github/actionlint.yaml');
   });

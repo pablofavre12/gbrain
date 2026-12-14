@@ -23,6 +23,7 @@ import { quarantineFilterFragment, quarantinedProvenanceFilterFragment } from '.
 import { privateFactFilterForReader, privatePagesFilterForCaller, privateTimelineEventFilterForCaller } from './search/private-visibility.ts';
 import { ENDED_FACT_SQL } from './search/fact-relevance.ts';
 import { projectionEligibleSql } from './eligibility/sql.ts';
+import { aclSubjectsSql, pageAclFilter } from './search/page-acl.ts';
 
 export const VIEWS_MAX_PAGES = 100;
 export const VIEWS_MAX_FACTS = 500;
@@ -66,6 +67,8 @@ export interface ViewReadOpts {
   worldOnlyFacts: boolean;
   /** Apply the caller's page and fact read gates (private pages hidden). */
   excludePrivate: boolean;
+  /** Fork page ACL: the remote reader's subjects (`[]` = public pages only); undefined = trusted local reader. */
+  aclSubjectIds?: string[];
   /** Extra page filter run in code (a slug-fenced caller); true keeps the page. */
   pageAllowed?: (slug: string) => boolean;
   /** Optional SQL LIKE patterns mirroring the caller's slug fence so SQL LIMIT/counts exclude out-of-fence rows. */
@@ -76,8 +79,13 @@ interface EntityRow { id: number | null; slug: string; source_id: string; title:
 
 const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const iso = (v: unknown): string | null => (v === null || v === undefined ? null : new Date(v as string).toISOString());
-const pageGate = (a: string, o: ViewReadOpts) => (o.excludePrivate ? `AND ${privatePagesFilterForCaller(a)}` : '');
-const factGate = (a: string, o: ViewReadOpts) => `${o.worldOnlyFacts ? `AND ${a}.visibility = 'world'` : ''} ${o.excludePrivate ? `AND ${privateFactFilterForReader(a)}` : ''}`;
+const aclGate = (a: string, o: ViewReadOpts) => (o.aclSubjectIds === undefined ? '' : `AND ${pageAclFilter(a, `(${aclSubjectsSql(o.aclSubjectIds)})`)}`);
+const pageGate = (a: string, o: ViewReadOpts) => `${o.excludePrivate ? `AND ${privatePagesFilterForCaller(a)}` : ''} ${aclGate(a, o)}`;
+/** Fork page ACL: a fact whose source, entity or context page the reader cannot read is hidden (fail-closed). */
+const factAclGate = (a: string, o: ViewReadOpts) => (o.aclSubjectIds === undefined ? '' : `AND NOT EXISTS (SELECT 1 FROM pages acl_page
+  WHERE acl_page.source_id = ${a}.source_id AND acl_page.slug IN (${a}.source_markdown_slug, ${a}.entity_slug, ${contextHeadSql(a)})
+    AND NOT ${pageAclFilter('acl_page', `(${aclSubjectsSql(o.aclSubjectIds)})`)})`);
+const factGate = (a: string, o: ViewReadOpts) => `${o.worldOnlyFacts ? `AND ${a}.visibility = 'world'` : ''} ${o.excludePrivate ? `AND ${privateFactFilterForReader(a)}` : ''} ${factAclGate(a, o)}`;
 const factAllowed = (f: { source_markdown_slug: string | null }, o: ViewReadOpts) => !o.pageAllowed || !f.source_markdown_slug || o.pageAllowed(f.source_markdown_slug);
 const readablePage = (a: string) => `${a}.deleted_at IS NULL AND ${a}.type NOT IN ('question', 'synthesis') AND NOT (${a}.frontmatter ? '${PINNED_QUESTION_MARKER}') AND ${quarantineFilterFragment(a)}`;
 
