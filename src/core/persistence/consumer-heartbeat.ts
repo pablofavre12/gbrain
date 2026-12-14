@@ -32,7 +32,8 @@ import { readlinkSync } from 'node:fs';
 import type { BrainEngine } from '../engine.ts';
 import { isProcessAlive, processStartTime, readBootId } from '../pglite-lock.ts';
 import { VERSION } from '../../version.ts';
-import { localHostIdentity } from './identity.ts';
+import { hostIdentityPathsFor } from './identity.ts';
+import { requireLegacyPart5Sql } from '../legacy-part5-surface.ts';
 import type { SqlEngine } from './model.ts';
 
 /** Kinds whose process stays resident: they defer to the first live full consumer of their host (`serve` always starts full). */
@@ -180,6 +181,7 @@ export function consumerWedged(row: Pick<ConsumerRow, 'restart_required' | 'root
 export async function probeLiveFullConsumer(engine: SqlEngine & Partial<Pick<BrainEngine, 'kind'>>, hostId: string, self: ConsumerProcessIdentity = consumerIdentity(),
   opts: { signal?: AbortSignal; ceilingMs?: number } = {}): Promise<ListedConsumer | null> {
   if (engine.kind === 'pglite') return null;
+  requireLegacyPart5Sql(engine, 'probeLiveConsumerRows');
   const rows = await engine.executeRaw<RawRow>(`SELECT ${ROW_COLUMNS} FROM persistence_consumers
     WHERE host_id=$1::uuid AND mode IN ('full','promoted') AND kind=ANY($2::text[]) AND NOT (pid=$3::integer AND nonce=$4)
       AND renewed_at > now() - ($5::integer * interval '1 millisecond') AND NOT restart_required
@@ -213,12 +215,17 @@ export interface ConsumerHeartbeat {
 }
 
 type DirectEngine = SqlEngine & Partial<Pick<BrainEngine, 'kind' | 'executeRawDirect'>>;
+/**
+ * What this binary's consumer can drain: `refresh_barrier_1` (v292) claims writes deferred behind a worktree refresh,
+ * `refresh_barrier_import_1` (v294) writes held for an import.
+ */
+export const CONSUMER_CAPABILITIES = ['refresh_barrier_1', 'refresh_barrier_import_1', 'fast_import_head_1', 'head_pin_1', 'skill_bundle_git_1'] as const;
 const RENEW_SQL = `WITH purged AS (
     DELETE FROM persistence_consumers WHERE host_id=$1::uuid AND renewed_at < now() - ($14::integer * interval '1 millisecond') AND NOT (pid=$2::integer AND nonce=$3))
-  INSERT INTO persistence_consumers(host_id,pid,nonce,pid_ns,kind,mode,restart_required,root_barrier_age_ms,pool,host_json_path,persistence_home,minted_under,version,boot_id,process_start)
-  VALUES($1::uuid,$2::integer,$3,$4,$5,$6,$7::boolean,$8::integer,$9::text::jsonb,$10,$11,$12::text::jsonb,$13,$15,$16)
+  INSERT INTO persistence_consumers(host_id,pid,nonce,pid_ns,kind,mode,restart_required,root_barrier_age_ms,pool,host_json_path,persistence_home,minted_under,version,boot_id,process_start,segment_reader,capabilities)
+  VALUES($1::uuid,$2::integer,$3,$4,$5,$6,$7::boolean,$8::integer,$9::text::jsonb,$10,$11,$12::text::jsonb,$13,$15,$16,true,ARRAY['${CONSUMER_CAPABILITIES.join("','")}']::text[])
   ON CONFLICT (host_id,pid,nonce) DO UPDATE SET renewed_at=now(),mode=EXCLUDED.mode,restart_required=EXCLUDED.restart_required,
-    root_barrier_age_ms=EXCLUDED.root_barrier_age_ms,pool=EXCLUDED.pool,version=EXCLUDED.version`;
+    root_barrier_age_ms=EXCLUDED.root_barrier_age_ms,pool=EXCLUDED.pool,version=EXCLUDED.version,segment_reader=EXCLUDED.segment_reader,capabilities=EXCLUDED.capabilities`;
 
 /**
  * Starts this process's heartbeat row for `hostId` and renews it every
@@ -228,8 +235,9 @@ const RENEW_SQL = `WITH purged AS (
  */
 export function startConsumerHeartbeat(engine: DirectEngine, hostId: string, opts: ConsumerHeartbeatOpts): ConsumerHeartbeat {
   if (engine.kind === 'pglite') return { renew: async () => {}, get failures() { return 0; }, stop: async () => {} };
+  requireLegacyPart5Sql(engine, 'renewConsumerRow');
   const self = opts.identity ?? consumerIdentity();
-  const paths = opts.paths ?? (() => { const id = localHostIdentity(); return { host_json_path: id.path, persistence_home: id.persistence_home, minted_under: id.minted_under }; })();
+  const paths = opts.paths ?? hostIdentityPathsFor(engine);
   const execute = (sql: string, params: unknown[], signal: AbortSignal) =>
     engine.executeRawDirect ? engine.executeRawDirect(sql, params, { signal }) : engine.executeRaw(sql, params, { signal });
   const everyMs = opts.everyMs ?? CONSUMER_RENEWAL_MS;
@@ -283,8 +291,15 @@ export function startConsumerHeartbeat(engine: DirectEngine, hostId: string, opt
       clearInterval(cadence);
       await inFlight;
       const cancel = new AbortController();
+      requireLegacyPart5Sql(engine, 'deleteConsumerRow');
       try { await bounded(execute('DELETE FROM persistence_consumers WHERE host_id=$1::uuid AND pid=$2::integer AND nonce=$3', [hostId, self.pid, self.nonce], cancel.signal), cancel, 1_000); }
       catch { /* the row lapses on its own; the next renewal on this host purges it */ }
+      // GBRA-248: the worktrees this host owns keep the time it stopped, so owner-activity.ts can tell a stopped owner from one long gone.
+      // Rows another transaction holds (a transfer) are skipped, in id order, so the stamp neither waits nor deadlocks.
+      const stamp = new AbortController();
+      try { await bounded(execute(`UPDATE persistence_worktrees SET heartbeat_at=now() WHERE id IN
+        (SELECT id FROM persistence_worktrees WHERE owner_host_id=$1::uuid ORDER BY id FOR UPDATE SKIP LOCKED)`, [hostId], stamp.signal), stamp, 1_000); }
+      catch { /* best effort: owner activity falls back to receipts and the last renewal */ }
     },
   };
 }

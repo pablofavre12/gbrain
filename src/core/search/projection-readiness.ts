@@ -1,6 +1,10 @@
 import type { BrainEngine } from '../engine.ts';
 import type { PageReadScope } from '../types.ts';
-import { pageReadFilter } from './read-policy-sql.ts';
+import { isEngineCapabilityRefusal } from '../engine-capability-refusal.ts';
+import {
+  readProjectionReadinessViaRaw,
+  readProjectionReadinessGenerationViaRaw,
+} from '../engine-sql/retrieval-coverage.ts';
 
 export interface ProjectionReadinessScope extends PageReadScope {
   pageKind?: string;
@@ -8,8 +12,29 @@ export interface ProjectionReadinessScope extends PageReadScope {
   excludeSlugPrefixes?: string[];
 }
 
+/**
+ * `by_design` (#6803): the only unsealed pages in scope are protected-OCR images,
+ * which no repair seals (archived sources are already outside every live read).
+ */
+/** The engine's readiness read: what the probe turns into a status. */
+export interface ProjectionReadinessRow { pending: boolean; by_design: boolean }
+
+type ReadinessEngine = Pick<BrainEngine, 'readProjectionReadinessGeneration' | 'readProjectionReadiness'>
+  & Partial<Pick<BrainEngine, 'executeRaw'>>;
+
+/**
+ * The readiness read through the engine that serves it: the typed member when the engine implements it, else the
+ * same statement the member renders, run through `executeRaw` exactly as this read always ran on master (an engine
+ * built before the member, or a partial engine in a test, answers it there). The same holds for the generation read.
+ */
+function readinessRead(engine: ReadinessEngine, scope: ProjectionReadinessScope): Promise<ProjectionReadinessRow> {
+  if (typeof engine.readProjectionReadiness === 'function') return engine.readProjectionReadiness(scope);
+  if (typeof engine.executeRaw !== 'function') return Promise.reject(new TypeError('no readiness member and no executeRaw'));
+  return readProjectionReadinessViaRaw(engine, scope);
+}
+
 export interface ProjectionReadiness {
-  status: 'ready' | 'projection_pending' | 'unknown';
+  status: 'ready' | 'projection_pending' | 'by_design' | 'unknown';
   ready: boolean;
   hint?: string;
 }
@@ -25,42 +50,27 @@ export function __resetProjectionReadinessCacheForTests(): void { readinessCache
 function scopeKey(scope: ProjectionReadinessScope): string {
   const sorted = (values?: string[]) => values === undefined ? null : [...new Set(values)].sort();
   return JSON.stringify([scope.sourceId ?? null, sorted(scope.sourceIds), scope.excludePrivate === true, scope.requireSafeChunks === true,
-    scope.pageKind ?? null, sorted(scope.types), sorted(scope.excludeSlugPrefixes)]);
+    scope.minTrust ?? null, scope.suppressFlagged === true, scope.pageKind ?? null, sorted(scope.types), sorted(scope.excludeSlugPrefixes)]);
 }
 
 /**
- * The database-visible generation the probe's answer depends on: the page
- * clock (every page insert, update or delete advances it), the pages relation
- * file (TRUNCATE replaces it) and the archived flag of every source. Null
- * when a transaction is in flight: a page write that already advanced the
- * clock but has not committed would otherwise be cached as ready under the
- * clock it moved.
+ * Whether the current text projections cover the visible scope. A repeat call reuses the last answer while its
+ * generation holds; an unknown result is never cached. A typed capability refusal is not an unknown result.
  */
-async function readinessGeneration(engine: Pick<BrainEngine, 'executeRaw'>): Promise<string | null> {
-  try {
-    const [row] = await engine.executeRaw<{ generation: string | null; quiescent: boolean }>(
-      `SELECT (SELECT last_value FROM page_generation_clock_seq)::text || '/' || pg_relation_filenode('pages')::text || '/'
-          || md5(COALESCE((SELECT string_agg(id || ':' || archived::text, ',' ORDER BY id) FROM sources), '')) AS generation,
-        pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot()) AS quiescent`);
-    return row?.quiescent === true && typeof row.generation === 'string' ? row.generation : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Whether the current text projections cover the visible scope. A repeat
- * call for the same scope reuses the last answer while the generation it was
- * computed under still holds; `GBRAIN_PROJECTION_READINESS_CACHE=0` always
- * probes. An `unknown` answer (the probe failed) is never reused.
- */
-export async function probeProjectionReadiness(
-  engine: Pick<BrainEngine, 'executeRaw'>,
-  scope: ProjectionReadinessScope = {},
-): Promise<ProjectionReadiness> {
+export async function probeProjectionReadiness(engine: ReadinessEngine, scope: ProjectionReadinessScope = {}): Promise<ProjectionReadiness> {
   if (process.env[PROJECTION_READINESS_CACHE_ENV] === '0') return probeUncached(engine, scope);
-  const generation = await readinessGeneration(engine);
-  if (generation === null) return probeUncached(engine, scope);
+  // Fail-soft, as the generation read always was: a missing member or a failed read
+  // falls back to an uncached probe (the typed member replaces the raw statement).
+  let generation: string | null;
+  try {
+    generation = typeof engine.readProjectionReadinessGeneration === 'function'
+      ? await engine.readProjectionReadinessGeneration()
+      : typeof engine.executeRaw === 'function'
+        ? await readProjectionReadinessGenerationViaRaw(engine)
+        : null;
+  } catch { // silent-read-ok: a failed generation read means "do not cache"; the uncached probe below still answers truthfully.
+    generation = null;
+  }  if (generation === null) return probeUncached(engine, scope);
   const key = scopeKey(scope);
   let entries = readinessCache.get(engine);
   const hit = entries?.get(key);
@@ -73,46 +83,21 @@ export async function probeProjectionReadiness(
   return value;
 }
 
-async function probeUncached(
-  engine: Pick<BrainEngine, 'executeRaw'>,
-  scope: ProjectionReadinessScope,
-): Promise<ProjectionReadiness> {
-  const params: unknown[] = [];
-  const filters = [pageReadFilter('p', scope, params, true)];
-  if (scope.sourceIds?.length === 0) filters.push('FALSE');
-  if (scope.pageKind) {
-    params.push(scope.pageKind);
-    filters.push(`p.page_kind = $${params.length}`);
-  }
-  if (scope.types) {
-    params.push(scope.types);
-    filters.push(`p.type = ANY($${params.length}::text[])`);
-  }
-  for (const prefix of scope.excludeSlugPrefixes ?? []) {
-    params.push(prefix);
-    filters.push(`LEFT(p.slug, LENGTH($${params.length}::text)) <> $${params.length}`);
-  }
+async function probeUncached(engine: ReadinessEngine, scope: ProjectionReadinessScope): Promise<ProjectionReadiness> {
+  let row: ProjectionReadinessRow;
   try {
-    const rows = await engine.executeRaw<{ pending: boolean }>(
-      `SELECT EXISTS (
-        SELECT 1 FROM pages p
-        WHERE p.deleted_at IS NULL
-          AND p.text_projection_revision IS DISTINCT FROM p.knowledge_revision
-          AND ${filters.join(' AND ')}
-      ) AS pending`,
-      params,
-    );
-    if (typeof rows[0]?.pending !== 'boolean') throw new Error('Invalid readiness result');
-    return rows[0].pending
-      ? {
-        status: 'projection_pending', ready: false,
-        hint: 'Current text projections are pending in the visible scope; results may be incomplete. Run `gbrain doctor` locally to inspect recovery. This read does not repair or embed content.',
-      }
-      : { status: 'ready', ready: true };
-  } catch {
+    row = await readinessRead(engine, scope);
+    if (typeof row?.pending !== 'boolean') throw new Error('Invalid readiness result');
+  } catch (err) {
+    if (isEngineCapabilityRefusal(err)) throw err;
     return {
       status: 'unknown', ready: false,
       hint: 'Projection readiness could not be checked; do not treat these results as proof of a complete index. Run `gbrain doctor` locally to diagnose.',
     };
   }
+  if (row.pending) return {
+    status: 'projection_pending', ready: false,
+    hint: 'Current text projections are pending in the visible scope; results may be incomplete. Run `gbrain doctor` locally to inspect recovery. This read does not repair or embed content.',
+  };
+  return { status: row.by_design ? 'by_design' : 'ready', ready: true };
 }

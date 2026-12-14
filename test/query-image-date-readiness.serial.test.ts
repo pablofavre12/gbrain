@@ -21,6 +21,9 @@ describe('image query retains date and readiness contracts outside hybrid search
     const engine = {
       getConfig: async () => null,
       getAllConfig: async () => ({}),
+      // The trust-label and freshness reads are typed members now (raw reads these stubs answered with no rows).
+      readPageTrustRows: async () => [],
+      hasNotifierCoverage: async () => false,
       executeRaw: async (sql: string) => sql.includes('AS pending') ? [{ pending: false }] : [],
       searchVector: async (_vector: Float32Array, opts: SearchOpts) => {
         options = opts;
@@ -41,7 +44,7 @@ describe('image query retains date and readiness contracts outside hybrid search
       expect(decodeDeepResearchId((results as Array<{ id: string }>)[0].id))
         .toEqual({ sourceId: 'default', slug: 'images/synthetic' });
     }
-    expect(options).toMatchObject({ afterDate: '2030-06-15', afterDateInclusive: true,
+    expect(options).toMatchObject({ afterDate: '2030-06-15T00:00:00.000Z', afterDateInclusive: true,
       beforeDate: '2030-06-16T00:00:00.000Z', beforeDateInclusive: false,
       sourceId: 'default', excludePrivate: true, requireSafeChunks: true });
     expect(meta.degraded).toContainEqual({ stage: 'vector_candidates_incomplete', reason: 'timeout' });

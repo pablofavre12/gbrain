@@ -4,5 +4,5 @@
 // The highest schema migration version (migrate.ts LATEST_VERSION), importable without
 // loading the migrations themselves.
 
-export const LATEST_UPSTREAM_SCHEMA_VERSION = 245;
+export const LATEST_UPSTREAM_SCHEMA_VERSION = 350;
 export const LATEST_SCHEMA_VERSION = 9011;

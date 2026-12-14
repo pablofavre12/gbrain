@@ -1,5 +1,6 @@
 /** Detach restored execution configuration without deleting memory or history. */
 import type { BrainEngine } from '../engine.ts';
+import { BULK_CONFIG_EXCLUDED_WHERE } from '../config-snapshot.ts';
 import { parseSourceConfig } from '../sources-load.ts';
 import { AgentInstallError, checkedRelativePath, confinedPath } from '../agent-install/state.ts';
 import { posix, win32 } from 'node:path';
@@ -55,6 +56,7 @@ export async function quarantineRestoredExecution(tx: BrainEngine, options: {
       const detached = {
         ...(typeof config.federated === 'boolean' ? { federated: config.federated } : {}),
         ...(typeof config.strategy === 'string' ? { strategy: config.strategy } : {}),
+        ...(config.qm_scope === true ? { qm_scope: true } : {}),
         syncEnabled: false, restore_detached: options.restoreId,
       };
       await tx.executeRaw('UPDATE sources SET local_path = NULL, config = $1::text::jsonb WHERE id = $2', [JSON.stringify(detached), row.id]);
@@ -67,6 +69,7 @@ export async function quarantineRestoredExecution(tx: BrainEngine, options: {
       let preserved = 0;
       for (const page of pages) {
         const rel = relativeBackupPath(source.local_path, page.source_path);
+        // origin-guard-ok: a restore rebases every origin of the source one-to-one onto the new root, so it creates no twin
         if (rel) await tx.executeRaw('UPDATE pages SET source_path = $1 WHERE id = $2', [confinedPath(rebased, rel), page.id]);
         else if (posix.isAbsolute(page.source_path) || win32.isAbsolute(page.source_path)) preserved++;
       }
@@ -74,7 +77,7 @@ export async function quarantineRestoredExecution(tx: BrainEngine, options: {
     }
   }
 
-  const settings = await tx.executeRaw<{ key: string; value: string }>('SELECT key, value FROM config');
+  const settings = await tx.executeRaw<{ key: string; value: string }>(`SELECT key, value FROM config WHERE ${BULK_CONFIG_EXCLUDED_WHERE}`);
   const paths = new Set(['sync.repo_path', 'mcp.skills_dir', 'dream.synthesize.session_corpus_dir', 'dream.synthesize.meeting_transcripts_dir']);
   for (const setting of settings) {
     let next: string | null | undefined;

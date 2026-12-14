@@ -28,6 +28,7 @@ import largeObject from './large.js'
 
 Object.assign(Postgres, {
   PostgresError,
+  parseSecurityOptions,
   toPascal,
   pascal,
   toCamel,
@@ -90,6 +91,17 @@ function Postgres(a, b) {
         inflight_over_budget_ms: connections.reduce((age, c) => c.inflightSince && c.inflightCap && now - c.inflightSince > c.inflightCap ? Math.max(age, Math.round(now - c.inflightSince)) : age, 0),
         completed: options.shared.completed
       }
+    }
+  })
+
+  // GBrain: the server backend pids of this pool's connections that have a live session (any queue but `closed`, and not
+  // while `connecting`, when the pid may still be the previous session's). Each is the pid the server sent over this
+  // connection's own socket, so a caller can tell its own backends in pg_stat_activity from another client's that copies
+  // its application_name. Read-only; a getter, so every read is current.
+  Object.defineProperty(sql, 'backend_pids', {
+    enumerable: false,
+    get() {
+      return connections.filter(c => c.queue !== closed && c.queue !== connecting && Number.isInteger(c.backend_pid)).map(c => c.backend_pid)
     }
   })
 
@@ -229,7 +241,7 @@ function Postgres(a, b) {
 
   function own(c) {
     const queue = Queue()
-    let busy = false, fence = null, holding = null, releasing = false
+    let busy = false, fence = null, holding = null, releasing = false, discarding = false, discardPromise = null
     const reservation = c.reserved = (ended = false) => {
       if (c.reserved !== reservation)
         return
@@ -253,7 +265,7 @@ function Postgres(a, b) {
       }
     }
     reservation.enqueue = q => {
-      if (c.reserved !== reservation || releasing)
+      if (c.reserved !== reservation || releasing || discarding)
         return q.reject(Errors.generic('CONNECTION_CLOSED', 'Connection is no longer owned'))
       queue.push(q)
       pump()
@@ -266,8 +278,55 @@ function Postgres(a, b) {
       if (c.reserved !== reservation)
         return
       c.reserved = null
+      c.queue !== ended && move(c, ended)
       reservation.reject(Errors.generic('CONNECTION_CLOSED', 'Connection was discarded'))
       c.terminate()
+    }
+    // A Terminate message on the busy socket cannot interrupt its current
+    // statement. Preserve the fenced Query/canceller until CancelRequest and
+    // the query's backend response settle; never let a later query use it.
+    // The bounded fallback still discards, but rejects as unconfirmed.
+    reservation.cancelAndDiscard = ({ timeout = 2000 } = {}) => {
+      if (discardPromise)
+        return discardPromise
+      if (c.reserved !== reservation)
+        return Promise.resolve()
+      discarding = true
+      reservation.reject(Errors.generic('CONNECTION_CLOSED', 'Connection is being discarded'))
+      const q = fence || holding
+      if (!q) {
+        // A busy, unfenced query has no retained canceller/settlement proof.
+        // Retire the socket but never report that as confirmed server stop.
+        const unconfirmed = busy
+        reservation.discard()
+        return discardPromise = unconfirmed
+          ? Promise.reject(Errors.generic('CANCEL_UNCONFIRMED', 'Busy unfenced query cancellation cannot be confirmed'))
+          : Promise.resolve()
+      }
+      let timer
+      let cancelling
+      try {
+        cancelling = q.cancel()
+      } catch (error) {
+        reservation.discard()
+        return discardPromise = Promise.reject(error)
+      }
+      discardPromise = Promise.race([
+        Promise.all([
+          cancelling,
+          Promise.prototype.then.call(q, () => {}, error => {
+            if (!error || error.code !== '57014')
+              throw error
+          })
+        ]),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Errors.generic('CANCEL_UNCONFIRMED', 'Query cancellation did not settle before discard')), timeout)
+        })
+      ]).then(() => {}).finally(() => {
+        clearTimeout(timer)
+        reservation.discard()
+      })
+      return discardPromise
     }
     reservation.releaseConnection = () => {
       if (c.reserved !== reservation)
@@ -278,7 +337,7 @@ function Postgres(a, b) {
     return reservation
 
     function pump() {
-      if (c.reserved !== reservation || holding || fence)
+      if (c.reserved !== reservation || discarding || holding || fence)
         return
       while (queue.length) {
         const q = queue.peek()
@@ -313,7 +372,7 @@ function Postgres(a, b) {
     if (ending)
       throw Errors.connection('CONNECTION_ENDED', options, options)
     const sql = open.length
-      ? claim(open.shift())
+      ? claim(open.pop())
       : await new Promise((resolve, reject) => {
         let settled = false
         const query = {
@@ -349,24 +408,89 @@ function Postgres(a, b) {
       const sql = Sql(reservation.enqueue)
       sql.release = reservation.releaseConnection
       sql.discard = reservation.discard
+      sql.cancelAndDiscard = reservation.cancelAndDiscard
       return sql
     }
   }
 
   async function begin(options, fn) {
     !fn && (fn = options, options = '')
+    // GBrain (#6930): `{ first }` opts one transaction in to sending its first statement right behind BEGIN, before
+    // BEGIN's answer, on a pool that pipelines inside transactions (transaction_pipeline). Only that one statement, and
+    // only when `first(text)` accepts its text: if BEGIN fails it runs in autocommit, so the caller's test must accept
+    // nothing but a read or a transaction-local set_config (a no-op outside a transaction), never a write. Every
+    // other statement, the first one too when the test refuses it, waits for BEGIN's answer as before, and a failed
+    // BEGIN rejects them unsent. The transaction still settles only after `fn` does.
+    const first = typeof options === 'object' && options.first && sql.options.transaction_pipeline > sql.options.max_pipeline
+      ? options.first
+      : null
+    // GBrain (GBRA-156): `{ early }` sends every statement it accepts, in order, behind BEGIN before BEGIN's answer,
+    // on any pool that pipelines inside a transaction (a pipelining pool, or transaction_pipeline behind a pooler that
+    // does not). The first statement it refuses, and every later one, waits for the answer. If BEGIN fails the accepted
+    // statements run in autocommit, so `early` must accept only reads and transaction-local set_config, never a write.
+    const early = typeof options === 'object' && options.early
+      && (sql.options.transaction_pipeline > sql.options.max_pipeline || sql.options.max_pipeline > 0)
+      ? options.early
+      : null
+    const signal = typeof options === 'object' && options ? options.signal : null
+    if (signal && signal.aborted)
+      throw Errors.generic('57014', 'canceling statement due to user request')
+    typeof options === 'object' && (options = options.mode || '')
     let savepoints = 0
       , connection
       , prepare = null
+      , opening = null
+      , firstSeen = false
+      , held = false
+      , written
+      , entered = false
+      , onAbort
 
+    const begun = sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
+    if (signal) {
+      onAbort = () => {
+        if (!connection) {
+          begun.cancel().catch(() => {})
+        } else if (!entered && connection.reserved) {
+          connection.reserved.discard()
+        }
+      }
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
     try {
-      await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
-      return await Promise.race([
-        scope(connection, fn),
-        new Promise((_, reject) => connection.onclose = reject)
-      ])
+      if (!first && !early) {
+        await begun
+        entered = true
+        return await raceClose(scope(connection, fn))
+      }
+      await Promise.race([new Promise(resolve => written = resolve), begun])
+      opening = begun.then(() => { opening = null })
+      opening.catch(() => { /* each held statement rejects with BEGIN's error */ })
+      entered = true
+      const ran = raceClose(scope(connection, fn))
+      const [opened, result] = await Promise.allSettled([begun, ran])
+      if (opened.status === 'rejected')
+        throw opened.reason
+      if (result.status === 'rejected')
+        throw result.reason
+      return result.value
     } catch (error) {
       throw error
+    } finally {
+      signal && onAbort && signal.removeEventListener('abort', onAbort)
+    }
+
+    // GBrain (#7358): the close handler leaves the connection when the transaction settles; left in place, it kept the
+    // transaction's result reachable from the pooled connection until its next transaction.
+    async function raceClose(ran) {
+      const c = connection
+      let onclose
+      try {
+        return await Promise.race([ran, new Promise((_, reject) => c.onclose = onclose = reject)])
+      } finally {
+        c.onclose === onclose && (c.onclose = null)
+      }
     }
 
     async function scope(c, fn, name) {
@@ -377,6 +501,7 @@ function Postgres(a, b) {
       sql.savepoint = savepoint
       sql.prepare = x => prepare = x.replace(/[^a-z0-9$-_. ]/gi)
       sql.discard = reservation.discard
+      sql.cancelAndDiscard = reservation.cancelAndDiscard
       let uncaughtError
         , result
 
@@ -419,6 +544,22 @@ function Postgres(a, b) {
         q.catch(e => uncaughtError || (uncaughtError = e))
         if (!reservation || c.reserved !== reservation)
           return q.reject(Errors.generic('CONNECTION_CLOSED', 'Transaction connection is no longer owned'))
+        // GBrain (#6930, GBRA-156): while BEGIN is unanswered only accepted statements are sent (the first one for
+        // `first`; each one until one is refused for `early`); the rest wait, in order. A statement is accepted on its
+        // text (`$n` for each argument, as statementText builds it) only when every argument is a parameter value: a
+        // fragment (a query, a helper, an identifier) would carry SQL the test never saw.
+        if (opening) {
+          const strings = Array.isArray(q.strings) ? q.strings : [String(q.strings)]
+          const test = early || !firstSeen && first
+          const sent = !held && test
+            && q.args.every(x => !(x instanceof Query || x instanceof Builder || x instanceof Identifier || Array.isArray(x) && x.some(y => y instanceof Query)))
+            && test(strings.reduce((a, s, i) => a + '$' + i + s))
+          firstSeen = true
+          if (!sent) {
+            held = true
+            return opening.then(() => handler(q), q.reject)
+          }
+        }
         reservation.enqueue(q)
       }
     }
@@ -427,6 +568,7 @@ function Postgres(a, b) {
       connection = c
       move(c, reserved)
       own(c)
+      written && written()
     }
   }
 
@@ -455,13 +597,18 @@ function Postgres(a, b) {
     if (ending)
       return query.reject(Errors.connection('CONNECTION_ENDED', options, options))
 
+    if (query.cancelled)
+      return
+
+    // GBrain: the most recently idle connection takes the next statement, so a lightly used pool keeps one warm
+    // connection and the rest close through idle_timeout instead of each being touched in turn.
     if (open.length)
-      return go(open.shift(), query)
+      return go(open.pop(), query)
 
     if (closed.length)
       return connect(closed.shift(), query)
 
-    busy.length
+    busy.length && !(query.options && query.options.onexecute)
       ? go(busy.shift(), query)
       : queries.push(query)
   }
@@ -555,14 +702,25 @@ function Postgres(a, b) {
 
     let max = Math.ceil(queries.length / (connecting.length + 1))
       , ready = true
+      , executed = false
 
     while (ready && queries.length && max-- > 0) {
+      if (queries.peek().cancelled) {
+        queries.shift()
+        continue
+      }
+      if (executed && (queries.peek().reserve || queries.peek().options && queries.peek().options.onexecute))
+        break
       const query = queries.shift()
       if (query.reserve)
         return query.reserve(c)
 
+      executed = true
       ready = c.execute(query)
     }
+
+    if (!executed)
+      return move(c, open)
 
     ready
       ? move(c, busy)
@@ -616,6 +774,58 @@ function Postgres(a, b) {
   }
 }
 
+const clientSecurityOptions = new Set([
+  'ssl', 'sslmode', 'sslrootcert',
+  'ssl_min_protocol_version', 'sslminprotocolversion',
+  'channel_binding', 'allow_md5_auth'
+])
+const unsupportedSecurityOptions = [
+  'require_auth', 'sslcrl', 'ssl_max_protocol_version', 'sslmaxprotocolversion', 'sslcert', 'sslkey'
+]
+
+function parseSecurityOptions(o, query, env) {
+  const nonEmpty = v => v === '' ? undefined : v
+  for (const key of unsupportedSecurityOptions) {
+    if (nonEmpty(o[key]) != null || nonEmpty(query[key]) != null)
+      throw new Error('Unsupported Postgres security option: ' + key)
+  }
+
+  const urlMode = query.sslmode || query.ssl
+  let source = o.ssl != null && o.ssl !== '' ? 'option' : urlMode ? 'url' : env.PGSSLMODE || env.PGSSL ? 'env' : null
+  const ssl_explicit = source !== null
+  let ssl = source === 'option' ? o.ssl : source === 'url' ? urlMode : env.PGSSLMODE || env.PGSSL || undefined
+  if (!(source === 'env' && !env.PGSSLMODE) && (ssl === 'disable' || ssl === 'false'))
+    ssl = false
+
+  const sslrootcert = nonEmpty(o.sslrootcert) ?? nonEmpty(query.sslrootcert) ?? nonEmpty(env.PGSSLROOTCERT) ?? null
+  if (sslrootcert != null && typeof sslrootcert !== 'string')
+    throw new Error('sslrootcert must be a certificate file path or system')
+  if (sslrootcert) {
+    if (!source)
+      source = nonEmpty(o.sslrootcert) != null ? 'option' : nonEmpty(query.sslrootcert) != null ? 'url' : 'env'
+    if (sslrootcert === 'system') {
+      if (ssl === false || (typeof ssl === 'string' && ssl !== 'verify-full' && ssl !== 'true') || (ssl && typeof ssl === 'object' && ssl.rejectUnauthorized === false))
+        throw new Error('sslrootcert=system requires sslmode=verify-full')
+      ssl ??= 'verify-full'
+    } else if (ssl === undefined || ['require', 'allow', 'prefer'].includes(ssl)) {
+      ssl = 'verify-ca'
+    }
+  }
+
+  const minVersion = nonEmpty(o.ssl_min_protocol_version) ?? nonEmpty(o.sslminprotocolversion)
+    ?? nonEmpty(query.ssl_min_protocol_version) ?? nonEmpty(query.sslminprotocolversion) ?? nonEmpty(env.PGSSLMINPROTOCOLVERSION)
+  const ssl_min_protocol_version = minVersion ?? 'TLSv1.3'
+  if (!['TLSv1.2', 'TLSv1.3'].includes(ssl_min_protocol_version))
+    throw new Error('ssl_min_protocol_version must be TLSv1.2 or TLSv1.3')
+  const channel_binding = nonEmpty(o.channel_binding) ?? nonEmpty(query.channel_binding) ?? nonEmpty(env.PGCHANNELBINDING) ?? 'prefer'
+  if (!['prefer', 'require', 'disable'].includes(channel_binding))
+    throw new Error('channel_binding must be prefer, require, or disable')
+  const md5 = nonEmpty(o.allow_md5_auth) ?? nonEmpty(query.allow_md5_auth) ?? nonEmpty(env.GBRAIN_PG_ALLOW_MD5_AUTH) ?? false
+  if (![true, false, 'true', 'false', '1', '0'].includes(md5))
+    throw new Error('allow_md5_auth must be true, false, 1, or 0')
+  return { source, ssl_explicit, ssl, sslrootcert, ssl_min_protocol_version, channel_binding, allow_md5_auth: [true, 'true', '1'].includes(md5) }
+}
+
 function parseOptions(a, b) {
   if (a && a.shared)
     return a
@@ -629,19 +839,26 @@ function parseOptions(a, b) {
       , user = o.user || o.username || url.username || env.PGUSERNAME || env.PGUSER || osUsername()
 
   o.no_prepare && (o.prepare = false)
-  query.sslmode && (query.ssl = query.sslmode, delete query.sslmode)
   'timeout' in o && (console.log('The timeout option is deprecated, use idle_timeout instead'), o.idle_timeout = o.timeout) // eslint-disable-line
-  query.sslrootcert === 'system' && (query.ssl = 'verify-full')
+  const { ssl, sslrootcert, ssl_min_protocol_version, channel_binding, allow_md5_auth } = parseSecurityOptions(o, query, env)
+  let sslrootcert_pem = null
+  if ((ssl || typeof o.ssl_for_host === 'function') && sslrootcert && sslrootcert !== 'system') {
+    if (typeof fs.readFileSync !== 'function')
+      throw new Error('sslrootcert file path is not supported in this runtime')
+    sslrootcert_pem = fs.readFileSync(sslrootcert, 'utf8')
+    if (!sslrootcert_pem.includes('-----BEGIN CERTIFICATE-----'))
+      throw new Error('sslrootcert must contain a PEM certificate')
+  }
 
-  const ints = ['idle_timeout', 'connect_timeout', 'max_lifetime', 'max_pipeline', 'backoff', 'keep_alive', 'inflight_timeout', 'inflight_max', 'inflight_grace']
+  const ints = ['idle_timeout', 'connect_timeout', 'max_lifetime', 'max_pipeline', 'transaction_pipeline', 'backoff', 'keep_alive', 'inflight_timeout', 'inflight_max', 'inflight_grace']
   const defaults = {
     max             : globalThis.Cloudflare ? 3 : 10,
-    ssl             : false,
     sslnegotiation  : null,
     idle_timeout    : null,
     connect_timeout : 30,
     max_lifetime    : max_lifetime,
     max_pipeline    : 100,
+    transaction_pipeline: 0,
     inflight_timeout: null,
     inflight_max    : null,
     inflight_grace  : null,
@@ -660,6 +877,9 @@ function parseOptions(a, b) {
     path            : o.path || host.indexOf('/') > -1 && host + '/.s.PGSQL.' + port,
     database        : o.database || o.db || (url.pathname || '').slice(1) || env.PGDATABASE || user,
     user            : user,
+    ssl             : ssl ?? false,
+    ssl_for_host    : typeof o.ssl_for_host === 'function' ? o.ssl_for_host : null,
+    sslrootcert, sslrootcert_pem, ssl_min_protocol_version, channel_binding, allow_md5_auth,
     pass            : o.pass || o.password || url.password || env.PGPASSWORD || '',
     ...Object.entries(defaults).reduce(
       (acc, [k, d]) => {
@@ -676,7 +896,7 @@ function parseOptions(a, b) {
     connection      : {
       application_name: env.PGAPPNAME || 'postgres.js',
       ...o.connection,
-      ...Object.entries(query).reduce((acc, [k, v]) => (k in defaults || (acc[k] = v), acc), {})
+      ...Object.entries(query).reduce((acc, [k, v]) => (k in defaults || clientSecurityOptions.has(k) || (acc[k] = v), acc), {})
     },
     types           : o.types || {},
     target_session_attrs: tsa(o, url, env),
@@ -690,6 +910,7 @@ function parseOptions(a, b) {
     onrecovered     : o.onrecovered,
     onrecoveryfailed: o.onrecoveryfailed,
     shared_types    : o.shared_types === false ? null : o.shared_types instanceof Map ? o.shared_types : new Map(),
+    array_types     : o.array_types || null,
     onparameter     : o.onparameter,
     socket          : o.socket,
     transform       : parseTransform(o.transform || { undefined: undefined }),

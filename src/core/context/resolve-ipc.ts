@@ -37,6 +37,10 @@
  *     response, and an old serve answers `unknown_kind:sync_start` so the
  *     client degrades to the documented stop-the-serve refusal.
  *
+ *   sync_nudge (secret-gated, protocol:2, versioned) — GBRA-133 PR 2a: record a
+ *     wanted marker (sync trigger, a busy delegated sync) and nudge the serve's
+ *     commit notifier; acknowledged with the marker. Wire shapes in sync-ipc.ts.
+ *
  *   sweep_start / sweep_status (secret-gated, protocol:2) — #677:
  *     serve-delegated maintenance sweep, the same start+poll shape as the
  *     sync kinds (no abort — a sweep is a bounded run). Wire shapes in
@@ -64,9 +68,12 @@ import type { EntityCandidate } from './entity-salience.ts';
 import type { WindowTurn } from './entity-salience.ts';
 import type { PointerBlock } from './retrieval-reflex.ts';
 import type { TurnContextResult } from './turn-context.ts';
+import type { PolicyHookRequest, PolicyHookResponse } from './policy-hook-ipc.ts';
 import type {
   SyncAbortRequest,
   SyncAbortResponse,
+  SyncNudgeRequest,
+  SyncNudgeResponse,
   SyncStartRequest,
   SyncStartResponse,
   SyncStatusRequest,
@@ -88,6 +95,13 @@ export const TURN_CONTEXT_CLIENT_TIMEOUT_MS = 600;
 /** Server-side self-budget for turn_context assembly (< client timeout). */
 export const TURN_CONTEXT_SERVER_BUDGET_MS = 400;
 /**
+ * Remote Postgres turn_context budgets (#11278): after >20s idle_timeout the
+ * pool closes idle sockets, so the next hook pays cold DNS + TCP/TLS + pooler
+ * auth plus remote query RTT. Kept safely under the 3s UserPromptSubmit cap.
+ */
+export const REMOTE_TURN_CONTEXT_SERVER_BUDGET_MS = 1200;
+export const REMOTE_TURN_CONTEXT_CLIENT_TIMEOUT_MS = 1500;
+/**
  * v0.45.7 ambient recall — context_pack budgets. Packs build entity CARDS
  * (heavier than turn_context's three arms), and their consumer is the
  * session-start hook (1.5s self-deadline, 5s harness timeout), so they get a
@@ -99,6 +113,9 @@ export const CONTEXT_PACK_CLIENT_TIMEOUT_MS = 1000;
 /** Assembler deadline. Backstop = +200; client 1000 leaves a real transport
  * margin (adversarial review: 800+200 == client timeout was zero margin). */
 export const CONTEXT_PACK_SERVER_BUDGET_MS = 600;
+/** Remote Postgres context_pack budgets (#11278), under the 5s SessionStart cap. */
+export const REMOTE_CONTEXT_PACK_SERVER_BUDGET_MS = 1800;
+export const REMOTE_CONTEXT_PACK_CLIENT_TIMEOUT_MS = 2400;
 /**
  * Delegated-sync kinds are O(1) in-memory registrations/reads — no assembly
  * work, so no server-side budget race. start is a touch wider: its handler
@@ -114,6 +131,8 @@ export const SYNC_ABORT_CLIENT_TIMEOUT_MS = 1000;
  */
 export const SWEEP_START_CLIENT_TIMEOUT_MS = 1500;
 export const SWEEP_STATUS_CLIENT_TIMEOUT_MS = 1000;
+/** The policy hook's socket budget; the hook's own deadline (policy/hook.ts HOOK_DEADLINE_MS) bounds the whole call. */
+export const POLICY_HOOK_CLIENT_TIMEOUT_MS = 2000;
 const MAX_MSG_BYTES = 256 * 1024;
 
 /** Marker the client returns when no server is reachable (vs. a real null result). */
@@ -225,6 +244,8 @@ export interface ContextPackRequest {
    * the OpenClaw assemble lane. An older serve ignores it and assembles.
    */
   coreOnly?: boolean;
+  /** Three-features PR 1 (coreOnly companion): the lane still owes this session the at_risk block; an older serve ignores it. */
+  atRisk?: boolean;
   /**
    * #5575 ENG-11 (additive, coreOnly companion): the trust cache identity of
    * the client's memoized core block. When the serve's current identity
@@ -232,6 +253,20 @@ export interface ContextPackRequest {
    * serve ignores it and returns the full block without an identity.
    */
   coreIdentity?: string;
+  /**
+   * Onboarding PR 2 (additive): the named SessionStart sections this client composes and acknowledges itself
+   * (session-start-sections.ts). With it the serve returns them in `block.sections` instead of folding nightly
+   * learning into the text, and may add the first-session section. An older serve ignores it; a client without it
+   * (an older hook) never gets the first-session section, because it could not acknowledge one.
+   */
+  sections?: string[];
+  /** Onboarding PR 2 (additive): the harness whose hook asks (claude-code, codex), for the import the section names. */
+  harness?: string;
+  /**
+   * Onboarding PR 2 (additive, bankOnly companion): the emission receipt for a section the hook's final payload
+   * still held after trimming and wrote. An older serve ignores it.
+   */
+  sectionAck?: { section: string; receipt: string };
 }
 
 export type IpcRequest =
@@ -241,8 +276,10 @@ export type IpcRequest =
   | SyncStartRequest
   | SyncStatusRequest
   | SyncAbortRequest
+  | SyncNudgeRequest
   | SweepStartRequest
-  | SweepStatusRequest;
+  | SweepStatusRequest
+  | PolicyHookRequest;
 
 export interface ResolveResponse {
   ok: boolean;
@@ -270,13 +307,19 @@ export interface ContextPackResponse {
 
 export type ResolveHandler = (req: ResolveRequest) => Promise<PointerBlock | null>;
 export type TurnContextHandler = (req: TurnContextRequest) => Promise<TurnContextResult | null>;
-export type ContextPackHandler = (req: ContextPackRequest) => Promise<TurnContextResult | null>;
+/**
+ * `progress.assembled` is set by a handler once its pack is assembled; the transport's backstop returns that pack
+ * (marked `server_budget`) instead of nothing when the handler's later work (core, session state, brief) runs past it.
+ */
+export type ContextPackHandler = (req: ContextPackRequest, progress?: { assembled?: TurnContextResult | null; timedOut?: boolean }) => Promise<TurnContextResult | null>;
 
 export type SyncStartIpcHandler = (req: SyncStartRequest) => SyncStartResponse | Promise<SyncStartResponse>;
 export type SyncStatusIpcHandler = (req: SyncStatusRequest) => SyncStatusResponse | Promise<SyncStatusResponse>;
 export type SyncAbortIpcHandler = (req: SyncAbortRequest) => SyncAbortResponse | Promise<SyncAbortResponse>;
+export type SyncNudgeIpcHandler = (req: SyncNudgeRequest) => SyncNudgeResponse | Promise<SyncNudgeResponse>;
 export type SweepStartIpcHandler = (req: SweepStartRequest) => SweepStartResponse | Promise<SweepStartResponse>;
 export type SweepStatusIpcHandler = (req: SweepStatusRequest) => SweepStatusResponse | Promise<SweepStatusResponse>;
+export type PolicyHookIpcHandler = (req: PolicyHookRequest) => PolicyHookResponse | Promise<PolicyHookResponse>;
 
 /** Handler MAP replacing the single closure [ENG-3]. */
 export interface IpcHandlers {
@@ -286,8 +329,11 @@ export interface IpcHandlers {
   sync_start?: SyncStartIpcHandler;
   sync_status?: SyncStatusIpcHandler;
   sync_abort?: SyncAbortIpcHandler;
+  sync_nudge?: SyncNudgeIpcHandler;
   sweep_start?: SweepStartIpcHandler;
   sweep_status?: SweepStatusIpcHandler;
+  /** GST-4183 3c-B: the harness policy hook's authoritative answer (policy/hook-serve.ts). */
+  policy_hook?: PolicyHookIpcHandler;
 }
 
 export interface IpcServerOpts {
@@ -310,6 +356,12 @@ export interface IpcServerOpts {
    */
   onTurnContextDelivered?: (result: TurnContextResult, req: TurnContextRequest) => void;
   /**
+   * context_pack sibling of onTurnContextDelivered (wave 5 D5): fired ONLY
+   * after an ok context_pack response with a non-empty block was written —
+   * the SessionStart brief's delivery seam (telemetry + repeat ledger).
+   */
+  onContextPackDelivered?: (result: TurnContextResult, req: ContextPackRequest) => void;
+  /**
    * The server's registered source [CX2-10]. turn_context requests naming a
    * DIFFERENT sourceId are rejected with 'source_mismatch'; the handler always
    * assembles against the bound source regardless.
@@ -321,6 +373,10 @@ export interface IpcServerOpts {
    * turn_context request is rejected 'unauthorized' (fail closed).
    */
   secret?: string;
+  /** Optional server-side turn_context budget override (defaults to TURN_CONTEXT_SERVER_BUDGET_MS). */
+  turnContextBudgetMs?: number;
+  /** Optional server-side context_pack budget override (defaults to CONTEXT_PACK_SERVER_BUDGET_MS). */
+  contextPackBudgetMs?: number;
 }
 
 /** Canonical socket path for a PGLite data dir. */
@@ -346,7 +402,8 @@ function hash12(value: string): string {
 
 /** Minimal config slice the engine-uniform path resolvers key on (loadConfig's shape). */
 export interface IpcPathConfig {
-  engine?: 'postgres' | 'pglite';
+  /** `rust` keys like PGLite: one store directory, sockets inside it (rust-engine/owner-ipc/). */
+  engine?: 'postgres' | 'pglite' | 'rust';
   database_path?: string;
   database_url?: string;
 }
@@ -372,12 +429,102 @@ export interface IpcPathConfig {
  * defers instead of unlinking it, #4896). The persistence socket ignores
  * `sourceId`: it routes to the single resident owner, so it stays
  * brain-keyed. Bound-source rejection [CX2-10] still applies per request.
+ *
+ * #7612: `read` is the socket a lean serve (a read-only stdio serve on
+ * Postgres, which registers no delegated sync, nudge or sweep kind) binds
+ * instead of the two above, keyed like the source socket. It answers only
+ * resolve, turn_context and context_pack, so it never takes the
+ * delegation-capable sockets from a read-write serve. PGLite has none (a
+ * PGLite serve is never lean).
  */
-export function resolveSocketPathForConfig(cfg: IpcPathConfig | null | undefined, kind: 'resolve' | 'persistence' = 'resolve', sourceId?: string): string | null {
+function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  if (!h || h.startsWith('/') || h === 'localhost') return true;
+  if (net.isIP(h) === 4) return h.startsWith('127.');
+  if (net.isIP(h) === 6) {
+    if (h === '::1' || /^(0{1,4}:){7}0{0,3}1$/.test(h)) return true;
+    const mapped = h.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    return !!mapped && mapped[1].startsWith('127.');
+  }
+  return false;
+}
+
+function stripHostPort(entry: string): string {
+  const e = entry.trim();
+  if (e.startsWith('[')) return e.slice(1, e.indexOf(']') > 0 ? e.indexOf(']') : undefined);
+  return (e.match(/:/g) ?? []).length === 1 ? e.slice(0, e.indexOf(':')) : e;
+}
+
+const processEnv = (): Record<string, string | undefined> => process.env;
+
+/**
+ * True when a Postgres URL dials any non-loopback host, matching postgres.js
+ * dial-host precedence (authority host list, else PGHOST, else localhost).
+ * Engine-free so hooks never pull in postgres or engine modules.
+ */
+export function isRemotePostgresUrl(
+  url: string | null | undefined,
+  env: Record<string, string | undefined> = processEnv(),
+): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  const afterScheme = trimmed.indexOf('://') >= 0 ? trimmed.slice(trimmed.indexOf('://') + 3) : '';
+  const authority = afterScheme.split(/[?/#]/)[0] ?? '';
+  let urlHost = '';
+  try { urlHost = decodeURIComponent(authority.slice(authority.lastIndexOf('@') + 1)); } catch { urlHost = authority.slice(authority.lastIndexOf('@') + 1); }
+  const raw = urlHost || env.PGHOST || 'localhost';
+  if (raw.startsWith('/')) return false;
+  const hosts = raw.split(',').map(stripHostPort).filter(Boolean);
+  return hosts.length > 0 && hosts.some((h) => !isLoopbackHost(h));
+}
+
+/** True when a brain config targets a non-loopback Postgres server. */
+export function isRemotePostgresConfig(
+  cfg: IpcPathConfig | null | undefined,
+  env: Record<string, string | undefined> = processEnv(),
+): boolean {
+  if (!cfg?.engine) return false;
+  switch (cfg.engine) {
+    case 'postgres': return isRemotePostgresUrl(cfg.database_url, env);
+    case 'pglite':
+    case 'rust': return false;
+    default: { const unreachable: never = cfg.engine; return unreachable; }
+  }
+}
+
+/** Remote-Postgres-aware client timeouts and hook deadlines (#11278). */
+export function hookBudgetsForConfig(
+  cfg: IpcPathConfig | null | undefined,
+  local: { sessionStartMs: number; userPromptMs: number },
+  env: Record<string, string | undefined> = processEnv(),
+): {
+  sessionStartMs: number;
+  userPromptMs: number;
+  turnContextClientMs: number;
+  contextPackClientMs: number;
+} {
+  if (!isRemotePostgresConfig(cfg, env)) {
+    return {
+      sessionStartMs: local.sessionStartMs,
+      userPromptMs: local.userPromptMs,
+      turnContextClientMs: TURN_CONTEXT_CLIENT_TIMEOUT_MS,
+      contextPackClientMs: CONTEXT_PACK_CLIENT_TIMEOUT_MS,
+    };
+  }
+  return {
+    sessionStartMs: Math.max(local.sessionStartMs, 3000),
+    userPromptMs: Math.max(local.userPromptMs, 1800),
+    turnContextClientMs: REMOTE_TURN_CONTEXT_CLIENT_TIMEOUT_MS,
+    contextPackClientMs: REMOTE_CONTEXT_PACK_CLIENT_TIMEOUT_MS,
+  };
+}
+
+export function resolveSocketPathForConfig(cfg: IpcPathConfig | null | undefined, kind: 'resolve' | 'persistence' | 'read' = 'resolve', sourceId?: string): string | null {
   if (!cfg) return null;
-  if (cfg.engine === 'pglite' && cfg.database_path) return localIpcSocketPath(join(cfg.database_path, `.gbrain-${kind}.sock`));
+  if ((cfg.engine === 'pglite' || cfg.engine === 'rust') && cfg.database_path) return kind === 'read' ? null : localIpcSocketPath(join(cfg.database_path, `.gbrain-${kind}.sock`));
   if (cfg.engine === 'postgres' && cfg.database_url) {
-    const sourceKey = kind === 'resolve' && sourceId ? `-${hash12(sourceId)}` : '';
+    const sourceKey = kind !== 'persistence' && sourceId ? `-${hash12(sourceId)}` : '';
     return localIpcSocketPath(join(ipcRunDir(), `${kind}-${hash12(cfg.database_url)}${sourceKey}.sock`));
   }
   return null;
@@ -385,15 +532,20 @@ export function resolveSocketPathForConfig(cfg: IpcPathConfig | null | undefined
 
 /**
  * The resolve socket a hook calls (#5042): its own source's socket
- * (`GBRAIN_SOURCE`, else `default`) when a serve listens there, else the
- * legacy URL-only socket (an older serve, or a serve bound to a source the
- * hook does not name). PGLite has a single path (one serve per data dir).
+ * (`GBRAIN_SOURCE`, else `default`) when a serve listens there, then a lean
+ * serve's read socket for that source (#7612), else the legacy URL-only
+ * socket (an older serve, or a serve bound to a source the hook does not
+ * name). A delegation client (`delegation: true`) skips the read socket: a
+ * lean serve registers no delegated kind. PGLite has a single path (one
+ * serve per data dir).
  */
-export async function hookResolveSocketForConfig(cfg: IpcPathConfig | null | undefined, sourceId: string | undefined): Promise<string | null> {
+export async function hookResolveSocketForConfig(cfg: IpcPathConfig | null | undefined, sourceId: string | undefined, opts: { delegation?: boolean } = {}): Promise<string | null> {
   const legacy = resolveSocketPathForConfig(cfg);
   const keyed = resolveSocketPathForConfig(cfg, 'resolve', sourceId || 'default');
   if (!legacy || !keyed || keyed === legacy) return legacy;
-  return (await socketHasLiveListener(keyed)) ? keyed : legacy;
+  if (await socketHasLiveListener(keyed)) return keyed;
+  const read = opts.delegation ? null : resolveSocketPathForConfig(cfg, 'read', sourceId || 'default');
+  return read && (await socketHasLiveListener(read)) ? read : legacy;
 }
 
 /**
@@ -500,8 +652,9 @@ function secretMatches(candidate: unknown, expected: string): boolean {
 export async function resolveViaIpc(
   socketPath: string,
   req: ResolveRequest,
+  opts: { timeoutMs?: number } = {},
 ): Promise<PointerBlock | null | typeof IPC_UNAVAILABLE> {
-  const resp = await roundTrip(socketPath, JSON.stringify(req), CLIENT_TIMEOUT_MS);
+  const resp = await roundTrip(socketPath, JSON.stringify(req), opts.timeoutMs ?? CLIENT_TIMEOUT_MS);
   if (resp === IPC_UNAVAILABLE) return IPC_UNAVAILABLE;
   if (resp && (resp as ResolveResponse).ok) return (resp as ResolveResponse).block ?? null;
   return IPC_UNAVAILABLE;
@@ -625,6 +778,8 @@ export type SyncAbortClientRequest = Omit<SyncAbortRequest, 'kind' | 'protocol'>
 export type SyncStartIpcResult = SyncStartResponse | TurnContextStaleServe | typeof IPC_UNAVAILABLE;
 export type SyncStatusIpcResult = SyncStatusResponse | TurnContextStaleServe | typeof IPC_UNAVAILABLE;
 export type SyncAbortIpcResult = SyncAbortResponse | TurnContextStaleServe | typeof IPC_UNAVAILABLE;
+export type SyncNudgeClientRequest = Omit<SyncNudgeRequest, 'kind' | 'protocol'>;
+export type SyncNudgeIpcResult = SyncNudgeResponse | TurnContextStaleServe | typeof IPC_UNAVAILABLE;
 
 /**
  * Delegated-sync clients: same fail-soft ladder as requestTurnContext —
@@ -661,6 +816,16 @@ export async function requestSyncAbort(
   return syncRoundTrip<SyncAbortResponse>(socketPath, line, opts.timeoutMs ?? SYNC_ABORT_CLIENT_TIMEOUT_MS);
 }
 
+/** GBRA-133 PR 2a: record a wanted marker through the serve (same fail-soft ladder; an older serve reads stale_serve). */
+export async function requestSyncNudge(
+  socketPath: string,
+  req: SyncNudgeClientRequest,
+  opts: { timeoutMs?: number } = {},
+): Promise<SyncNudgeIpcResult> {
+  const line = JSON.stringify({ kind: 'sync_nudge', protocol: 2, ...req } satisfies SyncNudgeRequest);
+  return syncRoundTrip<SyncNudgeResponse>(socketPath, line, opts.timeoutMs ?? SYNC_START_CLIENT_TIMEOUT_MS);
+}
+
 // ── Delegated-sweep clients (#677) — same fail-soft ladder as sync ─────────
 
 export type SweepStartClientRequest = Omit<SweepStartRequest, 'kind' | 'protocol'>;
@@ -685,6 +850,18 @@ export async function requestSweepStatus(
 ): Promise<SweepStatusIpcResult> {
   const line = JSON.stringify({ kind: 'sweep_status', protocol: 2, ...req } satisfies SweepStatusRequest);
   return syncRoundTrip<SweepStatusResponse>(socketPath, line, opts.timeoutMs ?? SWEEP_STATUS_CLIENT_TIMEOUT_MS);
+}
+
+export type PolicyHookIpcResult = PolicyHookResponse | TurnContextStaleServe | typeof IPC_UNAVAILABLE;
+
+/** GST-4183 3c-B: ask the serve for the policy hook's answer. Never throws; trouble is IPC_UNAVAILABLE or stale_serve. */
+export async function requestPolicyHook(
+  socketPath: string,
+  req: Omit<PolicyHookRequest, 'kind' | 'protocol'>,
+  opts: { timeoutMs?: number } = {},
+): Promise<PolicyHookIpcResult> {
+  const line = JSON.stringify({ kind: 'policy_hook', protocol: 2, ...req } satisfies PolicyHookRequest);
+  return syncRoundTrip<PolicyHookResponse>(socketPath, line, opts.timeoutMs ?? POLICY_HOOK_CLIENT_TIMEOUT_MS);
 }
 
 async function syncRoundTrip<Resp extends { ok: boolean; protocol: 2 }>(
@@ -833,6 +1010,7 @@ export async function startResolveIpcServer(
         let resp: string;
         let delivered: { block: PointerBlock; req: ResolveRequest } | null = null;
         let deliveredTurnContext: { result: TurnContextResult; req: TurnContextRequest } | null = null;
+        let deliveredPack: { result: TurnContextResult; req: ContextPackRequest } | null = null;
         try {
           const parsed = JSON.parse(line) as IpcRequest;
           const kind = (parsed as { kind?: unknown }).kind ?? 'resolve';
@@ -861,9 +1039,10 @@ export async function startResolveIpcServer(
               deliveredTurnContext = { result: tcResp.block, req };
             }
           } else if (kind === 'context_pack') {
-            resp = JSON.stringify(
-              await handleContextPack(parsed as ContextPackRequest, handlers, opts),
-            );
+            const req = parsed as ContextPackRequest;
+            const cpResp = await handleContextPack(req, handlers, opts);
+            resp = JSON.stringify(cpResp);
+            if (cpResp.ok && cpResp.block && cpResp.block.text) deliveredPack = { result: cpResp.block, req };
           } else if (kind === 'sync_start') {
             resp = JSON.stringify(
               await handleSyncKind(parsed as SyncStartRequest, handlers.sync_start, opts),
@@ -876,6 +1055,10 @@ export async function startResolveIpcServer(
             resp = JSON.stringify(
               await handleSyncKind(parsed as SyncAbortRequest, handlers.sync_abort, opts),
             );
+          } else if (kind === 'sync_nudge') {
+            resp = JSON.stringify(
+              await handleSyncKind(parsed as SyncNudgeRequest, handlers.sync_nudge, opts),
+            );
           } else if (kind === 'sweep_start') {
             resp = JSON.stringify(
               await handleSyncKind(parsed as SweepStartRequest, handlers.sweep_start, opts),
@@ -883,6 +1066,10 @@ export async function startResolveIpcServer(
           } else if (kind === 'sweep_status') {
             resp = JSON.stringify(
               await handleSyncKind(parsed as SweepStatusRequest, handlers.sweep_status, opts),
+            );
+          } else if (kind === 'policy_hook') {
+            resp = JSON.stringify(
+              await handleSyncKind(parsed as PolicyHookRequest, handlers.policy_hook, opts),
             );
           } else {
             resp = JSON.stringify({ ok: false, error: `unknown_kind:${String(kind)}` });
@@ -900,6 +1087,9 @@ export async function startResolveIpcServer(
           if (deliveredTurnContext && opts.onTurnContextDelivered) {
             try { opts.onTurnContextDelivered(deliveredTurnContext.result, deliveredTurnContext.req); } catch { /* telemetry only */ }
           }
+          if (deliveredPack && opts.onContextPackDelivered) {
+            try { opts.onContextPackDelivered(deliveredPack.result, deliveredPack.req); } catch { /* telemetry only */ }
+          }
         } catch { /* client gone — do NOT log undelivered pointers */ }
         conn.end();
       });
@@ -908,7 +1098,7 @@ export async function startResolveIpcServer(
     let listened = false;
     server.once('close', () => { void binding.release(); });
     server.on('error', (e: NodeJS.ErrnoException) => {
-      if (process.env.GBRAIN_DEBUG === '1') {
+      if (processEnv().GBRAIN_DEBUG === '1') {
         process.stderr.write(`[resolve-ipc] listen failed (${e.code ?? 'unknown'}) at ${socketPath}\n`);
       }
       if (server.listening) server.close();
@@ -946,10 +1136,12 @@ async function handleTurnContext(
   if (req.sourceId && opts.boundSourceId && req.sourceId !== opts.boundSourceId) {
     return { ok: false, protocol: 2, error: 'source_mismatch' };
   }
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
   try {
+    const serverBudgetMs = opts.turnContextBudgetMs ?? TURN_CONTEXT_SERVER_BUDGET_MS;
     const budget = new Promise<'__budget__'>((r) => {
-      const t = setTimeout(() => r('__budget__'), TURN_CONTEXT_SERVER_BUDGET_MS);
-      t.unref?.();
+      budgetTimer = setTimeout(() => r('__budget__'), serverBudgetMs);
+      budgetTimer.unref?.();
     });
     const result = await Promise.race([handlers.turn_context(req), budget]);
     if (result === '__budget__') {
@@ -963,6 +1155,8 @@ async function handleTurnContext(
     };
   } catch (e) {
     return { ok: false, protocol: 2, error: (e as Error).message };
+  } finally {
+    if (budgetTimer) clearTimeout(budgetTimer);
   }
 }
 
@@ -990,14 +1184,18 @@ async function handleContextPack(
   if (req.sourceId && opts.boundSourceId && req.sourceId !== opts.boundSourceId) {
     return { ok: false, protocol: 2, error: 'source_mismatch' };
   }
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
   try {
+    const serverBudgetMs = opts.contextPackBudgetMs ?? CONTEXT_PACK_SERVER_BUDGET_MS;
     const budget = new Promise<'__budget__'>((r) => {
-      const t = setTimeout(() => r('__budget__'), CONTEXT_PACK_SERVER_BUDGET_MS + 200);
-      t.unref?.();
+      budgetTimer = setTimeout(() => r('__budget__'), serverBudgetMs + 200);
+      budgetTimer.unref?.();
     });
-    const result = await Promise.race([handlers.context_pack(req), budget]);
+    const progress: { assembled?: TurnContextResult | null; timedOut?: boolean } = {};
+    const result = await Promise.race([handlers.context_pack(req, progress), budget]);
     if (result === '__budget__') {
-      return { ok: true, protocol: 2, block: null, degradedReason: 'server_budget' };
+      progress.timedOut = true;
+      return { ok: true, protocol: 2, block: progress.assembled ?? null, degradedReason: 'server_budget' };
     }
     return {
       ok: true,
@@ -1007,6 +1205,8 @@ async function handleContextPack(
     };
   } catch (e) {
     return { ok: false, protocol: 2, error: (e as Error).message };
+  } finally {
+    if (budgetTimer) clearTimeout(budgetTimer);
   }
 }
 

@@ -56,9 +56,9 @@ import { OperationError } from './ops/contract.ts';
 import {
   existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'fs';
-import { dirname, join, resolve } from 'path';
+import { dirname, isAbsolute, join, resolve } from 'path';
 import { createHash, randomBytes } from 'crypto';
-import { execFileSync } from './spawn.ts';
+import { execFileSync, spawn } from './spawn.ts';
 import { GIT_ENV, GIT_ENV_AUTH, GIT_SSRF_SUBCOMMAND_FLAGS, detectDefaultBranch, divergenceSafePull, type PullStrategy } from './git-remote.ts';
 import { loadConfigFileOnly } from './config.ts';
 import { ensureGbrainHome } from './gbrain-home.ts';
@@ -75,8 +75,12 @@ import {
   SCAN_ALLOW_FILENAME, SCAN_MAX_FILE_BYTES,
   type SecretFinding,
 } from './secret-scan.ts';
+import { scanTextStream } from './secret-scan-stream.ts';
+import { withoutRuleAllowed, type AllowlistProblem } from './secret-scan-allowlist.ts';
 import { shellQuote } from './mcp-registration.ts';
 import { gitChildEnv } from './git-env.ts';
+import { recordCommit, recordIntent } from './git/commit-ledger.ts';
+import { scanAllowProblems, stagedScanPublishRefusal } from './git/range-secret-scan.ts';
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -86,6 +90,7 @@ export type WorkspacePushStatus =
   | 'blocked_tracked_deny'  // a TRACKED file matches the deny globs [G6]
   | 'blocked_secrets'       // unallowlisted secret-scan findings [D6]
   | 'blocked_unscannable'   // a staged blob could not be scanned — fail CLOSED
+  | 'blocked_history'       // the range scan of the commits it would push refused (publish_secret_found / publish_scan_unreadable)
   | 'refused_visibility'    // remote not verifiably private [G8]
   | 'pull_conflict'         // divergenceSafePull aborted a conflicted rebase
   | 'push_failed'           // push rejected / origin unreachable
@@ -109,6 +114,12 @@ export interface WorkspacePushResult {
   findings?: PushSecretFinding[];
   /** Staged paths the secret scan could not read (fail-closed block reason). */
   unscannable?: string[];
+  /** blocked_secrets: `.gbrain-scan-allow` lines that allow nothing (a malformed rule entry, an unknown rule name). */
+  allowlistProblems?: AllowlistProblem[];
+  /** blocked_history: the refusal's code, what to do (a longer `--scan-timeout` after a timeout) and its findings JSON (never a value). */
+  code?: string;
+  suggestion?: string;
+  detail?: string;
 }
 
 /** Troubleshooting section for push refusals (DX-8 in docs/guides/write-refusals.md). */
@@ -156,6 +167,8 @@ export interface WorkspacePushOpts {
   allowUnverifiedRemote?: boolean;
   commitMessage?: string;
   logger?: (line: string) => void;
+  /** The range secret scan's time budget (`--scan-timeout`; default 300 s). */
+  scanTimeoutMs?: number;
   /**
    * TEST SEAM: hold the lock for N ms after acquisition, before any git work.
    * Lets a concurrency test make "N callers, 1 winner" deterministic.
@@ -172,8 +185,19 @@ export const PUSH_DENY_GLOBS: readonly string[] = [
   '*.pglite', '.env*', '*.pem', '*.key', '.gbrain/**', ...OWNERSHIP_MARKER_GLOBS, '.gbrain-bootstrap.lock/**',
 ];
 
-/** Files larger than this are neither scanned nor considered text candidates. */
+/**
+ * Staged blobs up to this size are read whole and scanned in memory; larger
+ * ones are streamed through the windowed scan (secret-scan-stream.ts) up to
+ * PUSH_STREAM_SCAN_MAX_BYTES.
+ */
 export const PUSH_MAX_SCAN_BYTES = SCAN_MAX_FILE_BYTES;
+
+/**
+ * Hard ceiling of the streamed pre-push scan: a staged blob over it blocks the
+ * push as unscannable. Above the largest canonical file (a 256 MiB page plus
+ * its frontmatter).
+ */
+export const PUSH_STREAM_SCAN_MAX_BYTES = 512 * 1024 ** 2;
 
 // ── Cross-platform push lock [CX2-6, G14/A5] ────────────────────────────────
 
@@ -304,6 +328,13 @@ function git(
   }).toString();
 }
 
+/** PR B: the workspace push commit, with its commit-ledger intent and commit lines (src/core/git/commit-ledger.ts). */
+function commitRecorded(root: string, message: string): void {
+  recordIntent(root, { writer: 'workspace_push', head_before: tryGit(root, ['rev-parse', '--verify', '--quiet', 'HEAD']), message });
+  git(root, ['commit', '-m', message], { timeoutMs: 60_000 });
+  recordCommit(root, { sha: tryGit(root, ['rev-parse', 'HEAD']) ?? '', writer: 'workspace_push' });
+}
+
 function tryGit(root: string, args: string[], opts: { timeoutMs?: number; auth?: boolean } = {}): string | null {
   try {
     return git(root, args, opts).trim();
@@ -345,6 +376,117 @@ export function resolveWorkspaceRoot(dir: string): string | null {
 function listZ(root: string, args: string[]): string[] {
   const out = git(root, [...args, '-z']);
   return out.split('\0').filter((s) => s.length > 0);
+}
+
+/**
+ * Index blob id and size of each of `paths` (stage 0 entries only), from one
+ * `ls-files -s` and one `cat-file --batch-check`. Empty on any git error: a
+ * path missing here takes the whole-blob read, which fails closed.
+ */
+function stagedBlobSizes(root: string, paths: readonly string[]): Map<string, { oid: string; size: number }> {
+  const out = new Map<string, { oid: string; size: number }>();
+  try {
+    const wanted = new Set(paths);
+    const entries = listZ(root, ['ls-files', '-s']).flatMap((rec) => {
+      const m = /^(\d{6}) ([0-9a-f]+) 0\t(.*)$/s.exec(rec);
+      return m && m[1] !== '160000' && wanted.has(m[3]!) ? [{ oid: m[2]!, path: m[3]! }] : [];
+    });
+    if (entries.length === 0) return out;
+    const batch = execFileSync('git', ['-C', root, 'cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'], {
+      input: entries.map((e) => e.oid).join('\n') + '\n',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 60_000,
+      maxBuffer: 64 * 1024 * 1024,
+      env: gitChildEnv({ ...GIT_ENV }),
+    }).toString();
+    const sizes = new Map<string, number>();
+    for (const line of batch.split('\n')) {
+      const [oid, type, size] = line.split(' ');
+      if (type === 'blob') sizes.set(oid!, Number(size));
+    }
+    for (const e of entries) {
+      const size = sizes.get(e.oid);
+      if (size !== undefined) out.set(e.path, { oid: e.oid, size });
+    }
+  } catch {
+    out.clear();
+  }
+  return out;
+}
+
+/**
+ * Stream one staged blob (`git cat-file blob <oid>`) through the windowed
+ * scan, never holding it whole. Throws when git fails, exceeds 10 minutes, or
+ * delivers a byte count other than the index recorded.
+ */
+async function scanStagedBlobStreamed(root: string, blob: { oid: string; size: number }, allowlist: string[]): Promise<SecretFinding[]> {
+  const child = spawn('git', ['-C', root, 'cat-file', 'blob', blob.oid], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: gitChildEnv({ ...GIT_ENV }),
+  });
+  const exited = new Promise<number | null>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', resolve);
+  });
+  exited.catch(() => {});
+  let stderr = '';
+  child.stderr.on('data', (d: Buffer) => { stderr = (stderr + d.toString()).slice(0, 200); });
+  let bytes = 0;
+  async function* counted(): AsyncGenerator<Uint8Array> {
+    for await (const chunk of child.stdout) {
+      bytes += (chunk as Buffer).length;
+      yield chunk as Buffer;
+    }
+  }
+  const timer = setTimeout(() => child.kill('SIGKILL'), 600_000);
+  try {
+    const findings = await scanTextStream(counted(), { allowlist });
+    const code = await exited;
+    if (code !== 0) throw new Error(`git cat-file exited ${code}: ${stderr.trim()}`);
+    if (bytes !== blob.size) throw new Error(`read ${bytes} of ${blob.size} bytes`);
+    return findings;
+  } finally {
+    clearTimeout(timer);
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  }
+}
+
+/**
+ * Read and scan one staged, non-deleted blob: its findings, or the
+ * `unscannable` entry naming why it cannot be proven clean (fail closed).
+ * Up to PUSH_MAX_SCAN_BYTES (or when its size is unknown) the blob is read
+ * whole; above it, streamed by oid up to PUSH_STREAM_SCAN_MAX_BYTES.
+ */
+async function scanStagedBlob(
+  root: string, rel: string, staged: { oid: string; size: number } | undefined, allowlist: string[],
+): Promise<SecretFinding[] | string> {
+  if (staged && staged.size > PUSH_MAX_SCAN_BYTES) {
+    if (staged.size > PUSH_STREAM_SCAN_MAX_BYTES) return `${rel} (${staged.size}B exceeds the ${PUSH_STREAM_SCAN_MAX_BYTES}B scan ceiling)`;
+    try {
+      return await scanStagedBlobStreamed(root, staged, allowlist);
+    } catch (e) {
+      return `${rel} (unreadable: ${(e as Error).message.slice(0, 80)})`;
+    }
+  }
+  let blob: Buffer;
+  try {
+    blob = gitBuffer(root, ['cat-file', '-p', `:${rel}`]);
+  } catch (e) {
+    // NOT a deletion (the caller checked) — we cannot prove this file is clean.
+    // A blob we can't read (missing index entry, over maxBuffer, git error)
+    // must never sail through the only pre-push secret gate.
+    return `${rel} (unreadable: ${(e as Error).message.slice(0, 80)})`;
+  }
+  if (blob.length > PUSH_MAX_SCAN_BYTES) {
+    // Its size was not looked up, and it is too big to scan in-memory → block rather than exempt.
+    return `${rel} (${blob.length}B exceeds the ${PUSH_MAX_SCAN_BYTES}B scan cap)`;
+  }
+  // Binary (NUL-sniffed) files are scanned ANYWAY — a NUL byte doesn't mean
+  // the blob is secret-free (an ASCII key can sit inside a "binary" file).
+  // Buffer.toString('utf-8') keeps ASCII runs intact so the named patterns
+  // still fire; invalid byte sequences become U+FFFD and simply don't match.
+  const text = blob.toString('utf-8');
+  return scanText(text, { allowlist });
 }
 
 /**
@@ -442,20 +584,38 @@ export interface PushStatusEntry {
 
 const PUSH_STATUS_FILE_RE = /^push-status-[0-9a-f]{12}\.json$/;
 
-/** Tolerant reader over every push-status file (banner, SessionStart note,
- * and doctor all consume THIS — one parse, one schema owner). Per-root files
- * win; the legacy global file is consulted only when none exist, so a stale
- * pre-upgrade record can't shadow live per-root state. */
-export function readPushStatuses(): PushStatusEntry[] {
+/** One push-status file as a record, or null when it is missing, torn or not
+ * a JSON object (#7377: a whole-file primitive, array or null is unreadable,
+ * never an empty record that reads as a success). Never throws. */
+function parsePushStatusFile(file: string): PushStatusEntry | null {
+  try {
+    const s: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    return s !== null && typeof s === 'object' && !Array.isArray(s) ? { ...(s as Omit<PushStatusEntry, 'file'>), file } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** #7377: a recorded repoRoot is gone only when stat answers ENOENT or
+ * ENOTDIR. A denied traversal (EACCES, EPERM), an I/O error or a value that
+ * is not an absolute path is unreadable, never proof the workspace is gone. */
+function pushStatusRootState(root: unknown): 'present' | 'gone' | 'unreadable' {
+  if (root === undefined) return 'present';
+  if (typeof root !== 'string' || !isAbsolute(root)) return 'unreadable';
+  try {
+    statSync(root);
+    return 'present';
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'gone' : 'unreadable';
+  }
+}
+
+/** Every authoritative push-status file, classified: a live record, the
+ * record of a workspace that no longer exists, or unreadable. Per-root files
+ * win; the legacy global file is consulted only when none exist. */
+function classifyPushStatusFiles(): Array<PushStatusEntry | 'gone' | 'unreadable'> {
   const dir = join(ensureGbrainHome(), 'bootstrap');
-  const parse = (file: string): PushStatusEntry | null => {
-    try {
-      const s = JSON.parse(readFileSync(file, 'utf8')) as Omit<PushStatusEntry, 'file'>;
-      return { ...s, file };
-    } catch {
-      return null; // torn/corrupt/missing → skip, never throw
-    }
-  };
   let names: string[] = [];
   try {
     names = readdirSync(dir).filter((n) => PUSH_STATUS_FILE_RE.test(n));
@@ -463,22 +623,42 @@ export function readPushStatuses(): PushStatusEntry[] {
     return [];
   }
   // The legacy file is consulted only when NO per-root FILES exist on disk —
-  // if per-root files exist but are all corrupt, an empty result is the honest
-  // answer (doctor pairs it with pushStatusFilesExist for the loud warn); a
-  // stale pre-upgrade record must never shadow live-but-unreadable state.
+  // a stale pre-upgrade record must never shadow live-but-unreadable state.
   if (names.length === 0) {
-    const legacy = parse(pushStatusPath());
-    return legacy ? [legacy] : [];
+    const legacy = parsePushStatusFile(pushStatusPath());
+    return legacy ? [legacy] : existsSync(pushStatusPath()) ? ['unreadable'] : [];
   }
-  return names
-    .map((n) => parse(join(dir, n)))
-    .filter((e): e is PushStatusEntry => e !== null)
-    // A record whose workspace no longer exists on disk is a ghost: it can
-    // never be cleared by a re-push (the root is gone), so it must not feed
-    // the failure banner / staleness note forever (deleted Conductor
-    // workspaces are routine). Entries without repoRoot (legacy shape in a
-    // per-root file) are kept — absence of evidence is not a ghost.
-    .filter((e) => e.repoRoot === undefined || existsSync(e.repoRoot));
+  return names.map((n) => {
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- n is a readdirSync(dir) entry that matched PUSH_STATUS_FILE_RE
+    const entry = parsePushStatusFile(join(dir, n));
+    if (!entry) return 'unreadable';
+    // A record whose workspace no longer exists is a ghost: it can never be
+    // cleared by a re-push (the root is gone), so it must not feed the
+    // failure banner / staleness note forever (deleted Conductor workspaces
+    // are routine). Entries without repoRoot (legacy shape in a per-root
+    // file) are kept — absence of evidence is not a ghost.
+    const state = pushStatusRootState(entry.repoRoot);
+    return state === 'present' ? entry : state;
+  });
+}
+
+/** Tolerant reader over every push-status file (banner, SessionStart note,
+ * and doctor all consume THIS — one parse, one schema owner). Per-root files
+ * win; the legacy global file is consulted only when none exist, so a stale
+ * pre-upgrade record can't shadow live per-root state. Unreadable files and
+ * records of gone workspaces are skipped; doctor tells them apart with
+ * pushStatusRecordCounts. */
+export function readPushStatuses(): PushStatusEntry[] {
+  return classifyPushStatusFiles().filter((e): e is PushStatusEntry => typeof e !== 'string');
+}
+
+/** #7377: how many authoritative push-status files hold the record of a
+ * workspace that no longer exists, and how many hold nothing readable. Doctor
+ * reads an empty readPushStatuses() through this, so retained history of
+ * deleted workspaces is not reported as an unreadable status. */
+export function pushStatusRecordCounts(): { gone: number; unreadable: number } {
+  const states = classifyPushStatusFiles();
+  return { gone: states.filter((s) => s === 'gone').length, unreadable: states.filter((s) => s === 'unreadable').length };
 }
 
 /** True when any push-status file exists on disk (parseable or not). The
@@ -497,14 +677,7 @@ export function pushStatusFilesExist(): boolean {
 /** The per-root status for one workspace, or null. Direct keyed read first —
  * the scan is only a fallback for legacy records carrying a repoRoot field. */
 export function readPushStatusForRoot(root: string): PushStatusEntry | null {
-  const keyedPath = pushStatusPathForRoot(root);
-  try {
-    const s = JSON.parse(readFileSync(keyedPath, 'utf8')) as Omit<PushStatusEntry, 'file'>;
-    return { ...s, file: keyedPath };
-  } catch {
-    /* fall through to the scan */
-  }
-  return readPushStatuses().find((e) => e.repoRoot === root) ?? null;
+  return parsePushStatusFile(pushStatusPathForRoot(root)) ?? readPushStatuses().find((e) => e.repoRoot === root) ?? null;
 }
 
 /**
@@ -720,6 +893,43 @@ export function managedPushRefusal(dir: string, root: string | null | undefined,
   return error;
 }
 
+type PushFailure = Pick<WorkspacePushResult, 'reason' | 'code' | 'suggestion' | 'detail'> & { status: 'error' | 'push_failed' | 'blocked_history' };
+
+/**
+ * Step 7 of {@link workspacePush}: the push carries every local commit origin lacks, including ones a script made with
+ * plain `git commit` that the staged scan never saw, so the exact commit pushed is range-scanned against origin's tip,
+ * read from origin itself (the pull may have fetched another upstream remote) and leased on (#8902). Tags never ride
+ * along. Returns the failure (blocked_history for a scan refusal), or null when pushed.
+ */
+function pushScannedHead(root: string, branch: string, log: (line: string) => void, scanTimeoutMs?: number): PushFailure | null {
+  const target = tryGit(root, ['rev-parse', '--verify', 'HEAD^{commit}']);
+  if (!target) return { status: 'error', reason: 'HEAD names no commit; nothing to push' };
+  const heads = tryGit(root, [...pushSsrfFlags(), 'ls-remote', '--heads', 'origin', `refs/heads/${branch}`], { timeoutMs: 120_000, auth: true });
+  if (heads === null) return { status: 'push_failed', reason: `could not read origin's ${branch}; nothing pushed` };
+  const fetched = !heads || tryGit(root, [...pushSsrfFlags(), 'fetch', ...GIT_SSRF_SUBCOMMAND_FLAGS, '--no-tags', 'origin',
+    `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { timeoutMs: 120_000, auth: true }) !== null;
+  if (!fetched) return { status: 'push_failed', reason: `could not fetch origin's ${branch}; nothing pushed` };
+  const base = heads ? tryGit(root, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}^{commit}`]) ?? '' : '';
+  if (heads && !base) return { status: 'push_failed', reason: `could not read origin's ${branch} after fetching it; nothing pushed` };
+  if (base && tryGit(root, ['merge-base', '--is-ancestor', base, target]) === null) {
+    return { status: 'push_failed', reason: `local ${branch} does not contain origin/${branch}; nothing pushed (rerun to pull first)` };
+  }
+  const refusal = stagedScanPublishRefusal(root, base, target, { timeoutMs: scanTimeoutMs, progress: log, retryArgv: ['gbrain', 'sources', 'push', '--path', root] });
+  if (refusal) {
+    log(`PUSH BLOCKED: ${refusal.code}: ${refusal.message}`);
+    return { status: 'blocked_history', code: refusal.code, reason: `${refusal.code}: ${refusal.message}`, suggestion: refusal.suggestion,
+      ...(refusal.detail !== undefined ? { detail: String(refusal.detail) } : {}) };
+  }
+  try {
+    git(root, [...pushSsrfFlags(), 'push', ...GIT_SSRF_SUBCOMMAND_FLAGS, '--no-follow-tags', '--recurse-submodules=no', `--force-with-lease=refs/heads/${branch}:${base}`, 'origin', `${target}:refs/heads/${branch}`], {
+      timeoutMs: 120_000, auth: true,
+    });
+    return null;
+  } catch (e) {
+    return { status: 'push_failed', reason: `git push failed: ${(e as Error).message.slice(0, 200)}` };
+  }
+}
+
 export async function workspacePush(opts: WorkspacePushOpts): Promise<WorkspacePushResult> {
   const log = (line: string) => opts.logger?.(line);
 
@@ -764,6 +974,7 @@ export async function workspacePush(opts: WorkspacePushOpts): Promise<WorkspaceP
     writePushStatus({
       ts: new Date().toISOString(),
       ok: r.ok,
+      ...(r.code !== undefined ? { code: r.code } : {}),
       ...(r.reason !== undefined ? { reason: r.reason } : {}),
       ...(r.ahead !== undefined ? { ahead: r.ahead } : {}),
       repoRoot: root,
@@ -856,10 +1067,11 @@ export async function workspacePush(opts: WorkspacePushOpts): Promise<WorkspaceP
     // 4. secret scan over the STAGED content. This is the SOLE
     // block-secrets-before-they-leave control, so it FAILS CLOSED: the only
     // benign "no blob" case is a staged DELETION (removes content — nothing to
-    // leak); every OTHER unscannable case (cat-file error, oversized blob)
-    // BLOCKS the push naming the path, rather than silently exempting it.
-    // `git cat-file -p :<path>` reads the index blob verbatim (no filters) —
-    // exactly what a commit would record.
+    // leak); every OTHER unscannable case (cat-file error, a blob over
+    // PUSH_STREAM_SCAN_MAX_BYTES) BLOCKS the push naming the path, rather than
+    // silently exempting it. `git cat-file -p :<path>` reads the index blob
+    // verbatim (no filters) — exactly what a commit would record; a blob over
+    // PUSH_MAX_SCAN_BYTES is streamed by its index oid and scanned in windows.
     let stagedDeletions: Set<string>;
     try {
       stagedDeletions = new Set(listZ(root, ['diff', '--cached', '--name-only', '--diff-filter=D']));
@@ -872,35 +1084,23 @@ export async function workspacePush(opts: WorkspacePushOpts): Promise<WorkspaceP
     const allowlist = loadWorkspaceAllowlist(root);
     // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- fixed filename under the resolved workspace root (same path loadWorkspaceAllowlist reads); used only in printed guidance.
     const allowlistPath = join(root, SCAN_ALLOW_FILENAME);
+    const allowlistProblems = scanAllowProblems(allowlist);
+    for (const p of allowlistProblems) log(`${SCAN_ALLOW_FILENAME} line ${p.entry}: ${p.problem}`);
     const retryCommand = pushRetryCommand(opts);
     const findings: PushSecretFinding[] = [];
     const unscannable: string[] = [];
+    const stagedBlobs = stagedBlobSizes(root, stagedForScan);
     for (const rel of stagedForScan) {
       if (pathAllowlisted(rel, allowlist)) continue; // user-declared safe path
       if (stagedDeletions.has(rel)) continue;        // deletion — no content to scan
-      let blob: Buffer;
-      try {
-        blob = gitBuffer(root, ['cat-file', '-p', `:${rel}`]);
-      } catch (e) {
-        // NOT a deletion (checked above) — we cannot prove this file is clean.
-        // A blob we can't read (missing index entry, over maxBuffer, git error)
-        // must never sail through the only pre-push secret gate.
-        unscannable.push(`${rel} (unreadable: ${(e as Error).message.slice(0, 80)})`);
+      const fileFindings = await scanStagedBlob(root, rel, stagedBlobs.get(rel), allowlist);
+      if (typeof fileFindings === 'string') {
+        unscannable.push(fileFindings);
         continue;
       }
-      if (blob.length > PUSH_MAX_SCAN_BYTES) {
-        // Too big to scan in-memory → block rather than exempt.
-        unscannable.push(`${rel} (${blob.length}B exceeds the ${PUSH_MAX_SCAN_BYTES}B scan cap)`);
-        continue;
-      }
-      // Binary (NUL-sniffed) files are scanned ANYWAY — a NUL byte doesn't mean
-      // the blob is secret-free (an ASCII key can sit inside a "binary" file).
-      // Buffer.toString('utf-8') keeps ASCII runs intact so the named patterns
-      // still fire; invalid byte sequences become U+FFFD and simply don't match.
-      const text = blob.toString('utf-8');
-      const fileFindings = scanText(text, { allowlist });
-      if (fileFindings.length === 0) continue;
-      for (const f of buildPushFindings({ file: rel, findings: fileFindings, allowlist, allowlistPath, retryCommand })) {
+      const blocking = withoutRuleAllowed(fileFindings, rel, allowlist, hit => log(`${rel}:${hit.line} ${hit.pattern} allowed by ${SCAN_ALLOW_FILENAME} line: ${hit.entry}`));
+      if (blocking.length === 0) continue;
+      for (const f of buildPushFindings({ file: rel, findings: blocking, allowlist, allowlistPath, retryCommand })) {
         findings.push(f);
       }
     }
@@ -912,6 +1112,7 @@ export async function workspacePush(opts: WorkspacePushOpts): Promise<WorkspaceP
       log(`PUSH BLOCKED: ${reason}`);
       return finish({
         ok: false, status: 'blocked_secrets', repoRoot: root, branch, findings, reason,
+        ...(allowlistProblems.length ? { allowlistProblems } : {}),
       });
     }
     if (unscannable.length > 0) {
@@ -922,7 +1123,7 @@ export async function workspacePush(opts: WorkspacePushOpts): Promise<WorkspaceP
       const reason =
         `secret scan could not read ${unscannable.length} staged file(s): ${summary} — nothing committed. ` +
         `The pre-push secret gate fails closed: remove the file from the index (git rm --cached <path>), ` +
-        `keep it under the scan cap (${PUSH_MAX_SCAN_BYTES}B), or allowlist it in ${SCAN_ALLOW_FILENAME}.`;
+        `keep it under the scan ceiling (${PUSH_STREAM_SCAN_MAX_BYTES}B), or allowlist it in ${SCAN_ALLOW_FILENAME}.`;
       log(`PUSH BLOCKED: ${reason}`);
       return finish({
         ok: false, status: 'blocked_unscannable', repoRoot: root, branch, unscannable, reason,
@@ -934,7 +1135,7 @@ export async function workspacePush(opts: WorkspacePushOpts): Promise<WorkspaceP
     try {
       const clean = tryGit(root, ['diff', '--cached', '--quiet']) !== null;
       if (!clean) {
-        git(root, ['commit', '-m', opts.commitMessage ?? 'gbrain: workspace push'], { timeoutMs: 60_000 });
+        commitRecorded(root, opts.commitMessage ?? 'gbrain: workspace push');
         committed = true;
       }
     } catch (e) {
@@ -1010,17 +1211,8 @@ export async function workspacePush(opts: WorkspacePushOpts): Promise<WorkspaceP
     }
 
     // 7. push — even with no new commit (a prior failure may have left local ahead).
-    try {
-      git(root, [...pushSsrfFlags(), 'push', ...GIT_SSRF_SUBCOMMAND_FLAGS, 'origin', `HEAD:${branch}`], {
-        timeoutMs: 120_000, auth: true,
-      });
-    } catch (e) {
-      return finish({
-        ok: false, status: 'push_failed', repoRoot: root, branch, committed,
-        ahead: aheadCount(root, branch),
-        reason: `git push failed: ${(e as Error).message.slice(0, 200)}`,
-      });
-    }
+    const failed = pushScannedHead(root, branch, log, opts.scanTimeoutMs);
+    if (failed) return finish({ ok: false, ...failed, repoRoot: root, branch, committed, ahead: aheadCount(root, branch) });
 
     const ahead = aheadCount(root, branch) ?? 0;
     log(`pushed ${root} → origin/${branch}${committed ? ' (new commit)' : ''}`);

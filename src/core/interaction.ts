@@ -9,8 +9,11 @@
  * `src/core/confirm-prompt.ts` re-export them for one release.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { fstatSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { isConsoleLogOnStderr } from './cli-force-exit.ts';
+import { PAGE_MAX_BYTES } from './page-size-policy.ts';
 
 export interface InteractiveProbe {
   env?: NodeJS.ProcessEnv;
@@ -18,12 +21,45 @@ export interface InteractiveProbe {
 }
 
 /** Process-scoped markers only: a variable set inside an agent's child process, never a user-level home dir. */
-const AGENT_MARKERS = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_SANDBOX', 'CODEX_CI', 'OPENCODE', 'OPENCODE_PID'] as const;
+export const AGENT_MARKERS = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_SANDBOX', 'CODEX_CI', 'OPENCODE', 'OPENCODE_PID'] as const;
+
+const ambientEnv = (env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv => env ?? process.env;
 
 /** The first agent-process marker present in env, or null. Never CODEX_HOME (a human's shell sets it). */
-export function agentProcessMarker(env: NodeJS.ProcessEnv = process.env): string | null {
+export function agentProcessMarker(env: NodeJS.ProcessEnv = ambientEnv()): string | null {
   for (const k of AGENT_MARKERS) if (env[k]) return k;
   return null;
+}
+
+/** Variables a human's own shell sets, so their presence says nothing about an agent. */
+const HUMAN_SHELL_VARS: ReadonlySet<string> = new Set(['CODEX_HOME', 'OPENCLAW_HOME']);
+/** gbrain's own child processes: an agent job, the in-agent setup flow, a session agent. */
+const AGENT_CHILD_MARKER_VARS = ['GBRAIN_JOB_CHILD', 'GBRAIN_JOB_CHILD_CLI', 'GBRAIN_IN_AGENT_SETUP', 'GBRAIN_SESSION_AGENT'] as const;
+
+/**
+ * The wider net an owner-only write uses (agent policy): AGENT_MARKERS, any other CODEX_* or
+ * OPENCLAW_* variable an agent harness sets in its children, and gbrain's own agent children.
+ * A marker can only add a refusal; its absence never proves the owner is at the keyboard.
+ */
+export function ownerWriteAgentMarker(given?: NodeJS.ProcessEnv): string | null {
+  const env = ambientEnv(given);
+  const direct = agentProcessMarker(env);
+  if (direct) return direct;
+  for (const k of AGENT_CHILD_MARKER_VARS) if (env[k]) return k;
+  for (const k of Object.keys(env).sort()) {
+    if (env[k] && !HUMAN_SHELL_VARS.has(k) && (k.startsWith('CODEX_') || k.startsWith('OPENCLAW_'))) return k;
+  }
+  return given === undefined ? delegatedAgentMarker.getStore() ?? null : null;
+}
+
+const delegatedAgentMarker = new AsyncLocalStorage<string>();
+
+/**
+ * GST-4183: a resident owner (gbrain serve) runs a call its local CLI delegated under that CLI's agent marker, so the
+ * agent policy guard and every owner-only check see the calling agent, not the serve's own environment.
+ */
+export function withDelegatedAgentMarker<T>(marker: string | undefined, fn: () => T): T {
+  return marker ? delegatedAgentMarker.run(marker, fn) : fn();
 }
 
 const truthy = (v: string | undefined) => v !== undefined && v !== '' && v !== '0' && v.toLowerCase() !== 'false';
@@ -41,7 +77,7 @@ function noteForcedNonInteractive(cause: string): void {
 }
 
 export function isInteractive(probe: InteractiveProbe = {}): boolean {
-  const env = probe.env ?? process.env;
+  const env = ambientEnv(probe.env);
   const stdinTTY = probe.stdinIsTTY ?? process.stdin.isTTY === true;
   const stdoutTTY = probe.stdoutIsTTY ?? process.stdout.isTTY === true;
   if (!stdinTTY || !stdoutTTY) return false;
@@ -51,6 +87,45 @@ export function isInteractive(probe: InteractiveProbe = {}): boolean {
   if (cause === null) return true;
   noteForcedNonInteractive(cause);
   return false;
+}
+
+export interface HumanTerminalProbe {
+  /** Whether the stream being written to is a TTY (pass stdout or stderr). Defaults to stdout. */
+  streamIsTTY?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * True when output written to `streamIsTTY` reaches an interactive human
+ * terminal rather than a pipe, capture, CI runner, or agent harness. Unlike
+ * `isInteractive()` (which gates stdin prompts), a human viewing a TTY with
+ * redirected stdin still gets plain output without `[AGENT]` blocks, while
+ * `CI`, any agent marker (Claude Code, Codex, OpenClaw, gbrain's own agent
+ * children, delegated serve calls), or explicit `GBRAIN_AGENT_OUTPUT=1` /
+ * `GBRAIN_NON_INTERACTIVE=1` preserves agent directives.
+ */
+export function isHumanTerminal(probe: HumanTerminalProbe = {}): boolean {
+  const env = ambientEnv(probe.env);
+  const streamTTY = probe.streamIsTTY ?? process.stdout.isTTY === true;
+  if (!streamTTY) return false;
+  if (truthy(env.GBRAIN_AGENT_OUTPUT)) return false;
+  if (truthy(env.GBRAIN_NON_INTERACTIVE)) return false;
+  if (truthy(env.GBRAIN_INTERACTIVE)) return true;
+  if (truthy(env.CI)) return false;
+  return ownerWriteAgentMarker(probe.env) === null;
+}
+
+/** True when stdout (or stderr while the `--json` guard routes `console.log` there) is a human TTY. */
+export function isHumanStdout(env?: NodeJS.ProcessEnv): boolean {
+  return isHumanTerminal({
+    streamIsTTY: (isConsoleLogOnStderr() ? process.stderr.isTTY : process.stdout.isTTY) === true,
+    env,
+  });
+}
+
+/** True when stderr is an interactive human terminal (no agent marker or override). */
+export function isHumanStderr(env?: NodeJS.ProcessEnv): boolean {
+  return isHumanTerminal({ streamIsTTY: process.stderr.isTTY === true, env });
 }
 
 export type LineRead = { kind: 'line'; text: string } | { kind: 'eof' } | { kind: 'timeout' };
@@ -182,7 +257,7 @@ export interface StdinReadOptions {
   firstByteMs?: number;
   /** Silence allowed between chunks once data flows; reset on every chunk. Default 60 s. */
   inactivityMs?: number;
-  /** Byte cap; more input is an error, never a truncated success. Default 5 MB. */
+  /** Byte cap; more input is an error, never a truncated success. Default: the 24 MiB page ceiling. */
   maxBytes?: number;
   signal?: AbortSignal;
   /** Also return the undecoded bytes as `raw` on a `data` result. */
@@ -194,7 +269,7 @@ export interface StdinReadOptions {
 const DEFAULT_FIRST_BYTE_MS = 30_000;
 const FIRST_BYTE_NOTICE_MS = 5_000;
 const DEFAULT_INACTIVITY_MS = 60_000;
-export const DEFAULT_STDIN_MAX_BYTES = 5_000_000;
+export const DEFAULT_STDIN_MAX_BYTES = PAGE_MAX_BYTES;
 
 function firstByteDeadlineMs(explicit: number | undefined): number {
   if (explicit !== undefined) return explicit;
@@ -203,7 +278,7 @@ function firstByteDeadlineMs(explicit: number | undefined): number {
 }
 
 const tooLarge = (maxBytes: number, bytes: number): StdinRead =>
-  ({ kind: 'error', error: new Error(`stdin exceeds ${maxBytes} bytes; split the input into smaller pieces`), bytes });
+  ({ kind: 'error', error: new Error(`stdin exceeds ${maxBytes} bytes, the most this command reads from stdin; nothing was read`), bytes });
 
 /**
  * fd 0 as a regular file or a non-TTY character device (`< file`, `< /dev/null`)

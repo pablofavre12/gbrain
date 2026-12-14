@@ -35,7 +35,7 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrainEngine } from '../../src/core/engine.ts';
@@ -92,7 +92,7 @@ export const HISTORY_FIXTURE_TABLES = ['persistence_requests', 'persistence_effe
   'persistence_host_bindings', 'persistence_local_writers', 'access_tokens', 'oauth_clients', 'oauth_tokens', 'takes',
   'page_versions', 'chronicle_page_state', 'pages', 'facts', 'timeline_entries'] as const;
 
-function durableGitRepo(root: string): void {
+function durableGitRepo(root: string, subdirs: string[] = []): void {
   const git = (...args: string[]) => {
     const result = Bun.spawnSync(['git', '-C', root, ...args], { stdout: 'pipe', stderr: 'pipe' });
     if (result.exitCode) throw new Error(`git ${args[0]}: ${result.stderr.toString()}`);
@@ -101,7 +101,11 @@ function durableGitRepo(root: string): void {
   git('config', 'user.name', 'History Fixture');
   git('config', 'user.email', 'fixture@example.invalid');
   writeFileSync(join(root, 'README.md'), '# History fixture\n');
-  git('add', 'README.md'); git('commit', '-q', '-m', 'Initial');
+  for (const sub of subdirs) {
+    mkdirSync(join(root, sub), { recursive: true });
+    writeFileSync(join(root, sub, '.gitkeep'), '');
+  }
+  git('add', 'README.md', ...subdirs.map(sub => `${sub}/.gitkeep`)); git('commit', '-q', '-m', 'Initial');
   // The durability banner makes Git effects run real commits; with no remote the hook does nothing.
   const hook = join(root, '.git', 'hooks', 'post-commit');
   writeFileSync(hook, '#!/bin/sh\n# gbrain brain-durability post-commit hook (v0.42.44+)\n');
@@ -177,9 +181,11 @@ export interface ManagedTopology { world: World; checkouts: string[]; sources: H
  */
 export async function prepareTopology(engine: BrainEngine, { sources, worktrees, root, prefix = 'history', connector = false }:
   { sources: number; worktrees: number; root: string; prefix?: string; connector?: boolean }): Promise<ManagedTopology> {
-  const checkouts = Array.from({ length: worktrees }, (_, k) => { const dir = join(root, `worktree-${k}`); mkdirSync(dir, { recursive: true }); durableGitRepo(dir); return dir; });
+  const worktreeSubdirs = Array.from({ length: worktrees }, () => [] as string[]);
+  for (let i = 0; i < sources; i++) worktreeSubdirs[i % worktrees].push(`source-${i}`);
+  const checkouts = Array.from({ length: worktrees }, (_, k) => { const dir = join(root, `worktree-${k}`); mkdirSync(dir, { recursive: true }); durableGitRepo(dir, worktreeSubdirs[k]); return dir; });
   const fixtureSources: HistoryFixtureSource[] = Array.from({ length: sources }, (_, i) => {
-    const worktree = i % worktrees; const dir = join(checkouts[worktree], `source-${i}`); mkdirSync(dir, { recursive: true });
+    const worktree = i % worktrees; const dir = join(checkouts[worktree], `source-${i}`);
     return { id: `${prefix}-${i}`, root: dir, worktree };
   });
   for (const source of fixtureSources) {
@@ -266,7 +272,8 @@ export async function buildHistoryFixture(engine: BrainEngine,
 
   // A Git effect that fails on a stale index.lock reschedules into the future. A lock younger than
   // 10 minutes is contention (`git_index_locked`, retried after 250 ms), so the lock is dated
-  // 11 minutes back: the effect fails as `git_index_stale` and requeues 30 s out.
+  // 11 minutes back: the effect fails as `git_index_stale` and requeues 30 s out. This process
+  // keeps the lock open, so the writer cannot prove it abandoned and never reclaims it (#6932).
   // A committed op's Git effect can still be queued or running (always so when replies outlive
   // their wait); a lock planted under a running effect is renamed away by Git's own commit.
   const drainDeadline = Date.now() + 60_000;
@@ -280,6 +287,7 @@ export async function buildHistoryFixture(engine: BrainEngine,
   writeFileSync(lock, '');
   const staleAt = new Date(Date.now() - 11 * 60_000);
   utimesSync(lock, staleAt, staleAt);
+  const held = openSync(lock, 'r');
   let delayedEffectId: string;
   try {
     const delayed = descriptor('delayed-effect', 'put_page', 'local', delayedSource.id,
@@ -306,6 +314,7 @@ export async function buildHistoryFixture(engine: BrainEngine,
     });
   } finally {
     await disposePersistenceConsumer(engine);
+    closeSync(held);
     if (existsSync(lock)) rmSync(lock);
   }
 

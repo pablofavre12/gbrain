@@ -21,20 +21,32 @@ Vector search alone underdelivers on real personal-knowledge queries. This doc e
 
 ## The benchmark
 
-BrainBench (corpus + harness in the sibling [gbrain-evals](https://github.com/garrytan/gbrain-evals) repo) measures retrieval P@5, R@5, MRR, nDCG@5 on a 240-page Opus-generated rich-prose corpus. (This is the retrieval-ranking benchmark; the in-repo `gbrain eval brainbench` suite — [`docs/eval/BRAINBENCH.md`](../eval/BRAINBENCH.md) — gates the memory behaviors *above* retrieval: unprompted context push, write-back fidelity, cross-session continuity.)
+BrainBench (corpus + harness in the sibling [gbrain-evals](https://github.com/garrytan/gbrain-evals) repo) measures retrieval P@5, R@5, MRR, nDCG@5 on a 240-page Opus-generated rich-prose corpus. (This is the retrieval-ranking benchmark; the in-repo `gbrain eval brainbench` suite — [`internal/docs/eval/BRAINBENCH.md`](../../internal/docs/eval/BRAINBENCH.md) — gates the memory behaviors *above* retrieval: unprompted context push, write-back fidelity, cross-session continuity.)
 
 The [September 9, 2026 refresh](https://github.com/garrytan/gbrain-evals/blob/main/docs/benchmarks/2026-09-09-retrieval-refresh.md) (gbrain v0.48.4.0, three ingestion
-orders, fixed-denominator P@5) measured the 145 relationship questions:
+orders, fixed-denominator P@5) measured the 145 relationship questions two ways.
+
+**The production pipeline.** One switch, `search.relational_retrieval`, over a
+shared index with everything else held fixed: mean R@5 rose from **0.6626 to
+0.7241**, better on 45 of 435 question runs and worse on none; investor
+questions moved most, attendance not at all
+([production relationship retrieval](https://github.com/garrytan/gbrain-evals/blob/main/docs/benchmarks/2026-09-09-retrieval-refresh.md#production-relationship-retrieval-one-switch)).
+On reworded one-hop questions the same switch measured 0.411 to 0.537
+(development data, not a held-out set; [N9](https://github.com/garrytan/gbrain-evals/blob/main/docs/benchmarks/2026-10-01-n9-multi-hop.md)).
+
+**Whole-system adapters**, including an oracle upper bound:
 
 | Adapter | Mean P@5 | Mean R@5 |
 |---|---:|---:|
-| Specialized `gbrain` (recognizes four question templates, follows the fixture graph) | **0.3421** | **0.9791** |
+| `graph-oracle-parse` (knows the four question templates in advance, follows the fixture graph; upper bound, not a product score) | 0.3421 | 0.9791 |
 | Reference hybrid | 0.1917 | 0.6874 |
 | Keyword ranker | 0.1710 | 0.6244 |
 | Vector only | 0.1076 | 0.4069 |
 
-The specialized adapter is strong on the templates it understands, but this is a
-comparison between whole systems. The refresh found that the older headline
+`graph-oracle-parse` was called `gbrain` in these tables until September 28,
+2026; the gbrain-evals `gbrain` adapter now runs the product's hybrid search
+with relationship retrieval. The oracle is strong on the templates it parses,
+but this is a comparison between whole systems. The refresh found that the older headline
 (P@5 49.1%, "+31.4 points over graph-disabled") was not a graph-only effect and
 used metric helpers since corrected; do not cite it. On the fuzzy and externally
 authored families the keyword and vector paths win some comparisons. None of
@@ -70,18 +82,18 @@ The cost: +150ms p50 latency, ~$0.025–0.05/M tokens depending on the reranker.
 
 ## Source-aware ranking
 
-Hybrid search applies a source-factor CASE expression at the SQL layer (lives in `src/core/search/sql-ranking.ts`). Curated content like `originals/`, `concepts/`, `writing/` outranks bulk content like `your-openclaw/chat/`, `daily/`, `media/x/`. Hard-exclude prefixes (`test/`, `attachments/`, `.raw/`) filter at retrieval, not post-rank.
+Hybrid search applies a source-factor CASE expression at the SQL layer (lives in `src/core/search/sql-ranking.ts`). Curated content like `originals/`, `concepts/`, `writing/` outranks bulk content like `your-openclaw/chat/`, `daily/`, `media/x/`. Hard-exclude prefixes (`test/`, `attachments/`, `.raw/`, `atoms/_` — including nested `atoms/**/_*`) filter at retrieval, not post-rank.
 
-`archive/` is deliberately NOT hard-excluded: it holds high-signal historical content users expect to find, so it is demoted (`0.5x` in `DEFAULT_SOURCE_BOOSTS`), not hidden. The demote is a prior applied in the outer SQL re-rank; the cross-encoder reranker (balanced/tokenmax modes) can still PROMOTE an archive page that survives the demote into the rerank candidate window — it is not an unconditional suppression. `gbrain doctor`'s `hidden_by_search_policy` check reports how many chunked pages remain hidden by the surviving exclude prefixes.
+`archive/` is deliberately NOT hard-excluded: it holds high-signal historical content users expect to find, so it is demoted (`0.5x` in `DEFAULT_SOURCE_BOOSTS`), not hidden. The `<1.0` demote applies in SQL pre-ranking and is re-applied post-rerank inside `applyRankPriors` whenever a less-demoted reranked competitor exists (mirroring `supersede_penalty`), so a slightly higher reranker score cannot erase a configured prefix demotion while strong archive matches with no close canonical competitor still surface; `>1.0` boosts remain SQL-only and `detail: 'high'` bypasses both. `gbrain doctor`'s `hidden_by_search_policy` check reports how many chunked pages remain hidden by the surviving exclude prefixes.
 
-The defaults fit one vault layout, so each brain can carry its own map: `gbrain config set search.source_boosts "wiki/:1.3,daily/:1.0"` overrides or extends the defaults per prefix, and a `none` entry (`"none,wiki/:1.3"`) drops them entirely. The `GBRAIN_SOURCE_BOOST` env var (same format) wins over the brain config for one process. Hard exclusions are separate: the exclusion set is defaults ∪ `GBRAIN_SEARCH_EXCLUDE` (env, comma-separated prefixes) ∪ per-call `SearchOpts.exclude_slug_prefixes`. Temporal queries (`detail: 'high'`) bypass the boost so chat pages re-surface for time-sensitive lookups.
+The defaults fit one vault layout, so each brain can carry its own map: `gbrain config set search.source_boosts "wiki/:1.3,daily/:1.0"` overrides or extends the defaults per prefix, and a `none` entry (`"none,wiki/:1.3"`) drops them entirely. The `GBRAIN_SOURCE_BOOST` env var (same format) wins over the brain config per prefix for one process; a `none` entry there drops the defaults too and keeps the brain config's entries. Hard exclusions are separate: the exclusion set is defaults ∪ `GBRAIN_SEARCH_EXCLUDE` (env, comma-separated prefixes) ∪ per-call `SearchOpts.exclude_slug_prefixes`. Temporal queries (`detail: 'high'`) bypass the boost so chat pages re-surface for time-sensitive lookups.
 
 ## Named-thing retrieval (per-page pool + title + alias + evidence)
 
 A brain organized around *chosen names* (project codenames, place nicknames —
 say a project named "Helios" whose page is also known as "the Sun Room") needs
 more than embedding proximity. Four layers (the failure mode they close is
-written up in [`RETRIEVAL_MAXPOOL_INCIDENT.md`](../incidents/RETRIEVAL_MAXPOOL_INCIDENT.md)):
+written up in [`RETRIEVAL_MAXPOOL_INCIDENT.md`](../../internal/docs/incidents/RETRIEVAL_MAXPOOL_INCIDENT.md)):
 
 - **Per-page max-pool** — `searchVector` (both engines) collapses chunk-grain
   candidates to the best chunk per page (`DISTINCT ON (slug)`) over the full
@@ -101,7 +113,7 @@ written up in [`RETRIEVAL_MAXPOOL_INCIDENT.md`](../incidents/RETRIEVAL_MAXPOOL_I
   never reaches callers because the inner `ORDER BY distance` and the pooled
   outer sort re-sort it. `search.hnsw_iterative_scan` (`relaxed_order` |
   `strict_order` | `off`; env `GBRAIN_HNSW_ITERATIVE_SCAN` wins) restores the
-  older mode without a release; it is latched once per process, so restart
+  older mode without a release; it is latched once per engine (once per process on a one-brain server), so restart
   serve and autopilot after changing it. A filtered short pool is not
   proof that the corpus is exhausted. Postgres may make one exact fallback
   inside the remaining eight-second arm budget; PGLite does not pretend that
@@ -115,22 +127,39 @@ written up in [`RETRIEVAL_MAXPOOL_INCIDENT.md`](../incidents/RETRIEVAL_MAXPOOL_I
   inside `page.title` (or an exact full-title match), a floor-ratio-gated,
   bounded multiplier fires (`applyTitleBoost`, `search.title_boost` knob). A
   query that is a phrase from the title can't lose to a body chunk by luck.
+  Opt-in `search.title_qualified` (off by default) covers the reverse case: a
+  person or company title (2+ content words) mentioned inside a longer query
+  ("acme alice example") gets the same multiplier, unfloored, stamped
+  `title_mention_boost`, unless an identity boost already raised the row.
+  Evidence never reads that stamp as an exact title match.
 - **Alias hop** — free-text `aliases:` frontmatter is projected into a
   `page_aliases` table (separate from the `slug_aliases` wikilink redirect) and
   consulted at query time: a full normalized-query match injects/boosts the
   canonical page (`applyAliasHop`). The only layer that bridges true synonyms
   with zero surface overlap ("the Sun Room" → the Helios page). Backfill
-  existing pages with `gbrain reindex --aliases`.
+  existing pages with `gbrain reindex --aliases`. Opt-in
+  `search.qualified_aliases` (off by default) also matches a 3-6 word
+  sub-phrase with 3+ content words inside a query of up to 14 words: when
+  exactly one page the caller can read claims it, that page leads, stamped
+  `qualified_alias_hit`; two claimants suppress the hop. The stamp keeps the
+  row past autocut and the remote page cap but never sets evidence
+  `alias_hit`, and the rerank gate does not grade it. A common three-word
+  alias can lead a query about something else, so confirm on your own eval
+  before turning it on: `gbrain config set search.qualified_aliases true`
+  (`false` turns it back off).
 - **Evidence contract** — every result carries `evidence`
   (`alias_hit | exact_title_match | high_vector_match | keyword_exact |
-  weak_semantic`) and `create_safety` (`exists | probable | unknown`). An agent
+  weak_keyword | weak_semantic`) and `create_safety` (`exists | probable | unknown`). An agent
   deciding "is this page already here, safe to NOT write a duplicate?" keys off
   `create_safety`, not a raw blended score. `high_vector_match` is grounded in
   the result's real query↔chunk cosine (`SearchResult.cosine` at/above
   `search.evidence_cosine_floor`, default 0.80) — never the blended score, so a
-  keyword+boost pile-up can't read as semantic support; keyless runs have no
-  cosine and degrade to honest keyword-based labels. `gbrain search --explain`
-  prints each result's raw cosine next to its blended score.
+  keyword+boost pile-up can't read as semantic support; runs where vector
+  search did not execute emit `weak_keyword` instead of `weak_semantic` for
+  low-confidence fallback rows (and on page 1 cap low-score OR-relaxed
+  `weak_keyword` tail rows at 5 with 300-character snippets unless
+  `match: "keyword"`, `snippet_chars`, or `return_unit` is specified).
+  `gbrain search --explain` prints each result's raw cosine next to its blended score.
 
 **Extraction quarantine lane:** pages carrying the unverified
 auto-extracted markers (frontmatter `provenance: auto-extracted` +
@@ -176,10 +205,11 @@ outvote it on small-k retrieval.
 
 Budget-normalized weighted RRF, composed in `src/core/search/fusion-lists.ts`. Every vector list is a role-tagged arm (`original` | `variant` | `clause` | `image`) — tagged objects, never a positional convention, so a failed arm or a fell-open image branch can't mis-tag a list. The `original` arm always fuses at weight 1; the non-empty `variant`/`clause` arms share ONE total weight budget, `search.expansion_variant_budget` (`weight_i = b / n_voting_arms`, each row scored `weight / (k + rank)`), so total expansion influence is exactly `b` however many variants the LLM produced. `null`, the default in all three mode bundles, is equal-weight fusion (every list weight 1). A budget in (0, 4] is set with `gbrain config set search.expansion_variant_budget <b>`, per call via `HybridSearchOpts.expansionVariantBudget`, or pinned per eval arm with `gbrain eval longmemeval --expansion-variant-budget <b>` (sweep it against frozen `--expansion-replay` variants so cells differ only in `b`). Arithmetic: two variants agreeing on a distractor at rank 0 tie the original's rank-0 vote exactly at `b = 1.0`; equal weighting with two variants is ≈ `b = 2.0`; `b = 0.5` subordinates them. The knob is a no-op when expansion is off and folds into the query-cache key (`evb=`). Measured 2026-09-06 with recorded Haiku variants replayed at every budget: the mechanism is real — strict `recall_all@5` rises from 255/470 at equal weighting to 394/470 at budget 0.25 — but its pre-registered rule (≥ plain hybrid − 2 on the 430-question decision set, no type losing > 1) failed at every budget (0.25: −43; plain hybrid 439/470), so every bundle sets `expansion_variant_budget: null` and the knob is an operator lever. The receipts point at a trigger rather than a weight (expand only when the original query's evidence is weak) as the next mechanism to pre-register.
 
-The mode bundles carry an `expansion` default (`tokenmax` true; `balanced`
-and `conservative` false). It applies when a caller leaves `expansion` unset
-and supplies an `expandFn`. The `query` operation leaves it unset unless the
-caller passes `expand`, so `query` expands by default only in `tokenmax`;
+The mode bundles carry an `expansion` default, false in all three (`tokenmax`
+turned it off after the 2026-10-14 expansion-latency eval: `query` p50 fell
+from 2,022 to 227 ms with retrieval unchanged). It applies when a caller leaves
+`expansion` unset and supplies an `expandFn`. The `query` operation leaves it
+unset unless the caller passes `expand`, so `query` does not expand by default;
 `expand: true` / `--expand` forces it and `expand: false` / `--no-expand`
 skips it. `search` never expands; `search.expansion` overrides the mode default for `query` only. Keyless and image-only paths
 skip expansion, and `expansion_applied` reports actual variant use. The
@@ -197,7 +227,7 @@ relational recall arm remains available.
 intent classify (query-intent.ts — deterministic, no LLM)
        │
        ▼
-expansion (query: the mode's default, on only in tokenmax; --expand forces,
+expansion (query: the mode's default, off in all three; --expand forces,
            --no-expand skips; search: off; keyless and image-only paths skip it)
        │
        ▼
@@ -238,7 +268,8 @@ relational re-pin (relational-arm rows back above the reranked text rows, in
    reordered — src/core/search/relational-rerank-pin.ts)
        │
        ▼
-alias hop (exact alias match injects/boosts the canonical page; like the
+alias hop (exact alias match injects/boosts the canonical page; opt-in
+   qualified sub-phrase match leads one page; like the
    exact-lookup tier below it never re-sorts, so the reranked order holds)
        │
        ▼
@@ -336,6 +367,37 @@ Two cross-cutting seams sit around the pipeline rather than inside it:
   with correction-dated writes it lifted forget-then-remember from 92% to 100%
   correct. `search.query_facts_arm=false` turns it off. Verdict and gates:
   `docs/eval/decisions/query-facts-arm/`.
+- **Saved facts beside `search` and `query` results.** Both ops return, in
+  `retrieval.saved_facts` and a text block after the rows, up to five active
+  saved facts: first those about the entity page the query names, then facts
+  that share the query's words (`matchingSavedFacts` in
+  `src/core/search/saved-facts-match.ts`). Words match whole after stemming with the brain's
+  full-text language, the facts keyword index's expression, so "renewal" finds
+  "renews" and "count" does not match inside "countersigned"; words of a CJK
+  script match as substrings. A fact needs three quarters of the query's words
+  (both of a two-word query, and never more than four, so a question asked in
+  full finds the short fact that answers it), not counting words that frame a question about a
+  figure (count, number, total, amount); the most matched words come first, then the
+  newest. This is the only place `search` returns saved facts: the
+  facts arm, the facts block and the temporal reserve run in `query` alone.
+  With `search.saved_facts_supersede` (default on; `false` turns it off), a newer fact with a
+  correction cue ("correction", "ignore the ...", "not what I posted"; a reply
+  that says "corrected" or "correcting" reports a correction and makes none) that
+  shares at least two matched words with a returned fact is returned too, even
+  below the threshold, every fact it corrects moves below the facts nothing
+  corrects, and those carry `corrected_by` (the correcting fact's id, the
+  newest when several correct it). Every correction comes back, so an
+  acknowledgement saved after a correction does not crowd it out. An
+  acknowledgement corrects nothing: a cue fact that adds no figure (a number
+  other than a date such as "14 Oct" or a time) to the older fact, when it restates one of its
+  figures or the older fact is itself a correction, or when it states no figure
+  and withdraws nothing ("thanks for the correction"). A cue fact corrects
+  nothing saved under another entity, nothing of higher trust, and nothing whose
+  matched names (the first word of a capitalized name, "Orbix" in "Orbix Home
+  Goods") it shares none of. Corrections rank newest first under the five-fact
+  cap, and a corrected fact whose correction does not fit is left out. The cue
+  is a fixed word list, so an unmarked correction is not caught; nothing stored
+  changes.
 - **Temporal fact reserve (default off).** With `search.temporal_fact_reserve=true`,
   a `query` with a deterministic temporal cue (when, before, after, how long,
   since, until, ordinal-time words, ISO dates, month names) and a token budget
@@ -344,6 +406,19 @@ Two cross-cutting seams sit around the pipeline rather than inside it:
   budget and 30% of the rows. They render with their date header, oldest first
   after the pages, in place of the facts arm. No model call. Gates:
   `docs/eval/decisions/temporal-fact-reserve/`.
+- **Facts block (default on) and fact source pages (default off), GBRA-205.**
+  Every `query` whose caller passes `token_budget` gets the reserve's dated
+  facts, up to 22% of the budget, 40 rows and the caller's `limit`, oldest
+  first ahead of the pages, in place of the facts arm and the temporal
+  reserve. The no-budget evidence plan's implicit budget does not run it, so an
+  unbudgeted `query` returns at most `limit` rows (#8411). Block rows take the
+  top page's score: they are placed ahead, not ranked above the pages. On the sealed held-out set it answered
+  183 of 200 questions against 151 without it (gbrain-evals
+  `docs/benchmarks/2026-10-26-gbrain-8k-conversion.md`).
+  `search.query_facts_block=false` turns it off; a config read error also
+  leaves it off. With `search.fact_source_pages=true`, the conversations the
+  best-matching facts came from join the hits after the top three rows; it
+  stays off (inert on development data).
 
 ### Use-attributed feedback
 
@@ -392,6 +467,39 @@ pages at the top as the pin allows, where an unpinned run would place one at
 `limit`. Turn it off per brain with `gbrain config set search.relational_rerank_pin off`.
 The knob folds into the query-cache key (`rrp=`).
 
+### Breadth-first graph walks
+
+Since v0.60.294.0 every graph walk (`traverse_graph`, `gbrain graph`, the graph
+context `think` gathers) is breadth-first. Each page is visited once, at its
+shortest distance from the start page, and each edge comes back once, one hop
+past its shallower walked endpoint. The old walk followed every possible route,
+so a densely linked cluster multiplied the work with every hop (a 12-page
+clique at depth 5 took 22 s before a 20,000-path cap bounded it) and returned
+the same page and edge again at every depth some route reached it.
+
+What that changes for you:
+
+- **Faster on the graphs that were slow.** On Postgres, a depth-5 walk over a
+  12-page clique dropped from 44–91 ms to 4–9 ms, and walks from a 400-spoke hub
+  got 1.8x to 4x faster (`scripts/bench-graph-walk.ts`, medians, against v0.60.292.0).
+- **Complete answers.** The old cap counted routes, so a busy neighbourhood
+  could stop the walk before it reached deeper pages. The new cap counts
+  visited pages (20,000, shallowest first), so a walk reaches every page within
+  its depth unless the brain itself is that large.
+- **Cleaner output.** No repeated pages or edges at deeper depths, so an
+  agent's context holds each relationship once and `gbrain graph` prints each
+  edge once.
+- **Same safety.** Soft delete, private pages and private link origins, source
+  scope, link type and temporal policy still apply at every hop: a page the
+  caller may not read never relays a walk (`test/traverse-bfs.test.ts`).
+
+The walk is one SQL statement on both engines: a recursive CTE whose rows are
+whole layers (`bfsWalkCtes` in `src/core/engine-sql/links.ts`). Walks that reach
+most of a large graph in both directions are still dominated by turning tens
+of thousands of edges into results before the 5,000-row cap, about half a
+second on a 10,000-page, 60,000-link graph; speeding that projection up is
+open work.
+
 ### Multi-hop relationship chains
 
 A question that chains two or three relationships ("who founded the companies
@@ -429,6 +537,15 @@ survives carries the page's `relational` field. Only answers count toward the
 relational re-pin and the page-1 evidence slot; intermediate and origin pages
 never claim them. The planner keys fold into the query-cache key only when on
 (`rp=1`, `ro=1`). Guide: [multi-hop relationship questions](../guides/multi-hop.md).
+
+### Link types that take no part in ranking
+
+Every reader that turns links into a ranking signal (backlink and adjacency
+boosts, relational fanout and chain hops, chain hub degree, enrich order,
+canonical entity picks, generated-page demotion, entity anchoring) skips the
+link types in `NON_RANKING_LINK_TYPES` (`src/core/link-ranking-policy.ts`):
+today `amends`. Those edges stay ordinary references in graph reads and cards.
+Guide: [amendments](../guides/temporal-edges.md#amendments-the-amends-link).
 
 ### Metadata boost gate: vector-only voters keep the vector order
 
@@ -540,7 +657,7 @@ gbrain eval --qrels qrels.json --config-a baseline.json --config-b balanced.json
 
 The current measured LongMemEval result (95.53% session-level `recall_all@5` on the release default path, 449/470, and 93.40% with the reranker off, 439/470; cleaned S split, 470 scored questions, k=5, measured 2026-09-06 by the in-repo harness), its per-type table, every measured ranker arm and the judged answer-accuracy row live in [`docs/eval-bench.md`](../eval-bench.md#public-benchmarks-longmemeval).
 
-Methodology + metric glossary in [`docs/eval/SEARCH_MODE_METHODOLOGY.md`](../eval/SEARCH_MODE_METHODOLOGY.md).
+Methodology + metric glossary in [`internal/docs/eval/SEARCH_MODE_METHODOLOGY.md`](../../internal/docs/eval/SEARCH_MODE_METHODOLOGY.md).
 
 ## Restricted salience
 
@@ -560,8 +677,12 @@ take-holder permissions.
 **Say to your agent:** *"Check whether my search index is ready, and repair
 code metadata without spending on embeddings."* Search and query report
 `projection_readiness` for empty and nonempty results. `projection_pending`
-means visible pages lack a current revision seal; `projection_status_unknown`
+means visible pages lack a current revision seal and are not still served from
+the index they had before migration 153's rebuild; `projection_status_unknown`
 means the diagnostic could not establish readiness. Neither is a clean miss.
+`projection_by_design` means the only unsealed pages in scope are
+protected-OCR images (or pages of an archived source), which stay out of the
+index by design: nothing is pending and no repair applies.
 The CLI names these states; `--json` retains its result-array format and sends
 incompleteness notices to stderr. MCP carries them in `_meta.retrieval`.
 

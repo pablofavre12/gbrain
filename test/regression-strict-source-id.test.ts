@@ -32,6 +32,7 @@ import {
 import { __testing as patterns } from '../src/core/cycle/patterns.ts';
 import { __testing as synthesize } from '../src/core/cycle/synthesize.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
+import { stubSourceMembers } from './helpers/source-members-stub.ts';
 
 // Every slug resolves to a page, so the only thing standing between a bad
 // source_id and a file write is the validator.
@@ -40,6 +41,11 @@ const pageEngine = {
     slug, type: 'note', title: slug, compiled_truth: 'body', timeline: '', frontmatter: {},
   }),
   getTags: async () => [],
+  getConfig: async () => null,
+  ...stubSourceMembers([]),
+  // The write target's recorded file origin moved off executeRaw onto the typed member; the raw stub answered it with no rows.
+  readPageFileOrigin: async () => null,
+  executeRaw: async () => [],
 } as unknown as BrainEngine;
 
 describe('strict-regex blast radius — patterns.ts + synthesize.ts (codex r2 P1-D)', () => {

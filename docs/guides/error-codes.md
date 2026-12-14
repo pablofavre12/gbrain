@@ -4,9 +4,43 @@
 Every gbrain error carries a stable `code`. Read `code` first and fall back to `error`
 (older servers send only `error`); then follow `fix.next` as described in
 [AGENT_OPERATOR_v1](../protocol/AGENT_OPERATOR_v1.md). Exit codes are in [exit codes](exit-codes.md).
-Offline, `gbrain errors <code>` prints the same row and `gbrain errors --changed` the legacy pairs.
+Offline, `gbrain errors <code>` prints the full row and `gbrain errors --changed` lists legacy pairs.
+For all 1004 codes with full `why`, `next step`, `verify`, and override details, see the
+[Error codes catalog](../reference/error-codes-catalog.md).
 
 **Say to your agent:** *"gbrain returned an error code I don't recognize. Look it up and tell me what to do."*
+
+## Error classes
+
+| Class | Default actor | Meaning |
+|---|---|---|
+| `caller` | agent | The request itself was wrong or no longer matches the brain; nothing was changed. |
+| `consent` | user | The step needs the user's decision before it runs. |
+| `retryable` | agent | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. |
+| `unavailable` | agent | A capability this request needs is not configured or not reachable on this brain. |
+| `server` | host_admin | The server failed; this is not a caller mistake. |
+| `host_only` | host_admin | Only the operator of the brain host can change what blocks this. |
+
+## Common errors
+
+| Code | Class | Exit | Retryable | Meaning |
+|---|---|---|---|---|
+| [`no_brain`](../reference/error-codes-catalog.md#no_brain) | caller | 1 | no | No brain is configured on this machine. |
+| [`brain_missing`](../reference/error-codes-catalog.md#brain_missing) | unavailable | 1 | no | The configured PGLite datastore (the host brain's, or the selected mount's) is not at its path, or its folder is empty (an unmounted drive or a moved folder?), so doctor refused before connecting and created nothing in the folder. |
+| [`database_error`](../reference/error-codes-catalog.md#database_error) | server | 1 | no | The brain database could not be reached or refused the operation. |
+| [`pglite_busy`](../reference/error-codes-catalog.md#pglite_busy) | retryable | 1 | yes | Another gbrain process holds this PGLite brain's single-writer lock. |
+| [`not_found`](../reference/error-codes-catalog.md#not_found) | caller | 1 | no | The requested resource does not exist or is not visible to this caller. |
+| [`page_not_found`](../reference/error-codes-catalog.md#page_not_found) | caller | 1 | no | No page with that slug exists in the selected source. |
+| [`invalid_params`](../reference/error-codes-catalog.md#invalid_params) | caller | 2 | no | A parameter is missing, has the wrong type, or has an invalid value. |
+| [`permission_denied`](../reference/error-codes-catalog.md#permission_denied) | host_only | 1 | no | This caller is not authorized for the operation. |
+| [`insufficient_scope`](../reference/error-codes-catalog.md#insufficient_scope) | host_only | 1 | no | The connection lacks the OAuth scope the operation requires. |
+| [`invalid_fence`](../reference/error-codes-catalog.md#invalid_fence) | caller | 1 | no | A facts or takes fence in the page cannot be imported without dropping or guessing rows, so the page (or the file) was not written. |
+| [`write_pending`](../reference/error-codes-catalog.md#write_pending) | retryable | 10 | yes | The write was accepted and is still pending; it may commit later. |
+| [`rate_limited`](../reference/error-codes-catalog.md#rate_limited) | retryable | 1 | yes | The request was rate-limited; retry after the stated delay. |
+| [`unavailable`](../reference/error-codes-catalog.md#unavailable) | unavailable | 1 | no | A required dependency or capability cannot serve this request. |
+| [`unknown_tool`](../reference/error-codes-catalog.md#unknown_tool) | caller | 1 | no | The named tool does not exist or is not callable on this connection. |
+| [`revision_changed`](../reference/error-codes-catalog.md#revision_changed) | caller | 1 | no | The page changed since the cursor or chunk id was issued, so that position no longer names the same text. |
+| [`result_too_large`](../reference/error-codes-catalog.md#result_too_large) | caller | 1 | no | The tool's result is larger than this connection can carry in one response, so it was replaced by this error; nothing was cut. |
 
 ## Legacy `error` values
 
@@ -15,3743 +49,471 @@ Under contract v1 an `error` value never changes. Where a surface sends a legacy
 
 | `error` (frozen) | `code` (canonical) | Meaning |
 |---|---|---|
-| `AMBIGUOUS_PAGE_REF` | `ambiguous_page_ref` | The slug identifies pages in more than one authorized source. |
-| `DOCUMENT_VERSION_CONFLICT` | `document_version_conflict` | The document identity, sequence or hash does not match the current page. |
-| `invalid_params` | `fact_withdrawn` | `remember` refused a claim that was explicitly forgotten for this subject (wire `invalid_params`, message prefix `fact_withdrawn:`); nothing was saved. |
-| `permission_denied` | `insufficient_scope` | The connection lacks the OAuth scope the operation requires. |
-| `invalid_params` | `invalid_fence` | A facts or takes fence in the page cannot be imported without dropping or guessing rows, so the page (or the file) was not written. |
-| `invalid_params` | `not_found` | The requested resource does not exist or is not visible to this caller. |
-| `page_identity_changed` | `page_not_found` | No page with that slug exists in the selected source. |
-| `invalid_params` | `page_too_large_for_inline` | The whole page does not fit one result on this connection, so get_page did not return its body. |
-| `invalid_params` | `result_too_large` | The tool's result is larger than this connection can carry in one response, so it was replaced by this error; nothing was cut. |
-| `invalid_params` | `revision_changed` | The page changed since the cursor or chunk id was issued, so that position no longer names the same text. |
-| `permission_denied` | `trusted_local_only` | The operation runs only from the trusted local CLI on the brain host; no MCP connection can call it. |
-| `unknown_operation` | `unknown_tool` | The named tool does not exist or is not callable on this connection. |
-
-## Codes
-
-### access_command_failed
-
-<a id="access_command_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: access command failed. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### access_denied_test_user
-
-<a id="access_denied_test_user"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: access denied test user. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### access_env_missing
-
-<a id="access_env_missing"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: access env missing. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### acknowledgment_unavailable
-
-<a id="acknowledgment_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This batch is unknown or outside the retained replay window. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### admin_policy_enforced
-
-<a id="admin_policy_enforced"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: admin policy enforced. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### ambient_capture_off
-
-<a id="ambient_capture_off"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| memory.auto_writeback no longer allows this ambient capture lane, so facts extracted from captured session text were dropped before admission. | An explicit off (or an incoherent setting) applies to every capture-lane fact request admitted after the change, including one whose provider call was already in flight; requests admitted earlier still publish. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/ambient-writeback.md#capture-lanes-and-the-off-switch](../../docs/guides/ambient-writeback.md#capture-lanes-and-the-off-switch)
-
-### ambiguous_id
-
-<a id="ambiguous_id"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The legacy id matches multiple readable pages. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### ambiguous_page_ref
-
-<a id="ambiguous_page_ref"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The slug identifies pages in more than one authorized source. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### ambiguous_ref
-
-<a id="ambiguous_ref"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A page reference in a rating matches pages in more than one source of that answer. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/retrieval-feedback.md#ambiguous_ref](../../docs/guides/retrieval-feedback.md#ambiguous_ref)
-
-### ambiguous_skill
-
-<a id="ambiguous_skill"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This name belongs to multiple authorized sources. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### answer_not_yours
-
-<a id="answer_not_yours"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The rated answer was returned to a different client. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/retrieval-feedback.md#answer_not_yours](../../docs/guides/retrieval-feedback.md#answer_not_yours)
-
-### answer_pending
-
-<a id="answer_pending"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The rated answer is still being recorded; retry in a few seconds. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/retrieval-feedback.md#answer_pending](../../docs/guides/retrieval-feedback.md#answer_pending)
-
-### answer_unavailable
-
-<a id="answer_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The rated answer is not recorded: unknown, dropped, or older than the retention window. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/retrieval-feedback.md#answer_unavailable](../../docs/guides/retrieval-feedback.md#answer_unavailable)
-
-### api_not_enabled
-
-<a id="api_not_enabled"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: api not enabled. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### approval_required
-
-<a id="approval_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The change needs the owner's explicit approval before it can proceed. | The step needs the user's decision before it runs. | Stop and ask the user; re-run only with the authorization the message names. | user | `repeat the read that failed` | 1 | no |
-
-### autopilot_job_owned_by_other_brain
-
-<a id="autopilot_job_owned_by_other_brain"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The autopilot job is bound to a different brain. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### backup_dump_failed
-
-<a id="backup_dump_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| `gbrain backup create` could not dump the PGLite data dir: an entry PGLite cannot read (a socket, FIFO or symlink that is not a dead gbrain socket) is still inside it. | The backup removes only gbrain's own IPC sockets, and only when nothing listens on them; a live gbrain socket, a foreign socket or FIFO, or a symlink is left in place and named in the message, because the database lock proves no other PGLite owner, not who owns an arbitrary endpoint. | Stop the process that uses each named entry (or move the entry out of the data dir), then rerun the same `gbrain backup create` command. Do not delete an entry something is still listening on. Run: gbrain doctor --json | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/in-agent-setup.md#6-back-up-the-complete-local-database](../../docs/guides/in-agent-setup.md#6-back-up-the-complete-local-database)
-
-### benchmark_duplicate_task_id
-
-<a id="benchmark_duplicate_task_id"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Benchmark duplicate task id. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_empty
-
-<a id="benchmark_empty"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The benchmark file has no tasks. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_exists
-
-<a id="benchmark_exists"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A benchmark already exists at the target path. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_judge_llm_no_rubric
-
-<a id="benchmark_judge_llm_no_rubric"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Benchmark judge llm no rubric. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_judge_qrels_no_expected
-
-<a id="benchmark_judge_qrels_no_expected"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Benchmark judge qrels no expected. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_judge_rule_no_checks
-
-<a id="benchmark_judge_rule_no_checks"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Benchmark judge rule no checks. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_judge_unknown_kind
-
-<a id="benchmark_judge_unknown_kind"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Benchmark judge unknown kind. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_malformed
-
-<a id="benchmark_malformed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A benchmark row is not valid JSON. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_missing_judge
-
-<a id="benchmark_missing_judge"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Benchmark missing judge. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_missing_task
-
-<a id="benchmark_missing_task"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Benchmark missing task. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_missing_task_id
-
-<a id="benchmark_missing_task_id"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Benchmark missing task id. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_not_found
-
-<a id="benchmark_not_found"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The benchmark file cannot be read. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_rule_check_bad_arg
-
-<a id="benchmark_rule_check_bad_arg"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Benchmark rule check bad arg. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_rule_check_malformed
-
-<a id="benchmark_rule_check_malformed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Benchmark rule check malformed. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### benchmark_rule_check_unknown_op
-
-<a id="benchmark_rule_check_unknown_op"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Benchmark rule check unknown op. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### bootstrap_empty
-
-<a id="bootstrap_empty"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The benchmark bootstrap produced no tasks. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### bootstrap_pending_review
-
-<a id="bootstrap_pending_review"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The bootstrapped benchmark awaits human review. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### bridge_ownership_conflict
-
-<a id="bridge_ownership_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The private local CLI registration is invalid. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### bucket_not_found
-
-<a id="bucket_not_found"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The configured storage bucket does not exist. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### budget_below_recent_runtime
-
-<a id="budget_below_recent_runtime"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The cycle's remaining budget fits fewer reflections than dream patterns needs at the recorded runtime, so the in-cycle run was skipped before any spend. | An in-cycle patterns run is sized from dream.patterns.last_run; a run that cannot finish in the budget would spend tokens and be killed. | Run `gbrain dream --phase patterns` outside the cycle after the user agrees to the paid run (it is not budget-limited and records its cost), or reset the record with `gbrain config unset dream.patterns.last_run`. | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/dream-patterns.md#budget-sizing](../../docs/guides/dream-patterns.md#budget-sizing)
-
-### budget_unsatisfiable
-
-<a id="budget_unsatisfiable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Reserved by MEMORY_VERBS v1; never returned. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### cache_quota_exceeded
-
-<a id="cache_quota_exceeded"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Retained shared-skill revisions reached this installation's local cache quota. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/shared-brain-skills.md#troubleshoot-leave-and-recover](../../docs/guides/shared-brain-skills.md#troubleshoot-leave-and-recover)
-
-### cancelled
-
-<a id="cancelled"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The write was cancelled before it committed. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### capacity_paused
-
-<a id="capacity_paused"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A managed sync passed its capacity preflight, then a cumulative write cap (or the background pause line) refused its next admission, so the drain stopped resumable with its cursor and accepted writes intact; nothing failed. | Another writer used the capacity the preflight counted on. Request ids never free, so only the brain host's reversible config raise resumes an ids pause; receipt bytes also free as receipts compact. | Run the gbrain config set the drain report names on the brain host (gbrain doctor --only persistence_capacity --json prints it), then rerun the same gbrain sync; it resumes at the stored cursor. | host_admin | `gbrain doctor --json` | 1 | no |
-
-Reasons: `lifetime_ids`, `terminal_bytes`.
-
-More: [docs/guides/write-refusals.md#drain-capacity-paused](../../docs/guides/write-refusals.md#drain-capacity-paused)
-
-### catalog_capacity_exceeded
-
-<a id="catalog_capacity_exceeded"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The shared-skills catalog visible to this connection exceeds the delivery limits. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/shared-brain-skills.md#troubleshoot-leave-and-recover](../../docs/guides/shared-brain-skills.md#troubleshoot-leave-and-recover)
-
-### catalog_unavailable
-
-<a id="catalog_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Shared skill storage is not ready on this brain. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### changed_since_preview
-
-<a id="changed_since_preview"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The file changed after its repair was previewed, so nothing was written. | A repair writes exactly the bytes the operator approved; it binds approval to the previewed file hash and refuses when the file moved on. | Preview the repair again, review the new proposal, and approve its new hash. | agent | `repeat the read that failed` | 1 | no |
-
-### checkpoint_missing
-
-<a id="checkpoint_missing"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The approved source plan is missing; do not restart from a different revision. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### checkpoint_validation_timeout
-
-<a id="checkpoint_validation_timeout"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Validating the managed-sync checkpoint timed out. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### chronicle_skipped
-
-<a id="chronicle_skipped"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Automatic event extraction (auto_chronicle) skipped or failed this page; `reason` says why and `fix`, when present, is the next step. | A capability this request needs is not configured or not reachable on this brain. | Read the receipt or doctor `auto_chronicle` check: its `why` explains the reason and its `fix`, when present, is the next step (paid fixes need the user's agreement). | agent | `gbrain doctor --json` | 1 | no |
-
-Reasons: `auto_chronicle_off`, `auto_chronicle_invalid`, `slug_bound_client`, `operation_bound_client`, `no_extract`, `history`, `not_yet_happened`, `too_short`, `dream_generated`, `no_write_decision`, `not_chronicle_shaped`, `already_extracted`, `superseded`, `daily_limit`, `judge_llm_unavailable`, `no_pricing`, `budget_exhausted`, `campaign_exhausted`, `judge_chat_error`, `judge_truncated`, `judge_parse_failed`, `malformed_proposal`, `publish_error`, `judge_refused`, `page_missing`, `no_events`, `future_dated`, `date_imprecise`, `no_chat_provider`.
-
-More: [docs/guides/life-chronicle.md#skip-and-failure-codes](../../docs/guides/life-chronicle.md#skip-and-failure-codes)
-
-### chunkless_pages_healable
-
-<a id="chunkless_pages_healable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Live pages have body text but no chunk rows, so search cannot read their body. | A page written without the chunking step (an enrichment stub, an interrupted write) has nothing for search to match; `gbrain embed --stale` chunks it first, which makes paid embedding calls. | List them with `gbrain pages unsearchable --state chunkless_healable --json`, then run `gbrain embed --stale --catch-up --yes` once embedding spend is approved. Run: gbrain pages unsearchable --state chunkless_healable --json | agent | `gbrain doctor --only embedding_state --json` | 1 | no |
-
-More: [docs/guides/troubleshooting.md#embedding-state](../../docs/guides/troubleshooting.md#embedding-state)
-
-### claim_already_used
-
-<a id="claim_already_used"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: claim already used. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### client_json_unreadable
-
-<a id="client_json_unreadable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: client json unreadable. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### client_json_wrong_type
-
-<a id="client_json_wrong_type"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: client json wrong type. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### client_shape_invalid
-
-<a id="client_shape_invalid"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: client shape invalid. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### code_callees_requires_symbol
-
-<a id="code_callees_requires_symbol"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| code-callees requires a symbol name. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### code_callers_requires_symbol
-
-<a id="code_callers_requires_symbol"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| code-callers requires a symbol name. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### code_def_requires_symbol
-
-<a id="code_def_requires_symbol"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| code-def requires a symbol name. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### code_refs_requires_symbol
-
-<a id="code_refs_requires_symbol"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| code-refs requires a symbol name. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### code_reused
-
-<a id="code_reused"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: code reused. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### colon_slug_windows_write_through
-
-<a id="colon_slug_windows_write_through"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A colon slug cannot be written through on Windows. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/write-refusals.md#colon_slug_windows_write_through](../../docs/guides/write-refusals.md#colon_slug_windows_write_through)
-
-### command_failed
-
-<a id="command_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The command failed before it wrote its JSON result. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### commit_lock_busy
-
-<a id="commit_lock_busy"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Another writer held the checkout's commit lock for the whole wait, so nothing was committed. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/shared-checkout-git.md#outcomes](../../docs/guides/shared-checkout-git.md#outcomes)
-
-### commit_paths_invalid
-
-<a id="commit_paths_invalid"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The commit was refused before staging: no paths, a path outside the checkout, the whole checkout, or a path git would not stage. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/shared-checkout-git.md#outcomes](../../docs/guides/shared-checkout-git.md#outcomes)
-
-### concurrent_write
-
-<a id="concurrent_write"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A managed sync import raced a database-only write to the same page, so the file is held and the page keeps the database version; neither was overwritten. | The page's live revision was written by a committed non-sync request after the import was frozen, so the Git file and the database genuinely diverge; choosing either silently would lose the other. | Preview the reconciliation with gbrain sources reconcile <source> <slug> --preview, resolve it with the user, then run gbrain sources retry-held <source> and gbrain sync --source <source> --no-pull. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/write-refusals.md#concurrent_write](../../docs/guides/write-refusals.md#concurrent_write)
-
-### config_error
-
-<a id="config_error"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A required configuration value or directory is missing or invalid. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### confirmation_required
-
-<a id="confirmation_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The command needs the user's authorization before it runs; nothing was changed. | The step needs the user's decision before it runs. | Stop and ask the user; re-run only with the authorization the message names. | user | `repeat the read that failed` | 3 | no |
-
-### conflicting_source_scope
-
-<a id="conflicting_source_scope"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| --source and --all-sources were both given. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### connection_lost
-
-<a id="connection_lost"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The managed sync drain lost its database connection three times in a row without committing a page in between, so it stopped where the cursor stands; nothing is recorded against the source. | A pooler drop (ECONNABORTED, ECONNRESET, ETIMEDOUT, EPIPE) is a transport fault, not a page fault: the drain reconnects and retries at 5, 15 and 45 seconds, and the frozen manifest and cursor stay as they are. Three consecutive drops with no progress mean the database is unreachable from here for now. | Check the database URL and pooler (gbrain doctor --json), then rerun the same gbrain sync; it resumes at the stored cursor without re-freezing the manifest. | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/write-refusals.md#drain-connection-lost](../../docs/guides/write-refusals.md#drain-connection-lost)
-
-### connector_account_changed
-
-<a id="connector_account_changed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The connector credential resolves to a different account than the source is pinned to. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### connector_fence_below_timeline
-
-<a id="connector_fence_below_timeline"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A stored page carries a fence the connector render cannot preserve. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### connector_holds_exhausted
-
-<a id="connector_holds_exhausted"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The source holds the maximum number of failed items; its cursor did not advance. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### connector_intent_outdated
-
-<a id="connector_intent_outdated"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The connector request no longer matches the stored connector intent. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### consent_required
-
-<a id="consent_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A paid step is waiting for the user's opt-in, so it was skipped and nothing was spent. | A dream-cycle phase that a database-config schema pack newly declares (extract_atoms, synthesize_concepts) did not run before this release; resolving the pack correctly must not start paid model calls on its own (#6393). | Ask the user; with their agreement run gbrain config set cycle.<phase>.enabled true (the phase skip names the exact command). Run: gbrain schema active --json | agent | `repeat the read that failed` | 1 | no |
-
-### consent_timeout
-
-<a id="consent_timeout"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: consent timeout. | The step needs the user's decision before it runs. | Stop and ask the user; re-run only with the authorization the message names. | user | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### consumers_without_heartbeat
-
-<a id="consumers_without_heartbeat"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Running write claims on this host are stamped by a process that writes no `persistence_consumers` heartbeat row, so its liveness and mode cannot be read. | Every full consumer on this release renews a heartbeat row every 10 s; a claim owner with no row is a gbrain process from before the heartbeat table (an older `serve`, jobs worker or sync CLI), which also never defers to the resident consumer, so the host may run two full consumers until it is upgraded. | Upgrade and restart the process whose pid the check names (its kind and gbrain version come from the claim stamp); until then the host runs its consumer beside the resident one. Run: gbrain sources writer status --json | agent | `gbrain doctor --only consumers_without_heartbeat --json` | 1 | no |
-
-More: [docs/guides/troubleshooting.md#consumers-without-heartbeat](../../docs/guides/troubleshooting.md#consumers-without-heartbeat)
-
-### content_conflict
-
-<a id="content_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The expected source, page identity or content hash changed. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### content_rejected
-
-<a id="content_rejected"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The content-sanity gate rejected the content because the operator set `content_sanity.junk_disposition` to `reject`. | A junk-pattern or operator-literal hit is refused instead of quarantined under that setting, so the page was not written. The same content refuses on every retry. | Remove the matched junk from the file, or switch `content_sanity.junk_disposition` back to `quarantine` (a user decision), then import it again. | agent | `repeat the read that failed` | 1 | no |
-
-### content_repair_needs_human
-
-<a id="content_repair_needs_human"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The content-repair model could not decide whether a held file and the page its frontmatter `slug:` names are the same page, so nothing was written and a person decides which keeps the slug. | A `frontmatter_slug_conflict` hold that the deterministic rules cannot clear (the named page exists and shares a type or a title word with the file) goes to the judgment model; `needs_human` is its answer when the shown frontmatter, headings, opening lines and cross-mentions do not decide identity. Removing the `slug:` line on a guess would mint a second page for the same thing, and merging on a guess would fold two different things together, so gbrain records the verdict on the hold as codes and slugs, retries nothing until the file changes, and the rest of the source keeps syncing. | Show the user the paragraph gbrain sources status <id> --json renders for the hold (the path and the two slugs). If the two differ, remove the slug: line of the file; if they are one page, merge the unique sections into the page that keeps the slug and delete the other file; then commit and run gbrain sync --source <id> --no-pull. Run: gbrain sources status '{source_id}' --json | user | `gbrain sources status '{source_id}' --json` | 1 | no |
-
-More: [docs/guides/write-refusals.md#content_repair_needs_human](../../docs/guides/write-refusals.md#content_repair_needs_human)
-
-### core_budget_exceeded
-
-<a id="core_budget_exceeded"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The write would push always-loaded core memory over its brain-wide character budget or page limit. | Core pages enter every session's prompt in every harness, so their total size is capped on the write path. | Correct the request using the message above, then retry. Run: gbrain core status --json | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/core-memory.md#budget](../../docs/guides/core-memory.md#budget)
-
-### core_delete_owner_only
-
-<a id="core_delete_owner_only"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A remote caller tried to delete an always-loaded core page; only the owner can remove pages from core. | The step needs the user's decision before it runs. | Stop and ask the user; re-run only with the authorization the message names. | user | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/core-memory.md#owner-only](../../docs/guides/core-memory.md#owner-only)
-
-### core_mark_owner_only
-
-<a id="core_mark_owner_only"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A remote caller tried to change always_load or core_priority; only the owner designates core pages. | The step needs the user's decision before it runs. | Stop and ask the user; re-run only with the authorization the message names. | user | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/core-memory.md#owner-only](../../docs/guides/core-memory.md#owner-only)
-
-### core_remote_edit_refused
-
-<a id="core_remote_edit_refused"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Remote edits to always-loaded core pages are refused by memory.core.remote_edit. | The step needs the user's decision before it runs. | Stop and ask the user; re-run only with the authorization the message names. | user | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/core-memory.md#remote-edits](../../docs/guides/core-memory.md#remote-edits)
-
-### cost_cap_exceeded
-
-<a id="cost_cap_exceeded"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The run reached its cost cap before finishing. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### cost_preview_requires_yes
-
-<a id="cost_preview_requires_yes"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Cost preview requires yes. | The step needs the user's decision before it runs. | Stop and ask the user; re-run only with the authorization the message names. | user | `repeat the read that failed` | 1 | no |
-
-### cursor_incarnation_retired
-
-<a id="cursor_incarnation_retired"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| An unfinished managed sync cursor of this source was recorded under a source incarnation the source no longer has (it was re-pointed at a new checkout, or removed and added again), so no current sync selects or resumes it. | The cursor key digests the incarnation; every incarnation-joined reader drops the old rows while the local ledger mirror and the source-id-only cursor read still showed them. Retiring the bookkeeping says nothing about whether the current source's files are imported. | Preview gbrain repair managed-sync-orphans --source <id> and apply it with the hash it prints; then gbrain sync status --source <id> --json shows the current cursor, if any. Run: gbrain repair managed-sync-orphans --source '{source_id}' | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/repair.md#managed-sync-orphans](../../docs/guides/repair.md#managed-sync-orphans)
-
-### cycle_failed
-
-<a id="cycle_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The maintenance (dream) cycle failed, or a phase threw and was contained so later phases could run. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### d_sel_too_small
-
-<a id="d_sel_too_small"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The selection split has too few tasks for meaningful validation. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### database_error
-
-<a id="database_error"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The brain database could not be reached or refused the operation. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### deep_health_probe_failed
-
-<a id="deep_health_probe_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The pooled `SELECT 1` of `/health?deep=1` did not answer: an earlier probe is still pending, it timed out, or it failed. | The deep probe runs through the ordinary pooled dispatch, where handler statements wait, so a saturated or wedged pool fails it while plain /health (a reserved idle connection) may still answer 200. One deep probe runs per engine at a time. | Retry in a few seconds; if it keeps failing, run gbrain doctor --json from a fresh process to check the database and pooler, then restart this gbrain serve. | agent | `repeat the read that failed` | 1 | yes |
-
-Reasons: `pending`, `timeout`, `error`.
-
-More: [docs/ENGINES.md#serve-deep-health](../../docs/ENGINES.md#serve-deep-health)
-
-### deleted_page_chunks_overdue
-
-<a id="deleted_page_chunks_overdue"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Chunks of pages soft-deleted longer than the purge window (72h) are still stored. | Search never reads them; the purge lifecycle (`gbrain pages purge-deleted`, the autopilot purge phase) hard-deletes such pages and their chunks. The purge is brain-wide and irreversible, so it needs the user. | Preview with `gbrain pages purge-deleted --dry-run --json`, then run `gbrain pages purge-deleted --yes` once the user agrees. Run: gbrain pages purge-deleted --dry-run --json | agent | `gbrain doctor --only embedding_state --json` | 1 | no |
-
-More: [docs/guides/troubleshooting.md#embedding-state](../../docs/guides/troubleshooting.md#embedding-state)
-
-### delta_cursor_upgrade_required
-
-<a id="delta_cursor_upgrade_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A since/since_slug delta call reached more undelivered facts at one timestamp than that cursor can page; repeat the call with the opaque cursor. | The legacy cursor is a single timestamp, so facts that share one can only be paged by fact id, which next_cursor.cursor carries. Nothing was skipped and no cursor moved. | Repeat the delta call with the cursor from fix (next_cursor.cursor) instead of since/since_slug, and keep passing next_cursor.cursor afterwards. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/ambient-recall.md#replay-after-a-degraded-wake](../../docs/guides/ambient-recall.md#replay-after-a-degraded-wake)
-
-### demo_graph_failed
-
-<a id="demo_graph_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The fictional graph did not verify. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### demo_import_failed
-
-<a id="demo_import_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The fictional page did not import successfully. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### demo_verification_failed
-
-<a id="demo_verification_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Expected ownership or decision provenance is missing. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### derived_cap_exhausted
-
-<a id="derived_cap_exhausted"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Paid work stopped at the cost cap derived from its estimate; the run is resumable. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### destination_not_ready
-
-<a id="destination_not_ready"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The destination brain is not initialized for this operation. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### dirty_tree
-
-<a id="dirty_tree"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Commit or stash canonical skill edits before optimization. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### doctor_tier_unavailable
-
-<a id="doctor_tier_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The remote serve cannot answer this doctor tier or check for this client, so the thin client ran nothing. | A serve older than the doctor ops tier does not advertise run_doctor's tier and only parameters or get_brain_health, and a token without admin scope cannot call run_doctor; the thin client never falls back to the full report. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. Run: gbrain doctor --tier ops --json | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/troubleshooting.md#doctor-ops-tier](../../docs/guides/troubleshooting.md#doctor-ops-tier)
-
-### document_version_conflict
-
-<a id="document_version_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The document identity, sequence or hash does not match the current page. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### drain_stalled
-
-<a id="drain_stalled"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A managed sync drain stopped `blocked` because its head write made no progress (no committed receipt and no step advance) for the whole stall window. | A renewed lease is not progress: the detector keys on the head claim's phase and step. With a live owner on this host the drain prints `stalled <N>s on <step>` from the allowance (budget plus 30 s) and keeps going; it stops only when `persistence.preparation_ceiling_ms` passes without the root being released, or when that owner's heartbeat row reads wedged (`cause: owner_wedged_here`, with the owner's kind, pid and nonce and `retry_after_ms` to the ceiling, after which the owner frees the root and the next pass holds the entry). A lapsed claim (`owner_missing`) stops at once unless this host owns the checkout and a live full consumer can reclaim it, which gets one more window. `drain.stall.cause` names which. | Inspect the writer with gbrain sources writer status --source <id> --json (read-only: the owner process, its step and what it waits on, and the next action). Before the ceiling (`next.safe_to_loop` true) rerun next.command after retry_after_ms; past it, or with a wedged owner, restart the named owner process on the brain host and rerun the same sync. Run: gbrain sources writer status --source '{source_id}' --json | host_admin | `gbrain doctor --only managed_sync_not_moving --json` | 1 | no |
-
-Reasons: `owner_wedged_here`, `owner_missing`, `preparation_overdue`, `publication_overdue`, `no_progress`, `no_admission`.
-
-More: [docs/guides/write-refusals.md#drain-stalled](../../docs/guides/write-refusals.md#drain-stalled)
-
-### dream_breaker_tripped
-
-<a id="dream_breaker_tripped"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A dream synthesize or patterns submission died (or, for patterns, was cancelled at its timeout after paid work) the breaker limit of times within 24 hours, so it was not submitted again. | A run that keeps dying keeps paying; the breaker stops resubmitting until the cause is fixed and the key is reset. Patterns count per source (`dream:patterns:source:<id>`) whatever reflections each run read, and a completed run resets that count. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. Run: gbrain doctor --only dream_paid_loop --json | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/operations/spend-controls.md#dream-paid-loop-breaker-dreambreakermax_dead_submissions](../../docs/operations/spend-controls.md#dream-paid-loop-breaker-dreambreakermax_dead_submissions)
-
-### effect_not_failed
-
-<a id="effect_not_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Only a failed, non-running embedding effect can be explicitly retried. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### embedding_auth_failed
-
-<a id="embedding_auth_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The embedding provider rejected the credentials. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/write-refusals.md#embedding_auth_failed](../../docs/guides/write-refusals.md#embedding_auth_failed)
-
-### embedding_budget_below_worst_case
-
-<a id="embedding_budget_below_worst_case"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The embedding migration cap is below its worst-case cost; nothing was changed. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### embedding_configuration
-
-<a id="embedding_configuration"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The brain's embedding configuration is invalid. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### embedding_disabled
-
-<a id="embedding_disabled"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Embeddings are disabled on this brain. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### embedding_failed
-
-<a id="embedding_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Computing embeddings for the content failed. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### embedding_model_mismatch
-
-<a id="embedding_model_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The configured provider does not match the active embedding column. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### embedding_plane_split
-
-<a id="embedding_plane_split"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Embedding plane split. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### embedding_state_unknown
-
-<a id="embedding_state_unknown"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The ops tier could not count embedding state: the active embedding column has no covering partial index, and the ops tier never scans. | Without an index on `WHERE <active column> IS NULL`, counting vector-less chunks means a full table scan, which the bounded ops tier refuses. | Run the standard tier (`gbrain doctor --only embedding_state --json`) for exact counts. Run: gbrain doctor --only embedding_state --json | agent | `gbrain doctor --only embedding_state --json` | 1 | no |
-
-More: [docs/guides/troubleshooting.md#embedding-state](../../docs/guides/troubleshooting.md#embedding-state)
-
-### embedding_storage_unavailable
-
-<a id="embedding_storage_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Embedding policy or claim storage is temporarily unavailable. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### embedding_unavailable
-
-<a id="embedding_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The provider returned an incomplete embedding batch. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### embedding_unconfigured
-
-<a id="embedding_unconfigured"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The selected brain has no verifiable text embedding model and dimensions. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### embedding_width_mismatch
-
-<a id="embedding_width_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The embedding model cannot produce the width of the brain's vector column; nothing was changed. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### engine_graduated
-
-<a id="engine_graduated"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A client opened a PGLite brain that moved to Postgres; its old path holds a tombstone. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/move-to-postgres.md#graduated-datastore](../../docs/guides/move-to-postgres.md#graduated-datastore)
-
-### eval_suite_unwired
-
-<a id="eval_suite_unwired"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| `gbrain eval run-all` was asked for a suite it does not run in-process (longmemeval or replay); nothing ran. | run-all runs only wired suites (brainbench). Recording a skipped run and exiting 0 would read as a completed sweep with no numbers behind it. | Run each requested suite with its own command (`gbrain eval longmemeval <dataset.jsonl> --mode <mode> --record`, `gbrain eval replay --mode <mode>`), once per mode, or drop it from --suites. | agent | `repeat the read that failed` | 1 | no |
-
-### export_limit
-
-<a id="export_limit"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This migration is bounded to 5,000 active pages per source; split or use a reviewed bulk export. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### extraction_failed
-
-<a id="extraction_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The accepted atom extraction failed (malformed output, or a response stopped before the end); a new attempt needs approval. | The drain retries a failed managed atom batch on its own up to 3 times per content (then holds it, code held_failed); this code reports a failed explicit retry, or a failure the drain cannot attribute to a checkpoint, so the same input is not paid for again without approval. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### extractor_identity_mismatch
-
-<a id="extractor_identity_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The approved extractor differs from the installed extractor; this receipt cannot resume or admit another revision. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### fact_already_expired
-
-<a id="fact_already_expired"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The fact had already expired before this write. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### fact_not_found
-
-<a id="fact_not_found"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Fact not found. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### fact_withdrawn
-
-<a id="fact_withdrawn"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| `remember` refused a claim that was explicitly forgotten for this subject (wire `invalid_params`, message prefix `fact_withdrawn:`); nothing was saved. | A forgotten claim stays withdrawn: remembering the same normalized text does not restore it, and a claim forgotten without an entity is withdrawn for every entity. The additive `withdrawn` object (`at`, `subject`: an entity slug or `all_entities`, `visibility`) says when and how widely the exact claim was forgotten; it covers that exact claim only, and its absence carries no meaning. | Do not retry the same text. Tell the user the claim was forgotten (withdrawn.at, withdrawn.subject); if it is still true, remember it in new words. To link a fact saved without an entity, remember it with entity and replaces set to its fact id instead of forgetting it. | agent | `repeat the read that failed` | 1 | no |
-
-### facts_absorb_write_refused
-
-<a id="facts_absorb_write_refused"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Facts absorb refused the write. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/write-refusals.md#facts_absorb_write_refused](../../docs/guides/write-refusals.md#facts_absorb_write_refused)
-
-### facts_backstop_skipped
-
-<a id="facts_backstop_skipped"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A page write queued no automatic fact extraction; the receipt's `facts_backstop.skipped` reason says why (a `kind:<type>` reason names a page type that is not extracted). | A capability this request needs is not configured or not reachable on this brain. | Nothing failed. `opted_out` means the page frontmatter sets `facts_backstop: false`; remove that line and save the page to extract it. Run: gbrain get --source '{source_id}' -- '{slug}' | agent | `gbrain doctor --json` | 1 | no |
-
-Reasons: `opted_out`, `quarantined`, `body_unchanged`, `extraction_disabled`, `dream_generated`, `subagent_namespace`, `too_short`, `no_parsed_page`, `slug_bound_client`, `operation_bound_client`, `not_imported`, `backstop_error`.
-
-More: [docs/guides/concurrent-writes.md#facts-backstop](../../docs/guides/concurrent-writes.md#facts-backstop)
-
-### facts_drain_deferred
-
-<a id="facts_drain_deferred"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The automatic facts drain left queued facts-absorb jobs waiting; `reason` says why and `fix`, when present, is the next step. Nothing is dropped: the jobs run on a later drain. | A capability this request needs is not configured or not reachable on this brain. | Read doctor `facts_drain`: its message names the cause and its fix the next step (raising a spend cap is paid; ask the user first). Run: gbrain doctor --only facts_drain --json | agent | `gbrain doctor --json` | 1 | no |
-
-Reasons: `no_key`, `extraction_unavailable`, `budget_exhausted`, `daily_budget_exhausted`, `job_over_budget`, `no_pricing`, `provider_halted`, `drain_error`.
-
-More: [docs/guides/facts-drain.md#deferrals](../../docs/guides/facts-drain.md#deferrals)
-
-### facts_drain_job_failed
-
-<a id="facts_drain_job_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A facts-absorb job failed inside the automatic facts drain; it retries with backoff until its attempts run out. | The server failed; this is not a caller mistake. | Read doctor `facts_drain`: its message names the cause and its fix the next step (raising a spend cap is paid; ask the user first). Run: gbrain doctor --only facts_drain --json | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/facts-drain.md#deferrals](../../docs/guides/facts-drain.md#deferrals)
-
-### facts_payload_expired
-
-<a id="facts_payload_expired"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The accepted fact extraction failed and its retained payload has expired. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### feedback_disabled
-
-<a id="feedback_disabled"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Retrieval feedback is off (or not learning) on this brain, so ratings are not recorded. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/retrieval-feedback.md#feedback_disabled](../../docs/guides/retrieval-feedback.md#feedback_disabled)
-
-### feedback_not_authorized
-
-<a id="feedback_not_authorized"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This caller may not change the brain's shared ranking for that source. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/retrieval-feedback.md#feedback_not_authorized](../../docs/guides/retrieval-feedback.md#feedback_not_authorized)
-
-### fence_unrenderable
-
-<a id="fence_unrenderable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A legacy fact row was not adopted into its page's facts fence because the fence codec reads the rendered row back as something other than the stored fact. | The fence trims a claim, folds CRLF to LF, reads `~~x~~` as a struck row and `<br>` as a line break; a claim the codec would change by more than whitespace cannot be written into the fence without changing what it says, so the row stays a legacy row (active and searchable, nothing is lost) and is counted by doctor fence_integrity as unrenderable_legacy_facts. The same code names a planned adoption whose rendered fence does not read back as its facts; that is a gbrain planning defect, not caller input. | Nothing to fix in the page: the rows stay active and searchable. Report the page slug and the reason class with the gbrain version; do not forget or expire a row to clear this count. Run: gbrain doctor --only fence_integrity --json | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/write-refusals.md#fence_unrenderable](../../docs/guides/write-refusals.md#fence_unrenderable)
-
-### fetch_failed
-
-<a id="fetch_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Fetching the upstream failed. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/write-refusals.md#fetch_failed](../../docs/guides/write-refusals.md#fetch_failed)
-
-### file_removed_during_scan
-
-<a id="file_removed_during_scan"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A file lint listed was removed before lint read it, so it was not linted. | Another process deleted or renamed the file during the run; lint reports it and continues with the remaining files. | Re-run gbrain lint on the same target; it lints the files present now. | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/repair.md#file-removed-during-scan](../../docs/guides/repair.md#file-removed-during-scan)
-
-### file_too_large
-
-<a id="file_too_large"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The file is over the import size limit (5 MB for Markdown and code, 10 MiB for any sync read), so it was not imported. | Size limits bound parsing, chunking and embedding cost. The same bytes refuse on every retry. | Split the file into smaller files, or leave it out of the source (sync.exclude), then sync or import again. | agent | `repeat the read that failed` | 1 | no |
-
-### fix_not_writable
-
-<a id="fix_not_writable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A gbrain lint fix was not applied because the file refused the write (EACCES, EPERM or EROFS); the file was left unchanged. | Lint repairs files in place, and this file's permissions or a read-only mount stopped the write; lint reports it and continues with the remaining files. | Make the file writable by the user running gbrain, or pass its directory or file name to gbrain lint --exclude, then lint again. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/repair.md#fix-not-writable](../../docs/guides/repair.md#fix-not-writable)
-
-### follow_approval_required
-
-<a id="follow_approval_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Following a brain's shared skills needs the user's explicit follow approval. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/shared-brain-skills.md#approve-publication-following-and-editing-separately](../../docs/guides/shared-brain-skills.md#approve-publication-following-and-editing-separately)
-
-### forget_requires_owner
-
-<a id="forget_requires_owner"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A remote caller asked to forget a fact more trusted than its own writes, so nothing was forgotten and the owner was asked instead. | Lower-trust writers cannot overwrite, supersede or forget what the owner confirmed or curated (#5575 guarded supersession). The request became a trust proposal the owner can accept on the brain host; forget's frozen expired meaning is unchanged because nothing expired. | Do not retry. Tell the user the fact needs their decision and give them the command in fix (gbrain trust confirm <proposal_ref> on the brain host). | user | `repeat the read that failed` | 3 | no |
-
-### frontmatter_slug_conflict
-
-<a id="frontmatter_slug_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The file's frontmatter `slug:` names a different page than its path does. | The path decides a file's page; a conflicting declared slug would overwrite or fork another page, so the file is refused until one of them changes. | Remove the `slug:` line or make it match the path, then commit and sync again. | agent | `repeat the read that failed` | 1 | no |
-
-### full_resync_required
-
-<a id="full_resync_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The catalog cursor is invalid or expired. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### gate_failed
-
-<a id="gate_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The eval gate found retrieval regressions or correctness below its thresholds. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### ghost_mass_delete_refused
-
-<a id="ghost_mass_delete_refused"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| gbrain repair ghost-pages refused to soft-delete more than half of a source's file-backed pages; nothing was changed. | The sync mass-delete valve (#2828) applied to ghost pages: that many missing canonical files almost always means the checkout is the wrong path, unmounted or half-cloned, not that the files were deleted. | Check the source checkout on its owner host first. If removing these pages is genuinely intended, ask the user, then rerun the same apply command with GBRAIN_ALLOW_MASS_RECONCILE=1. Run: gbrain sources writer status --source '{source_id}' --json | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/repair.md#ghost-pages](../../docs/guides/repair.md#ghost-pages)
-
-### ghost_storage_unknown
-
-<a id="ghost_storage_unknown"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Ghost pages of a source cannot be classified because its canonical checkout cannot be read reliably; nothing was listed or changed. | A page is never reported or removed as a ghost while its file may only be unreadable: a missing or non-directory root (storage_unavailable), or a stat error, an invalid gbrain.yml or an inconclusive page check (ambiguous_storage), fails closed. | Inspect the source checkout on its owner host (writer status shows its root), fix it, then preview gbrain repair ghost-pages --source <id> again. Run: gbrain sources writer status --source '{source_id}' --json | agent | `gbrain doctor --json` | 1 | no |
-
-Reasons: `storage_unavailable`, `ambiguous_storage`.
-
-More: [docs/guides/repair.md#ghost-pages](../../docs/guides/repair.md#ghost-pages)
-
-### git_branch_unborn
-
-<a id="git_branch_unborn"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The canonical checkout's branch has no commit yet, so Git durability has nothing to build on. | A Git effect commits on top of HEAD and pushes the branch; on an unborn branch (a fresh `init --git` root) there is no HEAD to commit on and no ref to push, so enabling durability would park every effect. The database is unaffected. | Make the first commit on the branch on the brain host (git add -A && git commit -m "Initial brain"), then rerun gbrain sources writer git-durability <source> --enable. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### git_checkout_required
-
-<a id="git_checkout_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The canonical root is not inside a Git checkout, so its Git effects have nothing to commit to. | Only the operator of the brain host can change what blocks this. | Initialize the root as a Git repository with a first commit and a remote on the brain host, then rerun; a database-only source needs no Git durability. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### git_detached_head
-
-<a id="git_detached_head"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The canonical checkout is on a detached HEAD, so a push would target the wrong ref. | Only the operator of the brain host can change what blocks this. | Check out the branch the remote should track (git switch <branch>) on the brain host, then rerun. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### git_index_locked
-
-<a id="git_index_locked"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Another Git process holds the canonical checkout index lock. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### git_index_stale
-
-<a id="git_index_stale"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Git index stale. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### git_operation_in_progress
-
-<a id="git_operation_in_progress"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A rebase, merge, cherry-pick or revert is in progress in the checkout, so gbrain will not commit or move it. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/shared-checkout-git.md#stuck-rebase](../../docs/guides/shared-checkout-git.md#stuck-rebase)
-
-### git_push_unavailable
-
-<a id="git_push_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The canonical commit is durable locally; its push will retry. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### git_target_unsafe
-
-<a id="git_target_unsafe"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Git cannot identify the existing canonical file by its native spelling. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### git_unavailable
-
-<a id="git_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A git command did not complete. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### graduation_drain_timeout
-
-<a id="graduation_drain_timeout"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Queued or running writes did not drain within --drain-timeout; the move stopped before copying and the source is unchanged. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 11 | yes |
-
-Reasons: `progressing`, `blocked`.
-
-More: [docs/guides/move-to-postgres.md#drain](../../docs/guides/move-to-postgres.md#drain)
-
-### graduation_embedding_dimension_mismatch
-
-<a id="graduation_embedding_dimension_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| An existing, non-empty target database has a different embedding column layout than the brain being moved. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/move-to-postgres.md#embeddings](../../docs/guides/move-to-postgres.md#embeddings)
-
-### graduation_foreign_host_binding
-
-<a id="graduation_foreign_host_binding"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A source's worktree is owned by another host, so this host cannot move it to Postgres. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/move-to-postgres.md#hosts](../../docs/guides/move-to-postgres.md#hosts)
-
-### graduation_in_progress
-
-<a id="graduation_in_progress"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Another process is moving this brain to Postgres; neither engine may be opened until it finishes. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 75 | yes |
-
-More: [docs/guides/move-to-postgres.md#in-progress](../../docs/guides/move-to-postgres.md#in-progress)
-
-### graduation_interrupted
-
-<a id="graduation_interrupted"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| An engine graduation stopped before it finished and no process owns it. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/move-to-postgres.md#resume](../../docs/guides/move-to-postgres.md#resume)
-
-### graduation_rollback_writes_lost
-
-<a id="graduation_rollback_writes_lost"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Rolling back to PGLite would drop changes made on Postgres since the move. | The step needs the user's decision before it runs. | Stop and ask the user; re-run only with the authorization the message names. | user | `repeat the read that failed` | 1 | no |
-
-Reasons: `user_data`, `security_changes`.
-
-More: [docs/guides/move-to-postgres.md#rollback](../../docs/guides/move-to-postgres.md#rollback)
-
-### graduation_source_writer_held
-
-<a id="graduation_source_writer_held"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A live serve or daemon holds the PGLite brain and did not hand it over to the move. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/ENGINES.md#graduation-writer-held](../../docs/ENGINES.md#graduation-writer-held)
-
-### graduation_split_brain
-
-<a id="graduation_split_brain"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A different brain appeared at the graduated brain's old path; the target is withheld from authority until the user decides. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/move-to-postgres.md#split-brain](../../docs/guides/move-to-postgres.md#split-brain)
-
-### graduation_target_auth_failed
-
-<a id="graduation_target_auth_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The target database rejected the credentials recorded for this move. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/move-to-postgres.md#credentials](../../docs/guides/move-to-postgres.md#credentials)
-
-### graduation_target_ddl_unreachable
-
-<a id="graduation_target_ddl_unreachable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The target's direct (schema) connection is unreachable or names a different database than its main URL. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/move-to-postgres.md#ddl-connection](../../docs/guides/move-to-postgres.md#ddl-connection)
-
-### graduation_target_not_empty
-
-<a id="graduation_target_not_empty"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The target database already holds data that is not this move's. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/move-to-postgres.md#target-not-empty](../../docs/guides/move-to-postgres.md#target-not-empty)
-
-### graduation_target_unsupported
-
-<a id="graduation_target_unsupported"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The target database is missing a prerequisite (server version, vector extension with halfvec, CREATE privilege or a matching column). | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-Reasons: `server_version`, `vector`, `halfvec`, `create_privilege`, `column`, `env_override`.
-
-More: [docs/guides/move-to-postgres.md#target-requirements](../../docs/guides/move-to-postgres.md#target-requirements)
-
-### graduation_unclassified_table
-
-<a id="graduation_unclassified_table"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A database has a relation the graduation inventory does not classify, so moving it could lose data. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-Reasons: `newer_schema`, `missing_inventory_row`.
-
-More: [docs/guides/move-to-postgres.md#inventory](../../docs/guides/move-to-postgres.md#inventory)
-
-### graduation_unsupported_platform
-
-<a id="graduation_unsupported_platform"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Moving a brain with write history to Postgres is not available on this platform yet. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/move-to-postgres.md#platforms](../../docs/guides/move-to-postgres.md#platforms)
-
-### graduation_verify_failed
-
-<a id="graduation_verify_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The moved copy did not verify against the source; the target stays fenced and the source stays authoritative. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-Reasons: `count`, `digest`, `sequence`, `fk`, `trigger`, `relation_set`, `replay`, `doctor`.
-
-More: [docs/guides/move-to-postgres.md#verify](../../docs/guides/move-to-postgres.md#verify)
-
-### graph_incomplete
-
-<a id="graph_incomplete"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Source relationship reconciliation is incomplete. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### harness_hook_duplicates
-
-<a id="harness_hook_duplicates"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A harness hook carrier wires one Claude Code event more than once with this install's own entries (marked or not), so the hook fires twice per event. | Claude Code can drop the `_gbrain` marker when it rewrites settings.json; installs before wave 11 then appended a second set on every re-run. | Correct the request using the message above, then retry. Run: gbrain doctor --only bootstrap_harness_health --json | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/bootstrap.md#harness_hook_duplicates](../../docs/guides/bootstrap.md#harness_hook_duplicates)
-
-### harness_hook_unowned
-
-<a id="harness_hook_unowned"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A hook entry looks like gbrain's harness hook but is not this install's exact command, so gbrain left it in place. | An unmarked entry is deleted only when its command is exactly what this install (or its receipt) wrote; an edited command or another install's launcher is never removed, and removal is not reported complete while it remains. | Correct the request using the message above, then retry. Run: gbrain bootstrap harness --status | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/bootstrap.md#harness_hook_unowned](../../docs/guides/bootstrap.md#harness_hook_unowned)
-
-### head_blocked
-
-<a id="head_blocked"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The queued write at the head of a managed source cannot be claimed by any consumer, and its blocker needs an operator; a managed sync drain stops `drain_stalled` with `cause: head_blocked` and `blocked_by` names the predicate. | #6543: the drain used to wait the whole no-progress window and print a constant `claimable here: no`. The head probe evaluates each predicate of the claim query for the head itself. Only intervention-required blockers stop the drain, after one governor tick of confirmation: a refresh fence no refresh process holds, or a running request ahead held by a process that reports restart_required. Live blockers (a foreground publication, a lapsed lease, a refresh or recovery making progress) keep the progress-aware wait. | Run next.fix: for refresh_fence resume the refresh (gbrain sources refresh <source> --resume); for zombie_publication restart the named gbrain process on the brain host. Then rerun the same sync. Run: gbrain sources writer status --source '{source_id}' --json | host_admin | `gbrain doctor --json` | 1 | no |
-
-Reasons: `refresh_fence`, `zombie_publication`.
-
-More: [docs/guides/write-refusals.md#head-blocked](../../docs/guides/write-refusals.md#head-blocked)
-
-### held_failed
-
-<a id="held_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A managed atom origin (a page or transcript) failed atom extraction 3 times on the same content, so the drain stopped retrying it; doctor `extract_atoms_held_failed` lists it with its last request id. | Every automatic attempt is a paid model call. After MAX_DETERMINISTIC_FAILURES completed failures of one content the origin leaves the atom backlog instead of being paid for every cycle; editing the content starts a new count, and an explicit retry runs it again. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. Run: gbrain doctor --only extract_atoms_held_failed --json | agent | `gbrain doctor --json` | 1 | no |
-
-### held_out_overlaps_benchmark
-
-<a id="held_out_overlaps_benchmark"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Held out overlaps benchmark. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### held_out_required_for_bundled
-
-<a id="held_out_required_for_bundled"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Held out required for bundled. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### host_identity_mismatch
-
-<a id="host_identity_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This process's `host.json` identity differs from the identity that owns the binding although both resolve on this machine, so writes that need the owner read it as another host. | Host identity is a file under the persistence home: a job worker or container launched with a different `HOME` or `GBRAIN_HOME` mints a new `host.json` and sees the binding as another host's (`owner_unavailable`, `host_mismatch`), so its maintenance writes never reach the owner. The check names both files and the environment each was minted under (`minted_under`, `unknown` for a file minted before it was recorded); re-deriving the identity would re-own every existing binding, so the fix is the environment, never the file. | Set GBRAIN_HOME on the supervisor of the process to the owner's home (the value the check prints; config appends .gbrain itself) and restart it; never edit or delete a host.json. Run: gbrain doctor --only host_identity_mismatch --json | host_admin | `gbrain doctor --only host_identity_mismatch --json` | 1 | no |
-
-More: [docs/guides/troubleshooting.md#host-identity-mismatch](../../docs/guides/troubleshooting.md#host-identity-mismatch)
-
-### idempotency_conflict
-
-<a id="idempotency_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The request_id already belongs to a different accepted operation. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### independent_principal_required
-
-<a id="independent_principal_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This local CLI principal already owns another source/destination for this harness. | The step needs the user's decision before it runs. | Stop and ask the user; re-run only with the authorization the message names. | user | `repeat the read that failed` | 1 | no |
-
-### insufficient_scope
-
-<a id="insufficient_scope"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The connection lacks the OAuth scope the operation requires. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### integrate_conflict
-
-<a id="integrate_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Local and remote commits changed the same file; nothing was merged and the checkout is unchanged. | The step needs the user's decision before it runs. | Stop and ask the user; re-run only with the authorization the message names. | user | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/shared-checkout-git.md#conflicts](../../docs/guides/shared-checkout-git.md#conflicts)
-
-### internal
-
-<a id="internal"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A memory verb failed on the server; this is not a caller mistake. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### internal_error
-
-<a id="internal_error"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The server failed while running the operation; this is not a caller mistake. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### interrupted
-
-<a id="interrupted"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The operation was interrupted by a signal before it finished. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 130 | no |
-
-### invalid_acknowledgment
-
-<a id="invalid_acknowledgment"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The shared-skills delivery acknowledgment does not match a batch issued to this enrollment. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/shared-brain-skills.md#troubleshoot-leave-and-recover](../../docs/guides/shared-brain-skills.md#troubleshoot-leave-and-recover)
-
-### invalid_client
-
-<a id="invalid_client"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: invalid client. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### invalid_connector_text
-
-<a id="invalid_connector_text"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Invalid connector text. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### invalid_fence
-
-<a id="invalid_fence"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A facts or takes fence in the page cannot be imported without dropping or guessing rows, so the page (or the file) was not written. | Facts and takes fences are the page's structured rows. Importing a fence that does not parse, repeats a marker or reuses a row number would silently drop or renumber rows, so coordinated writers refuse it and managed sync holds the one file while the rest of the source syncs. | A refused write: fix the fence the message names (fence, section and rows; the reason says what is wrong) and send the page again with a new request_id, or write rows with remember / takes_add. A held file or stored page: the maintenance run repairs it; preview it now with gbrain repair fences --source <id> on the brain host. | agent | `repeat the read that failed` | 1 | no |
-
-Reasons: `header_unmapped`, `no_header`, `row_before_header`, `short_row`, `extra_cells`, `claim_split`, `holder_unresolved`, `missing_begin`, `split_rows`, `unclosed_trailing_content`, `unclosed_ambiguous_tail`, `tail_exposure_approval`, `marker_near_miss`, `repeated_marker`, `takes_in_facts`, `superseded_ambiguous`, `enum_unmapped`, `weight_missing`, `holder_missing`, `confidence_out_of_range`, `claim_value_invalid`, `takes_kind_unsupported`, `unparseable`, `row_collision`, `quoted_fence_rows`, `stored_row_collision`, `withdrawn_claim_in_malformed_fence`, `target_fence_malformed`, `prepare_time`, `normalizer_failed`, `llm_unavailable`, `llm_empty`, `llm_refused`, `llm_malformed`, `llm_truncated`, `llm_declined`, `llm_disabled`, `no_measured_model`, `budget_exhausted`, `no_pricing`, `ledger_unavailable`, `owner_unavailable`, `owner_cli_required`, `host_mismatch`, `transfer_in_progress`, `clone_in_progress`, `incarnation_changed`, `local_path_missing`, `coordination_path_missing`, `sync_in_progress`, `time_budget`, `changed_since_read`, `changed_since_preview`, `still_invalid`, `claim_changed`, `row_number_changed`, `visibility_loosened`, `row_count_changed`, `cell_changed`, `protection_loosened`.
-
-More: [docs/guides/write-refusals.md#invalid_fence](../../docs/guides/write-refusals.md#invalid_fence)
-
-### invalid_frontmatter
-
-<a id="invalid_frontmatter"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The file's YAML frontmatter cannot be read without guessing, so it was not imported. | gbrain imports frontmatter it can read exactly (quoting an unquoted value at most). Guessing could store a wrong title, merge a duplicate, or read a protected key such as `visibility` as a broader value. | Fix the named line in the file (one line per key, the whole value quoted), then commit and sync or import again. | agent | `repeat the read that failed` | 1 | no |
-
-Reasons: `yaml_parse`, `needs_interpretation`, `ambiguous_identity_key`, `ambiguous_protected_key`.
-
-### invalid_grant_clock_skew
-
-<a id="invalid_grant_clock_skew"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: invalid grant clock skew. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### invalid_grant_revoked
-
-<a id="invalid_grant_revoked"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: invalid grant revoked. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### invalid_grant_testing_expiry
-
-<a id="invalid_grant_testing_expiry"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: invalid grant testing expiry. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### invalid_params
-
-<a id="invalid_params"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A parameter is missing, has the wrong type, or has an invalid value. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 2 | no |
-
-### invalid_rating
-
-<a id="invalid_rating"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A rating must be an integer from 1 to 5. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/retrieval-feedback.md#invalid_rating](../../docs/guides/retrieval-feedback.md#invalid_rating)
-
-### invalid_receipt
-
-<a id="invalid_receipt"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A company-source ingestion receipt input failed validation inside gbrain; nothing was written. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/company-brain-ingestion.md#resume-and-verify](../../docs/guides/company-brain-ingestion.md#resume-and-verify)
-
-### invalid_receipt_transition
-
-<a id="invalid_receipt_transition"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| An ingestion receipt cannot skip a phase or complete while files failed, writes are pending or verification failed. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/company-brain-ingestion.md#resume-and-verify](../../docs/guides/company-brain-ingestion.md#resume-and-verify)
-
-### invalid_request
-
-<a id="invalid_request"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| submit_agent over the local CLI: use `gbrain agent run` instead. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### invalid_source
-
-<a id="invalid_source"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The source argument or source state is invalid for this operation. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### invalid_source_pin
-
-<a id="invalid_source_pin"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The .gbrain-source pin names an invalid source id. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### invalid_source_uri
-
-<a id="invalid_source_uri"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The page has a stored file source_uri that cannot be resolved to a local filesystem path. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### invalid_token
-
-<a id="invalid_token"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The bearer token is missing, invalid, or revoked. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### invalid_write_wait
-
-<a id="invalid_write_wait"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Invalid write wait. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### keyword_candidates_incomplete
-
-<a id="keyword_candidates_incomplete"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Hybrid search's CJK keyword arm hit its deadline or candidate cap on a large corpus, so some keyword matches can be missing. | The CJK fallback is an unindexed LIKE scan; the arm is bounded so a large brain cannot stall every hybrid search. An incomplete keyword search is not evidence of absence. | Narrow the search with --source-id (MCP source_id), or ask the user to raise search.cjk_keyword_deadline_ms. Run: gbrain config get search.cjk_keyword_deadline_ms | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/multi-language-fts.md#cjk-keyword-budget](../../docs/guides/multi-language-fts.md#cjk-keyword-budget)
-
-### knock_on_exhausted
-
-<a id="knock_on_exhausted"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A managed sync kept re-freezing a page that only waited on another page of the same sync, and stopped at its limit because that earlier page still did not commit. | A page cancelled or refused only because an earlier page of its sync did not commit published nothing, so the sync re-freezes it under a fresh request by itself; the limit stops a loop when the earlier page keeps failing. | Read gbrain sync status --source <id> --json: last_error.root_cause names the request that keeps failing. Fix that request, or raise sync.knock_on_refreeze_limit / sync.knock_on_run_limit, then rerun the same sync. Run: gbrain sync status --source '{source_id}' --json | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/sync-unblock-runbook.md#decision-table](../../docs/guides/sync-unblock-runbook.md#decision-table)
-
-### legacy_job_selection_invalid
-
-<a id="legacy_job_selection_invalid"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The legacy job selection is invalid. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/repair.md#legacy-job-selection-invalid](../../docs/guides/repair.md#legacy-job-selection-invalid)
-
-### legacy_jobs_active
-
-<a id="legacy_jobs_active"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Legacy jobs are still active. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/repair.md#legacy-jobs-active](../../docs/guides/repair.md#legacy-jobs-active)
-
-### local_conflict
-
-<a id="local_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A local file or registration conflicts with the requested change. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### lock_busy
-
-<a id="lock_busy"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Another process holds the lock this command needs. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### loops_extraction_skipped
-
-<a id="loops_extraction_skipped"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A Google sweep or the managed catch-up queued no paid loop extraction; the sync summary's `skipped_reason` says why. Nothing failed and the email pages still imported. | Extraction is gated before any model call: a kill switch, a missing chat provider, the day's spend cap (`loops.extraction_max_usd_per_day`, default $2.00; `spend_cap_zero` means the user set it to 0), or an exclusion label (`g_loops_exclude_labels` / `loops.extraction_exclude_labels`) that did not resolve against the account's labels, which fails closed until a sweep resolves it. | Read the reason. `daily_spend_cap` clears at the next UTC day or when the user raises `loops.extraction_max_usd_per_day`; `excluded_label_unresolved` names the label token to fix in `gbrain sources status <id>` or `gbrain config get loops.extraction_exclude_labels`; the threads are extracted on their next touch or by `gbrain sync --source <id> --full`. Run: gbrain sync status --source '{source_id}' --json | agent | `gbrain config get loops.extraction_max_usd_per_day` | 1 | no |
-
-Reasons: `no_candidates`, `extraction_disabled`, `chat_unavailable`, `enqueue_failed`, `daily_spend_cap`, `spend_cap_zero`, `excluded_label`, `excluded_label_unresolved`.
-
-More: [docs/guides/open-loops.md#two-detectors](../../docs/guides/open-loops.md#two-detectors)
-
-### maintenance_backpressure
-
-<a id="maintenance_backpressure"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Managed maintenance stopped admitting requests because this writer's outstanding requests, reserved receipt bytes or permanent request ids would pass 80% of their limit; nothing more was submitted. | Each page of a maintenance run publishes as its own request under the local CLI writer the user's own CLI writes share. Stopping at 80% leaves room for those writes: reserved receipt bytes free only when receipts compact, request ids never. | Wait briefly, then retry the same request (writes: reuse the same request_id). Run: gbrain sources writer status --source '{source_id}' --json | agent | `gbrain doctor --only persistence_capacity --json` | 12 | yes |
-
-More: [docs/guides/write-refusals.md#maintenance_backpressure](../../docs/guides/write-refusals.md#maintenance_backpressure)
-
-### maintenance_lock_busy
-
-<a id="maintenance_lock_busy"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A source-scoped dream cycle skipped its brain-wide phases because another cycle (usually autopilot maintenance) holds the shared gbrain-cycle lease; its source phases still ran. | Brain-wide phases (synthesize, patterns, embed, purge and the other mixed or global phases) must not run twice at once, so a cycle that cannot take gbrain-cycle runs only the phases its own source lease covers. | Nothing is lost: the holder runs those phases itself. To run one now, wait until the lease is released, then re-run `gbrain dream --phase <phase>` (LLM-backed phases spend; ask the user first). Run: gbrain status --section locks --json | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/cron-schedule.md#dream-beside-autopilot](../../docs/guides/cron-schedule.md#dream-beside-autopilot)
-
-### managed_failure_unsettled
-
-<a id="managed_failure_unsettled"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The recorded managed sync failure is not settled by the imported state, so it was not acknowledged. | Acknowledging removes a failure record only when the file it failed on is already imported unchanged (or deleted in both the commit and the brain); anything else would hide content that never reached the brain. | Resume or retry the sync the failure names (gbrain sync status --source <id> --json shows it), then acknowledge again if the record remains. | agent | `repeat the read that failed` | 1 | no |
-
-### managed_pull_skipped
-
-<a id="managed_pull_skipped"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The managed pull was skipped. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/write-refusals.md#managed_pull_skipped](../../docs/guides/write-refusals.md#managed_pull_skipped)
-
-### managed_sync_flag_refused
-
-<a id="managed_sync_flag_refused"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A managed source refuses --skip-failed and --include-gitignored: managed sync keeps every failed-receipt and ignored-file guard, so the run was refused before anything ran. | --skip-failed would acknowledge a failed receipt instead of retrying it, and --include-gitignored would import files Git ignores; neither has a managed meaning. `detail` names the flag. | Rerun the same gbrain sync command without the named flag; fix a failed file and retry it with --retry-failed, or commit an ignored file to sync it. Run: gbrain sources status --json | agent | `gbrain sources status --json` | 1 | no |
-
-More: [docs/guides/write-refusals.md#managed_sync_flag_refused](../../docs/guides/write-refusals.md#managed_sync_flag_refused)
-
-### managed_sync_not_moving
-
-<a id="managed_sync_not_moving"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A managed source has unfinished sync work and a live consumer on its owner host, but no committed `managed_sync_*` receipt and no head step advance for longer than `persistence.preparation_ceiling_ms`. | Process liveness is not data movement: `/health` ok, a live pid and `sync_running: true` all held while one deployment moved nothing for weeks. `sources status --json` carries `data_moving`, `not_moving_since` and `movement_state` per source (`parked` when no drain or full consumer is live, informational), doctor warns with this code and counts it against the score, `serve` prints one notice when a source flips, and `gbrain sources writer movement` judges a window after a restart and exits 1 with this code (`reason: movement_check`) when pending work does not move. | Run gbrain sources writer status --source <id> --json (read-only): its next_action names the owner process, the step it is parked on and whether to wait or restart it. After the fix, gbrain sources writer movement proves the data moves again. Run: gbrain sources writer status --source '{source_id}' --json | host_admin | `gbrain doctor --only managed_sync_not_moving --json` | 1 | no |
-
-Reasons: `movement_check`.
-
-More: [docs/guides/troubleshooting.md#managed-sync-not-moving](../../docs/guides/troubleshooting.md#managed-sync-not-moving)
-
-### manual_only_skipped
-
-<a id="manual_only_skipped"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| An automatic remediation run (`gbrain onboard --auto`, `doctor --remediate`, MCP `run_onboard`, autopilot) did not submit a manual-only step: the schema-pack upgrade (`unify-types`) or the paid takes bootstrap (`extract-takes-from-pages`). | A pack upgrade retypes pages and switches the brain's schema pack, and the takes bootstrap pays a model per page; both are the user's one-time decision, so only the user submits them. A job of that kind an earlier run already queued is listed in `queued_jobs` and still runs unless cancelled. | Show the user the step and its `fix.command` (`gbrain jobs submit <job> --follow`, with `--params` when the step has them); the user runs it after reviewing `gbrain onboard --check`. Cancel a listed queued job with `gbrain jobs cancel <id>` if the user does not want it. Run: gbrain jobs list --status waiting | user | `repeat the read that failed` | 1 | no |
-
-### membership_inactive
-
-<a id="membership_inactive"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The shared-skills enrollment epoch was left or superseded. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/shared-brain-skills.md#membership-inactive-after-a-re-enrollment](../../docs/guides/shared-brain-skills.md#membership-inactive-after-a-re-enrollment)
-
-### membership_not_found
-
-<a id="membership_not_found"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This principal has no shared-skills membership with that installation id. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/shared-brain-skills.md#troubleshoot-leave-and-recover](../../docs/guides/shared-brain-skills.md#troubleshoot-leave-and-recover)
-
-### merge_recommended
-
-<a id="merge_recommended"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The content-repair model judged a held file and the page its frontmatter `slug:` names to be the same page, so gbrain recommends merging them instead of removing the slug line; nothing was written. | A `frontmatter_slug_conflict` hold whose two sides describe the same person, company or topic is a duplicate, and the deterministic repair (delete the `slug:` line) would mint a second page for it. gbrain does not merge pages by itself yet (a lossless merge needs a coordinated two-page write with both revisions, withdrawal and metadata preservation; it ships separately), so the lane records the recommendation on the hold as codes and slugs (`meta.content_repair`: the canonical slug that keeps the page), `gbrain sync status` renders a paragraph for a person, and nothing retries it until the file changes. | Show the user the paragraph gbrain sources status <id> --json renders for the hold (the path, the canonical slug and the recommendation). After they agree, merge the unique sections of the duplicate into the canonical page, delete the duplicate file, commit, and run gbrain sync --source <id> --no-pull; the hold clears on that sync. Run: gbrain sources status '{source_id}' --json | user | `gbrain sources status '{source_id}' --json` | 1 | no |
-
-More: [docs/guides/write-refusals.md#merge_recommended](../../docs/guides/write-refusals.md#merge_recommended)
-
-### method_not_allowed
-
-<a id="method_not_allowed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The HTTP method is not allowed on this endpoint. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### migration_declined
-
-<a id="migration_declined"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| An explicit apply-migrations --migration named a migration the brain's config declines, so nothing was run or written. | The migration's opt-out key (for v0.53.0: shared_skills.migration.enabled=false) is brain-level config shared by every machine on that database; an explicit run from one machine would rewrite config for all of them, so the runner refuses instead of overriding the owner's choice. Ordinary runs skip a declined migration and list it as declined. | Do not retry. Tell the user the migration is declined on this brain and give them the fix command (gbrain config set <key> true) if they want it to run; --list --json shows it declined. | user | `repeat the read that failed` | 3 | no |
-
-### migration_failed
-
-<a id="migration_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A migration orchestrator failed, so the migration chain stopped; finished migrations stay recorded. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-Reasons: `orchestrator_failed`, `orchestrator_threw`, `ledger_write_failed`, `preview_failed`, `schema_failed`.
-
-### migration_lease_lost
-
-<a id="migration_lease_lost"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This apply-migrations run's own migration lease no longer matched its fence, so it stopped before the next migration. | The lease row still names this process (pid and host), but the fenced refresh matched no row: the direct and main database connections may reach different databases, or the row was rewritten. The details say whether the acquisition token and acquisition time still match (never the token itself). Run `gbrain doctor --json` and report it (#6028). | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### migrations_pending
-
-<a id="migrations_pending"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Schema migrations are behind (or could not be confirmed at head), or an orchestrator migration is wedged, so the command did not report success. | apply-migrations reasons: not_applied: the run had no --yes (or --non-interactive), so it did not apply the schema migrations; the fix applies them with --yes. still_behind: an authorized run tried them and they did not apply; another --yes repeats the failure, so run `gbrain doctor --json` and report. schema_unreadable: the schema version could not be read back after the orchestrators ran, so the run cannot confirm it reached head; report it. wedged: an orchestrator migration ended partial three or more times in a row, so runs skip it until a person fixes the cause and clears it with --force-retry. Each failure names the migrations still pending. | not_applied: apply them with `gbrain apply-migrations --yes`. still_behind or schema_unreadable: run `gbrain doctor --json` and report it to the user; another --yes repeats the failure. wedged: ask the user, fix the cause in ~/.gbrain/upgrade-errors.jsonl, then `gbrain apply-migrations --force-retry <version>` and `gbrain apply-migrations --yes`. | agent | `repeat the read that failed` | 1 | no |
-
-Reasons: `not_applied`, `still_behind`, `schema_unreadable`, `wedged`.
-
-### migrations_running
-
-<a id="migrations_running"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Another apply-migrations run holds the migration orchestration lock. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 75 | yes |
-
-### missing_source_scope
-
-<a id="missing_source_scope"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A remote tool call reached dispatch without a resolved source scope; the shared default source is refused. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### missing_source_value
-
-<a id="missing_source_value"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A source flag was given without a value. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### models_strict_violation
-
-<a id="models_strict_violation"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A configured model is not allowed under models strict mode. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### no_brain
-
-<a id="no_brain"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| No brain is configured on this machine. | The request itself was wrong or no longer matches the brain; nothing was changed. | Run `gbrain init --pglite --no-embedding` to create a local keyless brain (or `gbrain init --help` for hosted and Postgres options). | agent | `repeat the read that failed` | 1 | no |
-
-### no_pricing
-
-<a id="no_pricing"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| gbrain has no price for the model, so a user-set cost cap cannot be enforced. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/write-refusals.md#no_pricing](../../docs/guides/write-refusals.md#no_pricing)
-
-### no_refresh_token
-
-<a id="no_refresh_token"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: no refresh token. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### no_routing_eval
-
-<a id="no_routing_eval"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The skill has no routing-eval rows to bootstrap a benchmark from. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### no_skill_md
-
-<a id="no_skill_md"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The skill directory has no SKILL.md. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### no_worker
-
-<a id="no_worker"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| No worker is running for this queue, so a queued job would wait until something runs it. | PGLite brains have no background worker (the database is single-writer), and a Postgres queue needs a running `gbrain jobs work` or supervisor. Queuing without one leaves the job waiting with no error. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### no_worker_surface
-
-<a id="no_worker_surface"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| No worker surface. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### not_a_git_repo
-
-<a id="not_a_git_repo"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The source path must contain committed Git content. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### not_connected
-
-<a id="not_connected"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: not connected. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### not_found
-
-<a id="not_found"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The requested resource does not exist or is not visible to this caller. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### not_owner_host
-
-<a id="not_owner_host"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This host does not own the source's active canonical worktree, so ghost pages (live pages whose canonical file is missing) cannot be checked or removed here; nothing was changed. | Whether a page's canonical file is missing is only known on the host that holds the source's checkout; another host would read its own disk. | Run gbrain repair ghost-pages --source <id> in a terminal on the source's canonical owner host (writer status names it). Run: gbrain sources writer status --source '{source_id}' --json | agent | `gbrain doctor --json` | 1 | no |
-
-Reasons: `not_owner_host`, `not_applicable`.
-
-More: [docs/guides/repair.md#ghost-pages](../../docs/guides/repair.md#ghost-pages)
-
-### overlapping_path
-
-<a id="overlapping_path"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Sources cannot claim overlapping canonical directories. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### owner_unavailable
-
-<a id="owner_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The source's canonical owner cannot run this write or maintenance step right now; `reason` says which condition. | A managed source publishes only through the host that owns its checkout. `host_mismatch`: another host id owns it (two GBRAIN_HOME identity files on one machine look the same; both ids are printed, and a retry on this host cannot help). `transfer_in_progress`: the worktree is draining for a writer transfer; `clone_in_progress`: a topology clone is recovering it; both clear by themselves. `binding_missing`, `incarnation_changed`, `local_path_missing` and `coordination_path_missing` name an incomplete or outdated registration. `not_sent` / `outcome_unknown`: the local owner's IPC lane did not take the write, or lost its acknowledgment. `detail: unbound_source`: on Postgres the source has a checkout but no canonical owner, a configuration state rather than a transient one (not retryable); in classic mode the write path is the file, a commit and `gbrain sync`. | Read gbrain sources writer status --source <id> --json on the brain host. A transfer or clone in progress: wait and retry. host_mismatch: run the step on the owner host, or give the worker and the shell one GBRAIN_HOME; never copy or regenerate host.json. Nothing claims or transfers ownership to run maintenance. | agent | `repeat the read that failed` | 1 | yes |
-
-Reasons: `host_mismatch`, `transfer_in_progress`, `clone_in_progress`, `binding_missing`, `incarnation_changed`, `coordination_path_missing`, `local_path_missing`, `not_sent`, `outcome_unknown`.
-
-More: [docs/guides/troubleshooting.md#owner-unavailable](../../docs/guides/troubleshooting.md#owner-unavailable)
-
-### page_identity_changed
-
-<a id="page_identity_changed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The page was deleted or replaced while the operation ran. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. Run: gbrain get --source '{source_id}' -- '{slug}' | agent | `repeat the read that failed` | 1 | no |
-
-### page_not_found
-
-<a id="page_not_found"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| No page with that slug exists in the selected source. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. Run: gbrain get --source '{source_id}' -- '{slug}' | agent | `repeat the read that failed` | 1 | no |
-
-### page_projection_conflict
-
-<a id="page_projection_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Another worker installed a newer search projection of the page while this command prepared its own. | The projection guard keeps the newer installation instead of overwriting it; the canonical page revision did not change. | Re-run the same command; it re-reads the current projection. If it conflicts again, wait for the other worker to finish. | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/repair.md#page-projection-conflict](../../docs/guides/repair.md#page-projection-conflict)
-
-### page_shrink_refused
-
-<a id="page_shrink_refused"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| put_page refused to replace a large page with content much smaller than the stored body; nothing was written. | Above the inline read size (mcp.inline_body_bytes, 256 KB) a get_page read returns a window, not the body, so a replacement far smaller than the page is most often a window sent back as the whole page, which would delete the unread rest. | Change part of the page with edit_page (revision from get_page body: 'none'). Pass allow_shrink: true only when the smaller content is the intended complete page. Run: gbrain get --source '{source_id}' -- '{slug}' | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/windowed-reads.md#page_shrink_refused](../../docs/guides/windowed-reads.md#page_shrink_refused)
-
-### page_too_large_for_inline
-
-<a id="page_too_large_for_inline"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The whole page does not fit one result on this connection, so get_page did not return its body. | A result is measured as the complete encoded frame; a body over the connection's cap (mcp.max_result_bytes_stdio, 4 MiB; mcp.max_result_bytes_http, 1 MiB) would be cut or rejected by the client. Nothing was truncated: windowed reads cover the whole page in pieces. | Read the outline (body: 'outline'), then windows (body: 'window' with lines, bytes, around_chunk_id or the returned next_cursor). To replace the page, edit it with edit_page and the revision from body: 'none'. Run: gbrain get --source '{source_id}' -- '{slug}' | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/windowed-reads.md#page_too_large_for_inline](../../docs/guides/windowed-reads.md#page_too_large_for_inline)
-
-### parse_error
-
-<a id="parse_error"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The request body is not valid JSON. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### parser_regression
-
-<a id="parser_regression"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A file whose exact bytes imported before is now refused by gbrain's frontmatter reader. | The same bytes imported under an earlier gbrain version, so only gbrain changed; with `sync.parser_regression=hold` such a file is held and the rest of the sync continues. | Report it as a gbrain bug with the gbrain version, the file and the code; upgrade or pin the last good version, then sync again with --retry-failed. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### pasted_wrong_url
-
-<a id="pasted_wrong_url"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: pasted wrong url. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### pat_file_unreadable
-
-<a id="pat_file_unreadable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The --pat-file token file is missing, empty, holds more than one token, or is readable by other users, so it was not read. | The token is read from a private file so it never appears on a command line or in a process list; a file other users can read would leak it, so the verb refuses before any credential is written. | Write exactly one token on one line to a file, chmod 600 it, and pass its path with --pat-file. | agent | `repeat the read that failed` | 1 | no |
-
-### pattern_claims_pending
-
-<a id="pattern_claims_pending"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| An existing pattern page is waiting on the rewrite that de-duplicates its claim sources, so no patterns child was submitted this run. | The patterns child reads existing pattern pages; until their claim records reference one shared reflection list, the pages can overflow the model's window and the run pays for nothing. | Wait briefly, then retry the same request (writes: reuse the same request_id). Run: gbrain write-requests --source '{source_id}' | agent | `repeat the read that failed` | 1 | yes |
-
-### payload_too_large
-
-<a id="payload_too_large"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The payload exceeds the configured size cap. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### pending_writes
-
-<a id="pending_writes"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A pending source write prevents verified completion. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### permission_denied
-
-<a id="permission_denied"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This caller is not authorized for the operation. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### persistence_restart_required
-
-<a id="persistence_restart_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This gbrain serve's persistence consumer reports restart_required, so it claims no write until the process restarts; `/health?deep=1` answers 503 with this code. | A preparation abandoned past the ceiling (a zombie) or a publication that never settled past its deadline makes the owner stop claiming on every root, because the abandoned work may still hold locks or write files; only a process exit releases it. The deep health probe reports it so a supervisor can restart serve; it never acts on its own (GBRAIN_SERVE_RESTART_REQUIRED_EXIT_SECONDS opts into an exit). | Restart the serve process (for the installed service: systemctl --user restart gbrain-serve; otherwise stop and start it in the foreground); to let a supervisor do it unattended, set GBRAIN_SERVE_RESTART_REQUIRED_EXIT_SECONDS=300 in the serve environment (~/.gbrain/env for the installed service). Then run gbrain sources writer status --json. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/ENGINES.md#serve-deep-health](../../docs/ENGINES.md#serve-deep-health)
-
-### persistence_write_stall
-
-<a id="persistence_write_stall"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A managed write request has held its claim longer than persistence.max_claim_ms, so later writes on its root wait behind it. | The owner renews a claim for as long as its work is unsettled, so a preparation or publication that hangs never lets the lease lapse; doctor names the stuck phase, the root, the claim's age and whether the same request resumes on its own. | Inspect the request with the command in fix, then restart the gbrain serve that owns the root; attach that status output when reporting the hang. Run: gbrain sources writer status --source '{source_id}' --json | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/troubleshooting.md#persistence-write-stall](../../docs/guides/troubleshooting.md#persistence-write-stall)
-
-### pg_connection_recovery_failed
-
-<a id="pg_connection_recovery_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A Postgres connection the driver retired after an incident (stuck, desynced, or closed under running statements) could not reconnect; statements waiting for it failed with the connect error. | The database or pooler refused or dropped the new connection (unreachable host, exhausted connection slots, rotated credentials). The next statement retries the connect, and the connection stays marked until one succeeds, so a repeating line means the pool is not recovering on its own. | Check the database and pooler from the serve host (gbrain doctor --only pool_reap_health --json); a serve that keeps logging this line needs the database reachable again, then a restart if the pool never recovers. Run: gbrain doctor --only pool_reap_health --json | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/ENGINES.md#pg-connection-recovery-failed](../../docs/ENGINES.md#pg-connection-recovery-failed)
-
-### pg_connection_stuck
-
-<a id="pg_connection_stuck"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A pooled Postgres statement ran past its in-flight budget (the pool's statement_timeout plus grace, or the longer statement_timeout its operation declared) with nothing coming back from the server (reason=idle) or while bytes kept arriving (reason=age), so the driver retired that connection; the statement and everything queued behind it failed with CONNECTION_STUCK. | Nothing arriving for that long usually means the connection is wedged: a pipeline the server and client no longer agree on, a transaction-mode pooler that swallowed a CancelRequest and left the backend in ClientRead, or a dead peer. It is not proof: behind a transaction-mode pooler the startup statement_timeout never applies (SHOW statement_timeout reads 0), so a legitimately slow statement can reach the budget too. reason=age is a statement that kept streaming rows or notices past its budget (#6543); an operation that needs longer declares it with SET LOCAL statement_timeout (0 for no limit), which the driver tracks per statement. Before #6383 such a connection held its queue forever while /health answered 200. The pool reconnects on its own; the warn line names the pool, the age, the queue depth and the statement by keyword and table. | Retry the failed call. If the line repeats, run gbrain doctor --json and report the warn lines with the operations that preceded them; GBRAIN_PG_STUCK_GRACE_MS raises the grace, and off disables the watchdog. Run: gbrain doctor --json | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/ENGINES.md#pg-connection-stuck](../../docs/ENGINES.md#pg-connection-stuck)
-
-### pg_pool_stalled
-
-<a id="pg_pool_stalled"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The Postgres pool of a resident gbrain process has had connections checked out or statements waiting for one across two 30 s ticks without completing a single statement. | One slow statement is one quiet tick; two in a row with nothing settled means every checked-out connection is waiting on the server at once, which is what a wedged pool or an unreachable database looks like from inside the process. With the in-flight watchdog on, the stall ends within statement_timeout plus grace and a pg_pool_recovered line follows; with it off this line is the only trace. | Wait one more tick for pg_pool_recovered or pg_connection_stuck; if the line keeps repeating, check the database and pooler (gbrain doctor --json) and restart the process if the pool never recovers. Run: gbrain doctor --json | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/ENGINES.md#pg-pool-stalled](../../docs/ENGINES.md#pg-pool-stalled)
-
-### pg_statement_build_failed
-
-<a id="pg_statement_build_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A Postgres statement could not be built from its parameters (UNDEFINED_VALUE: a parameter was undefined; MAX_PARAMETERS_EXCEEDED: more than 65534 parameters) and was answered in its place in the pipeline by a query the server refuses; it failed, and a transaction it was part of was aborted rather than committed without it. | Either a gbrain programming error at the call site the warn line names by keyword and table (and by `param=$n`), or, behind a transaction-mode pooler (port 6543, prepare off), a value read from a row that belonged to another statement: a pooler that misroutes pipelined answers hands a statement someone else's row, and binding one of its missing columns fails here. Before #6383 the same failure, when it happened behind another statement on the connection, rejected that other statement, desynced the connection and left every later statement on it hanging; the driver now answers the culprit in its place (the approach of porsager/postgres#1236), so only it rejects and a transaction it was in aborts. | On a transaction-mode pooler, check /health?deep=1 transport (max_pipeline should be 0; PGMAX_PIPELINE=0 on the serve environment forces it) and treat earlier reads as suspect (docs/guides/pooler-misroute-audit.md); otherwise report the warn line (it names the statement and parameter) as a gbrain bug so the call site gets a null where it bound undefined. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/ENGINES.md#pg-statement-build-failed](../../docs/ENGINES.md#pg-statement-build-failed)
-
-### pglite_busy
-
-<a id="pglite_busy"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Another gbrain process holds this PGLite brain's single-writer lock. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait for the current command or server to close, then retry. Do not remove a live lock. | agent | `repeat the read that failed` | 1 | yes |
-
-Reasons: `timeout`, `live_serve`.
-
-### pglite_vector_index_too_large
-
-<a id="pglite_vector_index_too_large"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A PGLite vector (HNSW) index build was refused before it started because its in-memory graph would not fit PGLite's WebAssembly heap. | pglite.wasm caps memory at 2 GiB and pgvector keeps the whole HNSW graph in memory while it builds; a build past the budget used to run out of memory or fall back to hours of on-disk inserts. Vector search keeps working with exact scans. | Preview a move to Postgres (read-only): gbrain migrate --to postgres --plan --json Run: gbrain migrate --to postgres --plan --json | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/ENGINES.md#pglite-vector-index-ceiling](../../docs/ENGINES.md#pglite-vector-index-ceiling)
-
-### plan_output_failed
-
-<a id="plan_output_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Writing the plan output failed. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### plan_stale
-
-<a id="plan_stale"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The saved plan has no valid repository identity. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### pool_inflight_over_budget
-
-<a id="pool_inflight_over_budget"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A pooled statement of this gbrain serve has run longer than its in-flight budget (the read pool's statement_timeout plus grace, or the longer statement_timeout its operation declared); `/health?deep=1` answers 503 with this code. | Since #6543 the in-flight watchdog retires a statement past its budget whether or not bytes keep arriving (reason=age), so this code means the watchdog is off (GBRAIN_PG_STUCK_GRACE_MS=off), the serve runs a driver without per-statement budgets, or the retirement is still in progress; a transaction that declared a longer statement_timeout, or an index build that declared 0, is measured against its own budget and not reported. Through a transaction-mode pooler a pipelined answer can also be misrouted. The probe reports it and never retires the connection, because the endpoint is unauthenticated. | Restart this gbrain serve. On a transaction-mode pooler check the transport block of /health?deep=1: max_pipeline should read 0 (set PGMAX_PIPELINE=0 in the serve environment to force it) and session_timeouts_not_applied names the ALTER ROLE fix. GBRAIN_SERVE_RESTART_REQUIRED_EXIT_SECONDS does not act on this code: restart serve yourself or from your health check. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/ENGINES.md#serve-deep-health](../../docs/ENGINES.md#serve-deep-health)
-
-### port_in_use
-
-<a id="port_in_use"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: port in use. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### preparation_stalled
-
-<a id="preparation_stalled"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A managed write's preparation was cut off at its deadline persistence.max_preparation_attempts times (default 2), so the owner finished it failed instead of claiming it again. | One request whose preparation never finished used to hold its root for as long as its owner renewed the claim; now each attempt has a budget, a cut-off attempt is counted (a kill mid-preparation included), and at the limit the request is terminal so the rest of the root keeps moving. A sync holds that file with the same code; the receipt names the last recorded step and what it was waiting on. | Inspect the owner with gbrain sources writer status --source <id> --json (the step and its wait cause), fix or report the cause, then gbrain sources retry-held <id> and the same gbrain sync with the same options; a foreground write needs a new request_id. Run: gbrain sources status '{source_id}' --json | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/write-refusals.md#preparation_stalled](../../docs/guides/write-refusals.md#preparation_stalled)
-
-### preview_changed
-
-<a id="preview_changed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The state changed since the approved preview. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/repair.md#preview-changed](../../docs/guides/repair.md#preview-changed)
-
-### profile_incompatible
-
-<a id="profile_incompatible"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The stored profile is incompatible with this operation. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### projection_owner_resident
-
-<a id="projection_owner_resident"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A resident owner holds the projection. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/repair.md#projection-owner-resident](../../docs/guides/repair.md#projection-owner-resident)
-
-### projection_pending
-
-<a id="projection_pending"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The current text projection is not ready. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### proposal_already_confirmed
-
-<a id="proposal_already_confirmed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The confirmed proposal cannot be cancelled. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### proposal_cancelled
-
-<a id="proposal_cancelled"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The page-write proposal was cancelled. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### proposal_confirmation_in_progress
-
-<a id="proposal_confirmation_in_progress"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The proposal has an accepted confirmation in progress. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### proposal_expired
-
-<a id="proposal_expired"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The page-write proposal expired before confirmation. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### proposal_not_cancellable
-
-<a id="proposal_not_cancellable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The proposal state does not allow cancellation. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### proposal_not_confirmable
-
-<a id="proposal_not_confirmable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The proposal state does not allow confirmation. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### provenance_required
-
-<a id="provenance_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| provenance is required and must be non-empty. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### publication_pending
-
-<a id="publication_pending"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The catalog adoption is accepted but not fully committed. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### purge_blocked_pending_recovery
-
-<a id="purge_blocked_pending_recovery"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A purge was refused because a pending, running or recovering write still needs the content it would remove; nothing was purged. | Purge redacts stored write intents and rewrites pages; doing that under an unfinished publication or recovery would lose or resurrect content. | Wait for the named write to finish or recover (gbrain write-request <id>), then retry the purge with the same request id. | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/memory-boundaries.md#purge](../../docs/guides/memory-boundaries.md#purge)
-
-### purge_lookup_timeout
-
-<a id="purge_lookup_timeout"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A page purge's in-transaction journal lookup hit the publication transaction's statement budget, so the purge failed terminally; nothing was removed, tombstoned or redacted, and later writes to the source move again. | The lookup is deterministic on a large request table, not contention: retrying it as `database_contention` requeued the same purge forever and held every later write to its source behind it. The substring search for the page's claims now runs at preparation under the preparation budget; this code is for the lookups that still run inside the transaction (the slug lookup, the tail and pending re-checks, the locking read). | Do not assume the requested content was erased. If the receipt names the slug index as missing or INVALID, run gbrain repair request-indexes --apply first; then submit the purge again with a new request_id (a retry with the same id returns this failure). Run: gbrain repair request-indexes --json | host_admin | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/write-refusals.md#purge_lookup_timeout](../../docs/guides/write-refusals.md#purge_lookup_timeout)
-
-### purged_content
-
-<a id="purged_content"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The content matches a purged fact, take or page in this source, so it was not saved. | A purge leaves a text-free tombstone (the claim fingerprint or the page content hash) so stale files, re-syncs, reverts and re-extraction cannot bring purged content back. | Do not retry the same content. Write it in new words if it is still true, or ask the user to clear the tombstone on the brain host (gbrain pages purges list, then gbrain pages unpurge <slug> for a page). | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/memory-boundaries.md#purge](../../docs/guides/memory-boundaries.md#purge)
-
-### push_unconfirmed
-
-<a id="push_unconfirmed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The commit is durable locally but no push destination confirmed it. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 4 | yes |
-
-More: [docs/guides/shared-checkout-git.md#outcomes](../../docs/guides/shared-checkout-git.md#outcomes)
-
-### question_not_found
-
-<a id="question_not_found"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| No pinned question has this id in the caller's scope; ids are source-qualified (default:questions/<slug>). | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/pinned-questions.md#ids-and-scope](../../docs/guides/pinned-questions.md#ids-and-scope)
-
-### question_owner_only
-
-<a id="question_owner_only"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Pinned questions are owner-private: this connection cannot read private pages (or is slug-fenced or delegated), so the owner runs the command on the brain host. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/pinned-questions.md#who-can-see-pinned-questions](../../docs/guides/pinned-questions.md#who-can-see-pinned-questions)
-
-### queue_capacity
-
-<a id="queue_capacity"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The bounded queue is full; existing requests keep their place. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### rate_limited
-
-<a id="rate_limited"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The request was rate-limited; retry after the stated delay. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### receipt_conflict
-
-<a id="receipt_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The ingestion receipt changed since it was read. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/company-brain-ingestion.md#resume-and-verify](../../docs/guides/company-brain-ingestion.md#resume-and-verify)
-
-### receipt_fence_changed
-
-<a id="receipt_fence_changed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The managed owner, topology or source binding changed while the ingestion ran. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/company-brain-ingestion.md#resume-and-verify](../../docs/guides/company-brain-ingestion.md#resume-and-verify)
-
-### receipt_fence_required
-
-<a id="receipt_fence_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Ingestion into a managed or bound source needs the worktree owner's fence. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/company-brain-ingestion.md#resume-and-verify](../../docs/guides/company-brain-ingestion.md#resume-and-verify)
-
-### receipt_identity_mismatch
-
-<a id="receipt_identity_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The receipt ID is already bound to different approved ingestion metadata. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/company-brain-ingestion.md#agent-and-ci-use](../../docs/guides/company-brain-ingestion.md#agent-and-ci-use)
-
-### recovery_required
-
-<a id="recovery_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| An earlier write left state that must be inspected and recovered before new writes. | Details name the exit when there is one: physical_root_device_changed (the checkout's filesystem device number changed; re-stamped by itself when ownership verifies) and physical_root_directory_changed (the directory at the recorded path was recreated, or its birth time drifted beyond 1 µs; the relocated-root self-transfer, `transfer prepare/accept <source> --self-transfer --confirm-relocated-root`, re-stamps it). Both are explained in docs/guides/write-refusals.md. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### redirect_uri_mismatch
-
-<a id="redirect_uri_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: redirect uri mismatch. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### ref_not_in_answer
-
-<a id="ref_not_in_answer"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The rated page is not one of the pages the answer used. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/retrieval-feedback.md#ref_not_in_answer](../../docs/guides/retrieval-feedback.md#ref_not_in_answer)
-
-### refresh_dirty
-
-<a id="refresh_dirty"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The worktree has uncommitted changes. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/write-refusals.md#refresh_dirty](../../docs/guides/write-refusals.md#refresh_dirty)
-
-### refresh_diverged
-
-<a id="refresh_diverged"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The worktree diverged from its upstream; a fast-forward is impossible. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/write-refusals.md#refresh_diverged](../../docs/guides/write-refusals.md#refresh_diverged)
-
-### refresh_drain_timeout
-
-<a id="refresh_drain_timeout"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| In-flight work did not drain before the refresh deadline. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/write-refusals.md#refresh_drain_timeout](../../docs/guides/write-refusals.md#refresh_drain_timeout)
-
-### refresh_no_upstream
-
-<a id="refresh_no_upstream"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The worktree has no upstream to refresh from. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/write-refusals.md#refresh_no_upstream](../../docs/guides/write-refusals.md#refresh_no_upstream)
-
-### refresh_not_managed
-
-<a id="refresh_not_managed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The source is not managed, so it cannot be refreshed. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/write-refusals.md#refresh_not_managed](../../docs/guides/write-refusals.md#refresh_not_managed)
-
-### refresh_not_owner
-
-<a id="refresh_not_owner"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This process does not own the worktree it would refresh. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/write-refusals.md#refresh_not_owner](../../docs/guides/write-refusals.md#refresh_not_owner)
-
-### refresh_source_changed
-
-<a id="refresh_source_changed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The source changed during the refresh. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/write-refusals.md#refresh_source_changed](../../docs/guides/write-refusals.md#refresh_source_changed)
-
-### relay_disabled
-
-<a id="relay_disabled"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: relay disabled. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### relay_session_expired
-
-<a id="relay_session_expired"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: relay session expired. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### relay_unreachable
-
-<a id="relay_unreachable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: relay unreachable. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### rename_held
-
-<a id="rename_held"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A renamed file is held because the page it was renamed from changed after the rename was recorded. | Moving the page now could carry the newer edit to the wrong file, so the rename waits for an explicit re-bind. | Preview the frontmatter repair with --include-ambiguous to re-bind the rename to the current page, and approve it. | agent | `repeat the read that failed` | 1 | no |
-
-Reasons: `rename_source_changed`.
-
-### request_already_submitted
-
-<a id="request_already_submitted"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This optimizer publication request has already been submitted. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### request_too_large
-
-<a id="request_too_large"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The request exceeds a configured capacity; narrow it. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### requirements_changed
-
-<a id="requirements_changed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The runtime requirements exceed the owner-approved publication policy. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### requires_local_engine
-
-<a id="requires_local_engine"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This command needs the brain's local database, and this install is a thin client of a remote brain. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### response_too_large
-
-<a id="response_too_large"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Persistence response exceeds the local transport limit. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### result_too_large
-
-<a id="result_too_large"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The tool's result is larger than this connection can carry in one response, so it was replaced by this error; nothing was cut. | Results are measured as the complete encoded JSON-RPC frame (every block, notice and escape). A frame over the connection's cap (mcp.max_result_bytes_stdio, 4 MiB; mcp.max_result_bytes_http, 1 MiB) would be rejected or silently cut by the client. | Ask for less in one call: a window (get_page body: 'window'), a page of rows (limit / from_index), or metadata only (get_versions include_body: false). Run: gbrain get --source '{source_id}' -- '{slug}' | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/windowed-reads.md#result_too_large](../../docs/guides/windowed-reads.md#result_too_large)
-
-### resume_spec_mismatch
-
-<a id="resume_spec_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Resume spec mismatch. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### revision_changed
-
-<a id="revision_changed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The page changed since the cursor or chunk id was issued, so that position no longer names the same text. | Cursors and chunk positions are bound to one page revision; reading on from them after an edit could skip or repeat text without saying so. | Read again from the position in fix (the same byte offset at the current revision), or start over with body: 'outline'. Run: gbrain get --source '{source_id}' -- '{slug}' | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/windowed-reads.md#revision_changed](../../docs/guides/windowed-reads.md#revision_changed)
-
-### revision_conflict
-
-<a id="revision_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The target changed since it was read; the expected revision no longer matches. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. Run: gbrain get --source '{source_id}' -- '{slug}' | agent | `repeat the read that failed` | 1 | no |
-
-### revision_required
-
-<a id="revision_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The target already exists and the write named no revision: supply the expected revision read from the page (or the policy epoch) before replacing it. | Without the revision the write cannot tell an intentional replacement from an overwrite of an edit it never saw; nothing was changed. | Correct the request using the message above, then retry. Run: gbrain get --source '{source_id}' -- '{slug}' | agent | `repeat the read that failed` | 1 | no |
-
-### revision_unavailable
-
-<a id="revision_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The exact authorized revision is unavailable. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### schema_lock_blocked
-
-<a id="schema_lock_blocked"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A schema step (the schema.sql replay in init/upgrade, or one migration) waited its lock_timeout for a table lock another session holds and stopped instead of hanging. | Every ALTER TABLE in the replay takes an ACCESS EXCLUSIVE lock even as a no-op, so one open transaction in another client (idle in transaction, a stuck job) blocked gbrain init and upgrade forever with no output. The wait is now bounded (GBRAIN_SCHEMA_LOCK_TIMEOUT_SECONDS, default 60) and the refusal names the blocking sessions by pid, application and state, sampled while the wait was active; query text is never shown. The cancelled step changed nothing. | Let the named session finish or, with the user's agreement, end it on the database host with SELECT pg_terminate_backend(<pid>), then rerun the same gbrain command; init retries a few times on its own with a short backoff. Run: gbrain doctor --json | agent | `gbrain doctor --json` | 1 | yes |
-
-More: [docs/ENGINES.md#schema-lock-blocked](../../docs/ENGINES.md#schema-lock-blocked)
-
-### schema_pack_emit_mismatch
-
-<a id="schema_pack_emit_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A pack mutation refused to write because the YAML it emitted did not read back as the manifest it holds; the pack file on disk is unchanged. | The write boundary parses its own output and compares it to the manifest as normalized structures, so an emitter/parser asymmetry can no longer corrupt a pack silently. | Re-run the mutation on the current release; if it refuses again, run `gbrain schema validate <pack>` and report the named key with `gbrain doctor --json`. Run: gbrain schema active --json | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/architecture/schema-packs.md#oversized-pack](../../docs/architecture/schema-packs.md#oversized-pack)
-
-### schema_pack_too_large
-
-<a id="schema_pack_too_large"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The schema pack file is larger than the load bound, so it was not read; a pack this large is almost always a quoted scalar (a link-type regex) whose backslashes an older release doubled on every mutation. | Loading a pack of that size took every CLI process to tens of GB of memory. The original text cannot be recovered automatically: after N doublings only the author knows the intended regex, so the fix is a hand edit of the grown lines. | Open the pack file named in the message, restore the grown quoted lines (usually `inference.regex` under `link_types`) to their intended text, save, and re-run. `GBRAIN_SCHEMA_PACK_MAX_BYTES` raises the bound for one command when a pack is legitimately large. Run: gbrain schema active --json | user | `gbrain doctor --json` | 1 | no |
-
-More: [docs/architecture/schema-packs.md#oversized-pack](../../docs/architecture/schema-packs.md#oversized-pack)
-
-### scope_denied
-
-<a id="scope_denied"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The connection lacks the scope this memory verb requires. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### scope_missing
-
-<a id="scope_missing"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: scope missing. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### search_cursor_requires_keyword
-
-<a id="search_cursor_requires_keyword"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A search cursor was sent without match: "keyword"; cursors continue keyword listings only (hybrid rows are a ranked top-K with no next page). | The request itself was wrong or no longer matches the brain; nothing was changed. | Send the next object from the previous search response unchanged; it carries match: "keyword". | agent | `repeat the read that failed` | 1 | no |
-
-### search_mode_local_only
-
-<a id="search_mode_local_only"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| An agent-facing caller set search's mode, which only the brain's operator chooses. | The request itself was wrong or no longer matches the brain; nothing was changed. | Omit mode; for keyword-only matching with a total and paging, pass match: "keyword". | agent | `repeat the read that failed` | 1 | no |
-
-### search_offset_over_cap
-
-<a id="search_offset_over_cap"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A search offset was over the 10,000 limit. | The request itself was wrong or no longer matches the brain; nothing was changed. | Page with match: "keyword" and the next object each response returns; a cursor has no depth limit. | agent | `repeat the read that failed` | 1 | no |
-
-### serve_build_drift
-
-<a id="serve_build_drift"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A live `serve` or resident worker on this host runs an older gbrain build than this checkout: its `persistence_consumers` heartbeat `version` is below this binary's VERSION. | Upgrading or pulling the checkout does not restart the processes already running from it, so one-shot commands from the checkout (`gbrain sync`, `bun run src/cli.ts`) run newer code against the older consumer until serve and its workers restart. A serve older than the heartbeat table writes no row; `consumers_without_heartbeat` names it. | Restart serve with the command the check prints (`systemctl --user restart gbrain-serve.service`, `launchctl kickstart -k gui/<uid>/com.gbrain.serve`, or stop the named pid and start it again), then restart each other listed worker; nothing restarts automatically. Run: gbrain sources writer status --json | agent | `gbrain doctor --only serve_build_drift --json` | 1 | no |
-
-More: [docs/guides/troubleshooting.md#serve-build-drift](../../docs/guides/troubleshooting.md#serve-build-drift)
-
-### serve_port_in_use
-
-<a id="serve_port_in_use"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| gbrain serve --http could not listen: another process already holds that host and port. | A capability this request needs is not configured or not reachable on this brain. | Stop the process on that port, or start the server with another --port and point the harnesses at it. | agent | `gbrain doctor --json` | 1 | no |
-
-### serve_self_exit_suppressed
-
-<a id="serve_self_exit_suppressed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| gbrain serve stayed at restart_required past GBRAIN_SERVE_RESTART_REQUIRED_EXIT_SECONDS but did not exit, because it had already exited on its own 3 times within the hour; `/health?deep=1` reports self_exit_suppressed. | The opt-in self-exit keeps a durable ledger (serve-self-exit.json under the gbrain home). A serve that reaches restart_required again right after every restart has a cause a restart does not fix, so after 3 self-exits in an hour it keeps serving reads and leaves the decision to a human instead of looping. | Run gbrain sources writer status --json and gbrain doctor --json, report both with the serve log lines, then restart serve by hand. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/ENGINES.md#serve-unhealthy-exit](../../docs/ENGINES.md#serve-unhealthy-exit)
-
-### serve_status_only
-
-<a id="serve_status_only"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| gbrain serve is in status-only mode: its brain is locked by another server, missing, damaged, or its config is unreadable. | A capability this request needs is not configured or not reachable on this brain. | Call gbrain_status for the cause, the fix and what to tell the user. | agent | `gbrain doctor --json` | 1 | no |
-
-Reasons: `lock_held`, `no_brain`, `config_unreadable`, `missing_brain`, `brain_unopenable`, `repair_failed`, `unavailable`.
-
-### serve_unhealthy_exit
-
-<a id="serve_unhealthy_exit"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| gbrain serve exited on its own because its persistence consumer reported restart_required continuously for GBRAIN_SERVE_RESTART_REQUIRED_EXIT_SECONDS. | Opt-in (off by default, at least 120 s): a supervisor that restarts on failure, such as the installed gbrain-serve service, then starts a fresh serve without a human. Cleanup is bounded (5 s) because the consumer's stop waits on the stuck work, so the process exits even when it cannot drain. Abandoned claims lapse with the exited process's heartbeat; journaled writes resume on the next owner. | Let the supervisor restart serve; if it exits this way again soon after, run gbrain doctor --json and gbrain sources writer status --json and report both with the exit line. | agent | `gbrain doctor --json` | 69 | no |
-
-More: [docs/ENGINES.md#serve-unhealthy-exit](../../docs/ENGINES.md#serve-unhealthy-exit)
-
-### setup_harness_unsupported
-
-<a id="setup_harness_unsupported"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| gbrain setup does not wire this harness yet; its guide has the manual connection steps. | Only harnesses with a supported row in the setup capability table are wired automatically, so setup never guesses another host's config format. | Correct the request using the message above, then retry. Run: gbrain setup --help | agent | `repeat the read that failed` | 2 | no |
-
-More: [docs/guides/repair.md#setup-harness-unsupported](../../docs/guides/repair.md#setup-harness-unsupported)
-
-### setup_hosted_connection
-
-<a id="setup_hosted_connection"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This machine already reaches a hosted brain, so gbrain setup will not create a second, local brain. | A new local brain would split memory: sessions would read and write the empty local brain while useful memory stays on the hosted one. | Correct the request using the message above, then retry. Run: gbrain doctor --only harness_wiring --json | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/repair.md#setup-hosted-connection](../../docs/guides/repair.md#setup-hosted-connection)
-
-### setup_owner_conflict
-
-<a id="setup_owner_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Another owner holds what gbrain setup would change: a live server owns this PGLite brain, or the harness configuration holds an entry setup did not write. | A PGLite brain has one writer, so a second server would fail on its lock; an entry setup did not record by hash is the user's or another install's and is never overwritten. | Correct the request using the message above, then retry. Run: gbrain setup claude-code --dry-run --json | agent | `repeat the read that failed` | 1 | no |
-
-Reasons: `live_serve`, `unowned_entry`, `other_install`, `harness_lane`.
-
-More: [docs/guides/repair.md#setup-owner-conflict](../../docs/guides/repair.md#setup-owner-conflict)
-
-### shared_skills_unavailable
-
-<a id="shared_skills_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The shared-skills operation was refused. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### shared_skills_unsupported
-
-<a id="shared_skills_unsupported"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The server does not expose the shared-skills protocol. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### skill_asset_not_found
-
-<a id="skill_asset_not_found"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The requested file is not in the approved revision manifest. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### skill_bundle_required
-
-<a id="skill_bundle_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Import cannot publish skill paths. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### skill_candidate_invalid
-
-<a id="skill_candidate_invalid"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The optimized candidate changed protected frontmatter or has an empty/invalid body. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### skill_not_found
-
-<a id="skill_not_found"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| No authorized published skill matches this key. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### skill_retention_capacity
-
-<a id="skill_retention_capacity"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Retained skill revisions exceed this source storage budget. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### skill_unavailable
-
-<a id="skill_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The qualified shared skill is not in this installation's current authorized view. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/shared-brain-skills.md#troubleshoot-leave-and-recover](../../docs/guides/shared-brain-skills.md#troubleshoot-leave-and-recover)
-
-### slug_page_mismatch
-
-<a id="slug_page_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Managed sync files a held file as a page whose slug the file does not carry as written, so removing its frontmatter `slug:` line would not clear the `frontmatter_slug_conflict` hold; nothing was written. | The content-repair lane judges a held file with the screen managed sync froze it with (#6696). Sync keys a file to the page that records it as its origin (or its path-derived slug) and accepts a `slug:` line only when it equals the path-derived slug or that page's slug as written. When the page's slug differs from the path-derived slug (an older import that honored the line, or a source in a subdirectory of its Git repository), or the line reaches the page only through an alias, neither removing the line nor keeping it imports the file, so the lane records `slug_page_mismatch` with both slugs instead of a generic `still_invalid`. | Make the slug: line of the held file name the page it is filed as exactly (the hold slug in gbrain sources status <id> --json), or move the file to the path that derives that slug; commit and run gbrain sync --source <id> --no-pull. gbrain repair content --source <id> --only <path> previews the current state read-only. Run: gbrain sources status '{source_id}' --json | agent | `gbrain sources status '{source_id}' --json` | 1 | no |
-
-More: [docs/guides/write-refusals.md#slug_page_mismatch](../../docs/guides/write-refusals.md#slug_page_mismatch)
-
-### source_binding_required
-
-<a id="source_binding_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A write needs an explicit source binding on this MCP server (--source-guard). | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### source_changed
-
-<a id="source_changed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The source changed during the operation; nothing was committed. | Covers a replaced, archived or re-bound source and a canonical file that differs from the page's database copy (detail file_database_drift). A page that records no file of its own reconciles against the file at its slug path only with gbrain sources reconcile <source> <slug> --preview --adopt-slug-path. A canonical file that is gone while its page is live (reason canonical_file_missing, a ghost page) never clears by retrying or syncing: a person restores the file and syncs, or removes the page (docs/guides/write-refusals.md#canonical_file_missing). | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### source_id_taken
-
-<a id="source_id_taken"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This source already exists and does not match this exact admitted request. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### source_mismatch
-
-<a id="source_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The request names a different source than the one this serve is bound to; it is refused, never rerouted. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### source_not_ready
-
-<a id="source_not_ready"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A committed source and approved schema are required. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### source_profile_no_backfill
-
-<a id="source_profile_no_backfill"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This source profile disables automatic embedding backfill. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### source_referenced
-
-<a id="source_referenced"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| OAuth clients still reference this source. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### source_root_conflict
-
-<a id="source_root_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Multiple active sources alias this canonical skill root; resolve ownership before publishing. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### source_writeback_required
-
-<a id="source_writeback_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Canonical preparation requires a source-content correction; this profile never writes repository files. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### split_bad_ratio
-
-<a id="split_bad_ratio"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Split bad ratio. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### split_unparseable
-
-<a id="split_unparseable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Split unparseable. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### stale_unavailable
-
-<a id="stale_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| No complete, current authorized shared-skills view is available; cached shared skills stay unused. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-More: [docs/guides/shared-brain-skills.md#troubleshoot-leave-and-recover](../../docs/guides/shared-brain-skills.md#troubleshoot-leave-and-recover)
-
-### state_mismatch
-
-<a id="state_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: state mismatch. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### storage_error
-
-<a id="storage_error"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Reading or writing durable storage failed. | Usually a dropped connection or a failed statement; the same error after a rerun is not transient. `detail: persistence_mode_unknown` (#6482): the persistence_brain singleton is missing, duplicated or carries a non-boolean `enabled`, so gbrain cannot tell whether the brain is managed and refuses every write, sync, connector run and activation step that depends on it rather than route a managed brain through the unmanaged writer; only a well-formed `enabled: false` row selects the unmanaged path. | For persistence_mode_unknown: run gbrain sources writer status --probe --json on the brain host (it reports the malformed state instead of refusing), fix the persistence_brain row it names, then gbrain doctor --json. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### sync_cursor_replaced
-
-<a id="sync_cursor_replaced"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Another sync run of the source replaced the managed-sync cursor before this checkpoint published, so the checkpoint had nothing left to publish. | The replacing run (a --retry-failed rediscovery or a newer sync of the source) covers the source from its own discovery; the superseded checkpoint's receipt is a conflict, no managed-sync failure is recorded for it, and the run that awaited it goes on with the winning cursor. A same-run index lag still reports revision_conflict. | Nothing to repair: let the current sync finish. gbrain sync status --source <id> --json shows the cursor that now covers the source. | agent | `repeat the read that failed` | 1 | no |
-
-### sync_in_progress
-
-<a id="sync_in_progress"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A sync is running on this source, or a write in flight or the sync's frozen manifest still names the file a repair would write. | A repair that changed a file the running sync admits later would make that entry refuse on its raw hash, and a file a write in flight names would be written twice; so the one candidate waits while the rest of the source is repaired. `candidate_in_flight`: the file is named; `busy_set_unreadable`: the busy set could not be read, so every candidate waited. | Nothing to do for the repair: the next run reads the file again. To finish the sync now: gbrain sync --source <id> --no-pull. | agent | `repeat the read that failed` | 1 | yes |
-
-Reasons: `candidate_in_flight`, `busy_set_unreadable`.
-
-More: [docs/guides/write-refusals.md#sync_in_progress](../../docs/guides/write-refusals.md#sync_in_progress)
-
-### sync_not_applicable
-
-<a id="sync_not_applicable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Sync does not apply to this source: its directory is not a Git checkout. | Sync imports changes between Git commits. A gbrain-owned content directory (created by init) holds files gbrain manages itself and is not a Git repository, so there is nothing to sync; gbrain never initializes Git on its own. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-Reasons: `content_directory`.
-
-### sync_parser_regression
-
-<a id="sync_parser_regression"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Sync stopped because gbrain would hold a file whose exact bytes imported before; this is a gbrain bug. | The upgrade invariant says a newer reader never refuses bytes an older one imported, so the run stops without advancing rather than hide a regression. | Report it with the gbrain version, the file and the code; upgrade or pin the last good version, then run gbrain sync --source <id> --no-pull --retry-failed. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### tail_exposure_approval
-
-<a id="tail_exposure_approval"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A fence on a world-visible page has no end marker and prose follows its table; closing it after the last row is safe for the table but makes those lines visible to remote readers, so the content-repair lane previews the close and waits for a hash-bound approval instead of applying it unattended. | Everything after an unpaired begin marker is hidden by the privacy boundary. The repair model read the tail as prose (not rows), so the only judgment left is whether those exact lines may become visible, and that is the user's: the preview prints them and the hash binds them. On a private page nothing new is disclosed and the lane closes the fence by itself. | Show the user the preview's exposed lines (gbrain repair content --source <id> --only <path>, read-only), then run the printed gbrain repair content --source <id> --only <path> --apply --expect <hash> only after they agree; a changed tail invalidates the hash. By hand: add the end marker directly after the last table row and move the trailing text where it belongs, commit, then gbrain sync --source <id> --no-pull. | user | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/write-refusals.md#tail_exposure_approval](../../docs/guides/write-refusals.md#tail_exposure_approval)
-
-### take_row_collision
-
-<a id="take_row_collision"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A takes fence row number is already used by a different take that is not in this page's canonical fence. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### target_escape
-
-<a id="target_escape"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The skill target must remain within its selected root. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### timeline_comment_markup
-
-<a id="timeline_comment_markup"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A stored timeline row carries HTML comment markup, so gbrain keeps it database-side and never writes it back into the page; clean it with gbrain repair timeline-comments. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/repair.md#timeline-comments](../../docs/guides/repair.md#timeline-comments)
-
-### timeline_rows_would_be_removed
-
-<a id="timeline_rows_would_be_removed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A remote put_page or put_pages entry has no Timeline section and would delete the page's dated entries; resend it with the section or with drop_timeline: true. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/write-refusals.md#timeline_rows_would_be_removed](../../docs/guides/write-refusals.md#timeline_rows_would_be_removed)
-
-### timeout
-
-<a id="timeout"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The operation did not finish within its time bound. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 124 | yes |
-
-### topology_change_required
-
-<a id="topology_change_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Adding this source would replace or overlap another owner root. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### transcript_secret_exposure
-
-<a id="transcript_secret_exposure"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Imported conversation pages may still carry a typed credential from before the labeled-credential detector, or the last audit found some; pages are never rewritten automatically. | Re-ingest skips unchanged sessions, so pages imported before the detector keep any password typed in prose until someone reviews them. | Run the read-only audit to list affected slugs (never values), then review, edit or (after asking the user) remove each page, and ask the user to rotate any real credential. Run: gbrain transcripts audit-secrets --json | agent | `gbrain doctor --only transcript_secret_exposure --json` | 1 | no |
-
-More: [docs/guides/data-ingestion.md#credential-redaction](../../docs/guides/data-ingestion.md#credential-redaction)
-
-### triage_unreliable_backoff
-
-<a id="triage_unreliable_backoff"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Dream triage did not re-judge a transcript because its last judge verdict was truncated, refused or unparseable and its backoff has not ended. | An unreliable verdict is never cached, so without a backoff the same input was paid for every cycle; it waits 24h, doubling per repeat up to 7 days, and a content or triage-model change re-judges at once. | Leave it (it is retried after the backoff), or ask the user before `gbrain dream retriage --force`, which re-judges every transcript now and pays per file. Run: gbrain dream retriage --dry-run --json | agent | `repeat the read that failed` | 1 | yes |
-
-### trust_raise_refused
-
-<a id="trust_raise_refused"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A write tried to raise the trust tier of a fact, take, page or timeline entry without the owner's confirmation, so nothing was changed. | Only the owner can make memory more trusted: confirming on an interactive terminal, or through a connection that holds the memory_confirm scope. The database refuses any other raise so a bug or an agent write cannot promote its own content. | Do not retry. Ask the user to confirm the row themselves on the brain host (gbrain trust confirm <ref>), or leave its tier as it is. | user | `repeat the read that failed` | 3 | no |
-
-### trusted_local_only
-
-<a id="trusted_local_only"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The operation runs only from the trusted local CLI on the brain host; no MCP connection can call it. | Only the operator of the brain host can change what blocks this. | Ask the user to run the named gbrain command on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### two_consumers_on_host
-
-<a id="two_consumers_on_host"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Two resident gbrain processes on this host (`serve`, `sync`, `jobs`, `autopilot` or `mcp`) have each run a full persistence consumer for longer than 30 s, so both claim writes on the same roots. | One full consumer per host is a preference, not a fenced role: a `serve` always starts full, every other resident kind defers to the first live full consumer it finds in `persistence_consumers`, and two processes that start within one renewal of each other, or a CLI that took its consumer before the `serve` started, both stay full until one exits. Every observed `preparing` wedge had two consumers alive on the host. Short-lived commands (`put`, `import`, `dream`, `cli`) and rows younger than 30 s are listed, never warned. | Let the shorter-lived of the two finish (a sync CLI run ends on its own) or restart it so it defers; with persistence.single_consumer off, this is the configured behavior. Run: gbrain sources writer status --json | agent | `gbrain doctor --only two_consumers_on_host --json` | 1 | no |
-
-More: [docs/guides/troubleshooting.md#two-consumers-on-host](../../docs/guides/troubleshooting.md#two-consumers-on-host)
-
-### unavailable
-
-<a id="unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A required dependency or capability cannot serve this request. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### unclosed_ambiguous_tail
-
-<a id="unclosed_ambiguous_tail"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A fence has no end marker and text follows its table, and the repair model read that tail as table rows written without pipes or could not tell, so gbrain will not choose where the fence ends; nothing was written. | Closing after the wrong row would hide rows behind the privacy boundary or expose text; a deterministic rule cannot place the end marker and the model declined to, so a person decides. The attempt memo keeps the same bytes from costing a second model call. | Read the page (gbrain get --source <id> -- <slug>), add the end marker after the last real row of the named fence (moving any rows the tail holds into the table), commit, then gbrain sync --source <id> --no-pull. The preview (gbrain repair fences --source <id> --only <path>, read-only) names the fence, section and last row. Run: gbrain repair fences --source '{source_id}' | user | `gbrain sources status '{source_id}' --json` | 1 | no |
-
-More: [docs/guides/write-refusals.md#unclosed_ambiguous_tail](../../docs/guides/write-refusals.md#unclosed_ambiguous_tail)
-
-### unexpected_file_bytes
-
-<a id="unexpected_file_bytes"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A canonical file a write was publishing (or its file mode) matches neither its recorded prior nor its published bytes, so recovery left it untouched and its worktree stays blocked. | Something outside gbrain edited, split or restored the file while its write was publishing or recovering; gbrain never overwrites bytes it cannot account for. | Do not delete the file to unblock it. Inspect the owner (gbrain sources writer status --json shows the request and its blocked reason) and ask the user which version to keep: the bytes on disk, or the request's recorded prior or published bytes. Run: gbrain sources writer status --json | user | `gbrain doctor --json` | 1 | no |
-
-### unexpected_staging_bytes
-
-<a id="unexpected_staging_bytes"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Recovery staging has unexpected bytes or identity; the root and its recovery capacity remain reserved. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### unknown
-
-<a id="unknown"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| An unclassified failure (legacy StructuredError fallback code). | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### unknown_command
-
-<a id="unknown_command"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The CLI has no command by that name. | The request itself was wrong or no longer matches the brain; nothing was changed. | Run `gbrain --help` for the command list. | agent | `repeat the read that failed` | 2 | no |
-
-### unknown_flag
-
-<a id="unknown_flag"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The command does not accept one of the flags passed. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 2 | no |
-
-### unknown_method
-
-<a id="unknown_method"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The JSON-RPC method is not supported. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### unknown_source
-
-<a id="unknown_source"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The named source is not registered or is archived. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### unknown_tool
-
-<a id="unknown_tool"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The named tool does not exist or is not callable on this connection. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### unknown_transport
-
-<a id="unknown_transport"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The caller's transport could not be identified. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### unmanaged_path
-
-<a id="unmanaged_path"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Reclone only replaces a checkout created and managed by GBrain. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### unpriced_model
-
-<a id="unpriced_model"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The configured decide model has no price, so its spend cannot be metered; nothing was sent. | A `typesafe:<model>` id that gbrain ships no tariff for (a gateway-fronted or self-hosted Jev) would otherwise be admitted as $0 against `decide.budget.daily_usd` and its remote share, and the spend ledger would record $0 for a real bill (#5980). | Register the price the endpoint bills with `gbrain pricing set typesafe:<model> --rate <usd-per-1M-input-tokens> --source <pricing-page-url>`, then `gbrain decide probe`. Run: gbrain pricing list --json | agent | `gbrain config get pricing.overrides` | 1 | no |
-
-More: [docs/guides/system-one.md#unpriced_model](../../docs/guides/system-one.md#unpriced_model)
-
-### unsupported_export_data
-
-<a id="unsupported_export_data"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The source contains data this export path cannot carry. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### unsupported_mutation_protocol
-
-<a id="unsupported_mutation_protocol"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Prepared mutation does not match its accepted target. | A capability this request needs is not configured or not reachable on this brain. | A required capability is not available on this brain. Run `gbrain doctor --json` to see what is missing. | agent | `gbrain doctor --json` | 1 | no |
-
-### upstream
-
-<a id="upstream"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: upstream. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
-
-### verification_failed
-
-<a id="verification_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Source content or relationships changed during verification. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### withdrawal_capacity
-
-<a id="withdrawal_capacity"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Withdrawal capacity. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### withdrawal_provenance
-
-<a id="withdrawal_provenance"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The withdrawal target manifest is invalid. | The server failed; this is not a caller mistake. | Server-side failure, not a caller mistake. Run `gbrain doctor --json` on the brain host; if it repeats, report it to the user. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### worktree_dirty
-
-<a id="worktree_dirty"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A managed sync held a file whose uncommitted working-tree bytes match neither the pinned commit nor the current page; the rest of the source synced and the local edit was not overwritten. | On a live checkout an agent may be mid-edit on a file the catch-up reaches. The bytes are not committed at HEAD, so sync cannot tell a deliberate local change from a stray one, and importing the pinned version would discard the edit; before #6340 this refusal stopped the whole run. | Commit the file (or restore it), then run gbrain sync unblock --source <id> --apply (it re-screens every held file that is now committed) and the same gbrain sync; a later commit that changes the file re-screens it on its own. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/write-refusals.md#worktree_dirty](../../docs/guides/write-refusals.md#worktree_dirty)
-
-### write_capacity_backpressure
-
-<a id="write_capacity_backpressure"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A background producer (maintenance, conversation facts, an autopilot phase or an autopilot catch-up sync) stopped admitting writes because a cumulative write cap is past `persistence.capacity.background_pause_pct` (default 80); interactive writes keep the rest. Nothing was submitted and no receipt was written. | Near a cumulative cap the remaining request ids and receipt bytes are kept for the user's own writes (remember, put_page, edit_page, operator sync, approved repair). Request ids are never freed, so past the line on ids only the brain host's config raise resumes background work; receipt bytes also free as receipts compact. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. Run: gbrain doctor --only persistence_capacity --json | agent | `gbrain doctor --only persistence_capacity --json` | 12 | no |
-
-More: [docs/guides/write-refusals.md#write_capacity_backpressure](../../docs/guides/write-refusals.md#write_capacity_backpressure)
-
-### write_capacity_low
-
-<a id="write_capacity_low"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A cumulative write cap is at or past 80% or runs out within `persistence.capacity.warn_days` (30) days at its 7-day rate; writes still work. | Request ids are permanent and receipt bytes free only as receipts compact, so the cap is raised before admission refuses. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. Run: gbrain doctor --only persistence_capacity --json | agent | `gbrain doctor --only persistence_capacity --json` | 1 | no |
-
-More: [docs/guides/write-refusals.md#write_capacity_low](../../docs/guides/write-refusals.md#write_capacity_low)
-
-### write_claim_lost
-
-<a id="write_claim_lost"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Execution claim changed before publication. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### write_gate_rejected
-
-<a id="write_gate_rejected"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The write gate refused external instruction-like content because the operator set `write_gate.external_mode` to `reject`. | Text from an untrusted source that reads like an instruction to an agent (an override, a standing rule, an exfiltration or credential request) is refused instead of held under that setting, so nothing was written. The same content refuses on every retry. | Tell the user the content was refused; whether to accept it or switch `write_gate.external_mode` back to `quarantine` is their decision. | agent | `repeat the read that failed` | 1 | no |
-
-Reasons: `override`, `standing_instruction`, `exfiltration`, `credential`, `detector_error`.
-
-### write_held
-
-<a id="write_held"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The write gate held this content for the owner's review instead of saving it as memory. | Content from an untrusted source read like an instruction to an agent, so it was quarantined in the write-gate holding table. It is not searchable or recalled until the owner releases it; retrying the same write only re-opens the same hold. | Do not retry. Tell the user what was held and give them the release command from the fix; releasing is their decision. | user | `repeat the read that failed` | 3 | no |
-
-Reasons: `override`, `standing_instruction`, `exfiltration`, `credential`, `detector_error`.
-
-### write_outcome_unknown
-
-<a id="write_outcome_unknown"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The database connection dropped while a write was being admitted, and it kept dropping through the re-reads, so whether the write was accepted is unknown. | A session that closes under an admission (a pooler reap, a failover, pg_terminate_backend) leaves the transaction either committed or rolled back with no way to tell from the lost socket. gbrain re-runs the attempt, which starts by reading the retained request_id, so a single drop resolves by itself; this code means the database stayed unreachable through those re-reads. Before #6355 the raw socket error reached the caller, and a receipt oracle took it for a refusal while the write committed. | Read the request first (the fix names it): a committed or pending row means the write was accepted, replay the same request_id to wait for it; no row means it was not, submit it again with the same request_id. Never resubmit under a new request_id without that read. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/write-refusals.md#write_outcome_unknown](../../docs/guides/write-refusals.md#write_outcome_unknown)
-
-### write_pending
-
-<a id="write_pending"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The write was accepted and is still pending; it may commit later. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 10 | yes |
-
-### write_quota_exhausted
-
-<a id="write_quota_exhausted"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A cumulative write cap (permanent request ids or reserved receipt bytes, for the principal or the brain) is full, so the write was not admitted and nothing changed. | Request ids are permanent replay protection and a receipt keeps its bytes until it compacts, so waiting does not free the cap; the brain host raises it with gbrain config set (reversible). | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. Run: gbrain doctor --only persistence_capacity --json | agent | `gbrain doctor --only persistence_capacity --json` | 12 | no |
-
-Reasons: `lifetime_ids`, `terminal_bytes`.
-
-More: [docs/guides/write-refusals.md#write_quota_exhausted](../../docs/guides/write-refusals.md#write_quota_exhausted)
-
-### write_quota_insufficient
-
-<a id="write_quota_insufficient"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A bulk run (managed sync catch-up, reclone or a repair) estimated more new receipts than the remaining write capacity allows before its producer's pause line, so it did not start; other writes still work. | Starting a run that the cap would stop part way leaves a long tail of pending pages; the preflight refuses up front with the config raise that covers the run. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. Run: gbrain doctor --only persistence_capacity --json | agent | `gbrain doctor --only persistence_capacity --json` | 12 | no |
-
-Reasons: `lifetime_ids`, `terminal_bytes`.
-
-More: [docs/guides/write-refusals.md#write_quota_insufficient](../../docs/guides/write-refusals.md#write_quota_insufficient)
-
-### writer_admin_intent_required
-
-<a id="writer_admin_intent_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Topology changes require an action-specific --admin-intent and the --expected-state from a reviewed writer status. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### writer_admin_locked
-
-<a id="writer_admin_locked"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Writer administration is locked; deactivation was not applied. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### writer_admin_state_changed
-
-<a id="writer_admin_state_changed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Writer topology changed since inspection; the administrative request was not applied. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### writer_busy
-
-<a id="writer_busy"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The canonical worktree is busy with another write. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### writer_coordinator_required
-
-<a id="writer_coordinator_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The operation needs managed persistence (a writer coordinator) on the brain host. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### writer_identity_invalid
-
-<a id="writer_identity_invalid"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The local writer identity is invalid. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### writer_identity_publish_failed
-
-<a id="writer_identity_publish_failed"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The replacement writer is durable but its credential file could not be published. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### writer_lock_unavailable
-
-<a id="writer_lock_unavailable"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A writer lock could not be taken: another process holds it (busy), or this process cannot open the lock file at all. | Busy clears when the holder finishes. A process that cannot open the lock file (a sandbox, an unwritable lock directory) fails the same way on every retry, so its write stays queued with blocked_reason writer_lock_unavailable until an owner process that can take the lock publishes it; the OS error is kept in the owner-only detail. | For a queued write, wait for the owner (gbrain sources writer status --json names it) or run the write from a process that can open the lock directory; retrying from the same sandboxed process changes nothing. | agent | `repeat the read that failed` | 1 | yes |
-
-### writer_manifest_mismatch
-
-<a id="writer_manifest_mismatch"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Successor checkout differs from the recorded canonical manifest. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### writer_manifest_rescope_required
-
-<a id="writer_manifest_rescope_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| A writer transfer prepared by an older release covers every file of the old checkout, ignored files included, so a clean Git clone cannot match it. | Transfer manifests now cover the files Git tracks, so ignored secrets such as .env files are never read, hashed or required on the successor; a manifest recorded before that change is prepared again instead of asking the user to copy ignored files. | On the owner host, run gbrain sources writer transfer prepare <source> again with its admin intent and state, then accept with the new epoch and manifest. | host_admin | `gbrain doctor --json` | 1 | no |
-
-More: [docs/architecture/topologies.md#transfer-manifest-scope](../../docs/architecture/topologies.md#transfer-manifest-scope)
-
-### writer_manifest_unsafe
-
-<a id="writer_manifest_unsafe"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| The canonical worktree manifest cannot be recorded safely: the checkout holds a symlink or a Git submodule, a Git-scoped comparison ran on a directory Git cannot list, or Git cannot read a directory that holds .git. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### writer_not_initialized
-
-<a id="writer_not_initialized"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Persistence identity is missing. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### writer_not_quiesced
-
-<a id="writer_not_quiesced"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Older writers or maintenance jobs are still running. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### writer_pool_capacity
-
-<a id="writer_pool_capacity"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Mirror recovery is waiting for publication capacity. | A temporary condition (a lock, a pending write, a rate limit); the same request can succeed later. | Wait briefly, then retry the same request (writes: reuse the same request_id). | agent | `repeat the read that failed` | 1 | yes |
-
-### writer_registration_required
-
-<a id="writer_registration_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Writer registration required. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### writer_regrant_required
-
-<a id="writer_regrant_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| This lane already has a different grant. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### writer_transfer_conflict
-
-<a id="writer_transfer_conflict"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Writer transfer conflict. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### writer_transfer_required
-
-<a id="writer_transfer_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Writer transfer required. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-### writer_upgrade_required
-
-<a id="writer_upgrade_required"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Apply the canonical writer guard, outbox, and source lifecycle migrations before activation. | Only the operator of the brain host can change what blocks this. | Only the brain host's operator can resolve this. Tell the user the message and run `gbrain doctor --json` on the brain host. | host_admin | `gbrain doctor --json` | 1 | no |
-
-### wrong_account_consented
-
-<a id="wrong_account_consented"></a>
-
-| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
-|---|---|---|---|---|---|---|
-| Google connect credential error: wrong account consented. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
-
-More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-connect.md#troubleshooting)
+| `invalid_params` | [`change_reason_rejected`](../reference/error-codes-catalog.md#change_reason_rejected) | The write's reason was refused before anything was admitted: it is longer than 500 characters, or it looks like it holds a secret. |
+| `invalid_params` | [`fact_withdrawn`](../reference/error-codes-catalog.md#fact_withdrawn) | `remember`, or an owner `gbrain trust release` that writes a held fact into its entity page's `## Facts` table (a managed brain), refused a claim that was explicitly forgotten for this subject (wire `invalid_params`, message prefix `fact_withdrawn:`); nothing was saved, and a refused release leaves the fact held. |
+| `permission_denied` | [`insufficient_scope`](../reference/error-codes-catalog.md#insufficient_scope) | The connection lacks the OAuth scope the operation requires. |
+| `invalid_params` | [`invalid_fence`](../reference/error-codes-catalog.md#invalid_fence) | A facts or takes fence in the page cannot be imported without dropping or guessing rows, so the page (or the file) was not written. |
+| `invalid_params` | [`link_cursor_invalid`](../reference/error-codes-catalog.md#link_cursor_invalid) | A get_links / get_backlinks cursor was not one this listing returned: it belongs to another slug, direction, source scope or filter set, or is not a cursor. |
+| `invalid_params` | [`not_found`](../reference/error-codes-catalog.md#not_found) | The requested resource does not exist or is not visible to this caller. |
+| `page_identity_changed` | [`page_not_found`](../reference/error-codes-catalog.md#page_not_found) | No page with that slug exists in the selected source. |
+| `invalid_params` | [`page_too_large_for_inline`](../reference/error-codes-catalog.md#page_too_large_for_inline) | The whole page does not fit one result on this connection, so get_page did not return its body. |
+| `invalid_params` | [`profile_entity_not_self`](../reference/error-codes-catalog.md#profile_entity_not_self) | remember with facet named an entity other than the caller's own profile, or came from a credential that has no profile; nothing was saved. |
+| `invalid_params` | [`profile_facet_unknown`](../reference/error-codes-catalog.md#profile_facet_unknown) | remember's facet is not one of the profile facets (size.<item>, brand, diet, allergy, style, constraint, schedule, household, instruction, other); nothing was saved. |
+| `invalid_params` | [`profile_flag_conflict`](../reference/error-codes-catalog.md#profile_flag_conflict) | profile import --from or profile export --for named a product whose format differs from the --format passed with it; nothing was read, sent or written. |
+| `invalid_params` | [`profile_format_unknown`](../reference/error-codes-catalog.md#profile_format_unknown) | profile import or export was given a --format, --from or --for value it does not know; nothing was read, sent or written. |
+| `invalid_params` | [`profile_metric_reserved`](../reference/error-codes-catalog.md#profile_metric_reserved) | remember's claim_metric used the reserved profile. prefix, or was passed together with facet; nothing was saved. |
+| `invalid_params` | [`result_too_large`](../reference/error-codes-catalog.md#result_too_large) | The tool's result is larger than this connection can carry in one response, so it was replaced by this error; nothing was cut. |
+| `invalid_params` | [`revision_changed`](../reference/error-codes-catalog.md#revision_changed) | The page changed since the cursor or chunk id was issued, so that position no longer names the same text. |
+| `permission_denied` | [`trusted_local_only`](../reference/error-codes-catalog.md#trusted_local_only) | The operation runs only from the trusted local CLI on the brain host; no MCP connection can call it. |
+| `unknown_operation` | [`unknown_tool`](../reference/error-codes-catalog.md#unknown_tool) | The named tool does not exist or is not callable on this connection. |
+
+<a id="codes"></a>
+## Direct code index
+
+Codes whose default `docs` URL points to this page. Click any code for its full entry in the
+[Error codes catalog](../reference/error-codes-catalog.md), or run `gbrain errors <code>` locally.
+
+| Code | Class | Exit | Meaning |
+|---|---|---|---|
+| <a id="access_labelled_only_owner"></a>[`access_labelled_only_owner`](../reference/error-codes-catalog.md#access_labelled_only_owner) | consent | 3 | A labelled-only grant was asked for on the brain owner (gbrain access member labelled-only <owner> on), or a labelled-only member was named the owner (gbrain access owner set), so nothing was changed. |
+| <a id="access_labelled_only_unnamed"></a>[`access_labelled_only_unnamed`](../reference/error-codes-catalog.md#access_labelled_only_unnamed) | caller | 1 | A credential whose member is labelled-only tried to create a page that would not name it: the page has no readable_by holding the member or one of its groups, and no folder or page rule over its slug lists them, so nothing was written. |
+| <a id="access_policy_history_unreadable"></a>[`access_policy_history_unreadable`](../reference/error-codes-catalog.md#access_policy_history_unreadable) | host_only | 1 | A folder-rule edit on a git-backed source with no folder-rule revision yet was refused before anything was written: the first sync after it rebuilds the rules from the committed history of .gbrain/access.yml, and this checkout cannot give that history (a shallow clone, or a partial clone that lacks its Git objects), so that sync would read the whole source as nobody. |
+| <a id="access_policy_store_mismatch"></a>[`access_policy_store_mismatch`](../reference/error-codes-catalog.md#access_policy_store_mismatch) | host_only | 1 | A source's persisted folder-rule store (sources.config.access_store) disagrees with what this host sees (a git store with no visible work tree, or a database store whose root became a repository), so the persisted store and its applied rules stay in force and nothing switches on its own. |
+| <a id="access_policy_widening_held"></a>[`access_policy_widening_held`](../reference/error-codes-catalog.md#access_policy_widening_held) | consent | 1 | A change to a source's folder rules widens who may read (a rule removed, readers added, the old folder of a moved prefix), so it is recorded but held: the previous rules stay in force until an operator previews it with gbrain access apply --source <id> and approves the printed plan with --yes --expect <plan_hash> on the brain host. |
+| <a id="access_serves_key_dir_in_git"></a>[`access_serves_key_dir_in_git`](../reference/error-codes-catalog.md#access_serves_key_dir_in_git) | caller | 1 | The directory the per-member keys would be written to is inside a git work tree, so no key, member or rule was written. |
+| <a id="access_serves_roster_empty"></a>[`access_serves_roster_empty`](../reference/error-codes-catalog.md#access_serves_roster_empty) | caller | 1 | gbrain setup --serves several or gbrain access serves several was given no people (no --members, an empty --members-file), so nothing was written. |
+| <a id="acknowledgment_unavailable"></a>[`acknowledgment_unavailable`](../reference/error-codes-catalog.md#acknowledgment_unavailable) | unavailable | 1 | This batch is unknown or outside the retained replay window. |
+| <a id="admission_paused"></a>[`admission_paused`](../reference/error-codes-catalog.md#admission_paused) | host_only | 1 | `sync.admission` is not `normal`, so a managed sync's destructive write (a delete or a keep_db DB-wins reconcile) was not admitted, or was cancelled before it published; nothing was written. |
+| <a id="ambiguous_id"></a>[`ambiguous_id`](../reference/error-codes-catalog.md#ambiguous_id) | caller | 1 | The legacy id matches multiple readable pages. |
+| <a id="ambiguous_skill"></a>[`ambiguous_skill`](../reference/error-codes-catalog.md#ambiguous_skill) | caller | 1 | This name belongs to multiple authorized sources. |
+| <a id="append_links_fence"></a>[`append_links_fence`](../reference/error-codes-catalog.md#append_links_fence) | caller | 1 | append_page text held a links fence marker, so nothing was appended. |
+| <a id="approval_required"></a>[`approval_required`](../reference/error-codes-catalog.md#approval_required) | consent | 1 | The change needs the owner's explicit approval before it can proceed. |
+| <a id="atom_drain_incomplete"></a>[`atom_drain_incomplete`](../reference/error-codes-catalog.md#atom_drain_incomplete) | retryable | 11 | An atom drain (`gbrain dream --drain`) stopped with atoms still to extract, or with its backlog count unknown; the batches it finished stay committed and running it again continues. |
+| <a id="atom_drain_no_progress"></a>[`atom_drain_no_progress`](../reference/error-codes-catalog.md#atom_drain_no_progress) | host_only | 1 | An atom drain batch extracted nothing and the backlog count did not fall, so the drain stopped instead of spending in a loop; batches it finished earlier stay committed. |
+| <a id="atom_drain_provider_failure"></a>[`atom_drain_provider_failure`](../reference/error-codes-catalog.md#atom_drain_provider_failure) | host_only | 1 | Every item an atom drain batch attempted failed at the model provider, so the drain stopped; batches it finished earlier stay committed. An item whose atom write did not commit never reached the provider and is not counted here (#7514): its record names the request id and refusal code, and it is held after 3 such failures (held_failed). |
+| <a id="autopilot_job_owned_by_other_brain"></a>[`autopilot_job_owned_by_other_brain`](../reference/error-codes-catalog.md#autopilot_job_owned_by_other_brain) | caller | 1 | The autopilot job is bound to a different brain. |
+| <a id="autopilot_no_repo"></a>[`autopilot_no_repo`](../reference/error-codes-catalog.md#autopilot_no_repo) | caller | 1 | gbrain autopilot --install found no absolute repo directory (sync.repo_path and the default source's local_path are unset or relative), so it installed nothing. |
+| <a id="autopilot_pglite_daemon"></a>[`autopilot_pglite_daemon`](../reference/error-codes-catalog.md#autopilot_pglite_daemon) | caller | 1 | gbrain autopilot --install refused on a PGLite brain: a daemon would hold the single-writer lock all day and block every other gbrain process. |
+| <a id="benchmark_duplicate_task_id"></a>[`benchmark_duplicate_task_id`](../reference/error-codes-catalog.md#benchmark_duplicate_task_id) | caller | 1 | Benchmark duplicate task id. |
+| <a id="benchmark_empty"></a>[`benchmark_empty`](../reference/error-codes-catalog.md#benchmark_empty) | caller | 1 | The benchmark file has no tasks. |
+| <a id="benchmark_exists"></a>[`benchmark_exists`](../reference/error-codes-catalog.md#benchmark_exists) | caller | 1 | A benchmark already exists at the target path. |
+| <a id="benchmark_judge_llm_no_rubric"></a>[`benchmark_judge_llm_no_rubric`](../reference/error-codes-catalog.md#benchmark_judge_llm_no_rubric) | caller | 1 | Benchmark judge llm no rubric. |
+| <a id="benchmark_judge_qrels_no_expected"></a>[`benchmark_judge_qrels_no_expected`](../reference/error-codes-catalog.md#benchmark_judge_qrels_no_expected) | caller | 1 | Benchmark judge qrels no expected. |
+| <a id="benchmark_judge_rule_no_checks"></a>[`benchmark_judge_rule_no_checks`](../reference/error-codes-catalog.md#benchmark_judge_rule_no_checks) | caller | 1 | Benchmark judge rule no checks. |
+| <a id="benchmark_judge_unknown_kind"></a>[`benchmark_judge_unknown_kind`](../reference/error-codes-catalog.md#benchmark_judge_unknown_kind) | caller | 1 | Benchmark judge unknown kind. |
+| <a id="benchmark_malformed"></a>[`benchmark_malformed`](../reference/error-codes-catalog.md#benchmark_malformed) | caller | 1 | A benchmark row is not valid JSON. |
+| <a id="benchmark_missing_judge"></a>[`benchmark_missing_judge`](../reference/error-codes-catalog.md#benchmark_missing_judge) | caller | 1 | Benchmark missing judge. |
+| <a id="benchmark_missing_task"></a>[`benchmark_missing_task`](../reference/error-codes-catalog.md#benchmark_missing_task) | caller | 1 | Benchmark missing task. |
+| <a id="benchmark_missing_task_id"></a>[`benchmark_missing_task_id`](../reference/error-codes-catalog.md#benchmark_missing_task_id) | caller | 1 | Benchmark missing task id. |
+| <a id="benchmark_not_found"></a>[`benchmark_not_found`](../reference/error-codes-catalog.md#benchmark_not_found) | caller | 1 | The benchmark file cannot be read. |
+| <a id="benchmark_rule_check_bad_arg"></a>[`benchmark_rule_check_bad_arg`](../reference/error-codes-catalog.md#benchmark_rule_check_bad_arg) | caller | 1 | Benchmark rule check bad arg. |
+| <a id="benchmark_rule_check_malformed"></a>[`benchmark_rule_check_malformed`](../reference/error-codes-catalog.md#benchmark_rule_check_malformed) | caller | 1 | Benchmark rule check malformed. |
+| <a id="benchmark_rule_check_unknown_op"></a>[`benchmark_rule_check_unknown_op`](../reference/error-codes-catalog.md#benchmark_rule_check_unknown_op) | caller | 1 | Benchmark rule check unknown op. |
+| <a id="body_staging_expired"></a>[`body_staging_expired`](../reference/error-codes-catalog.md#body_staging_expired) | retryable | 1 | The staged body of a large-page write expired before it was published, so nothing was published. |
+| <a id="bootstrap_empty"></a>[`bootstrap_empty`](../reference/error-codes-catalog.md#bootstrap_empty) | caller | 1 | The benchmark bootstrap produced no tasks. |
+| <a id="bootstrap_pending_review"></a>[`bootstrap_pending_review`](../reference/error-codes-catalog.md#bootstrap_pending_review) | caller | 1 | The bootstrapped benchmark awaits human review. |
+| <a id="brain_missing"></a>[`brain_missing`](../reference/error-codes-catalog.md#brain_missing) | unavailable | 1 | The configured PGLite datastore (the host brain's, or the selected mount's) is not at its path, or its folder is empty (an unmounted drive or a moved folder?), so doctor refused before connecting and created nothing in the folder. |
+| <a id="bridge_ownership_conflict"></a>[`bridge_ownership_conflict`](../reference/error-codes-catalog.md#bridge_ownership_conflict) | caller | 1 | The private local CLI registration is invalid. |
+| <a id="bucket_not_found"></a>[`bucket_not_found`](../reference/error-codes-catalog.md#bucket_not_found) | unavailable | 1 | The configured storage bucket does not exist. |
+| <a id="budget_unsatisfiable"></a>[`budget_unsatisfiable`](../reference/error-codes-catalog.md#budget_unsatisfiable) | unavailable | 1 | Reserved by MEMORY_VERBS v1; never returned. |
+| <a id="bulk_purge_aborted"></a>[`bulk_purge_aborted`](../reference/error-codes-catalog.md#bulk_purge_aborted) | consent | 3 | A bulk purge or prune command would delete more than 50% of the store, so it aborted before deleting anything. |
+| <a id="cancelled"></a>[`cancelled`](../reference/error-codes-catalog.md#cancelled) | caller | 1 | The write was cancelled before it committed. |
+| <a id="catalog_unavailable"></a>[`catalog_unavailable`](../reference/error-codes-catalog.md#catalog_unavailable) | retryable | 1 | Shared skill storage is not ready on this brain. |
+| <a id="changed_since_preview"></a>[`changed_since_preview`](../reference/error-codes-catalog.md#changed_since_preview) | caller | 1 | The file changed after its repair was previewed, so nothing was written. |
+| <a id="checkpoint_missing"></a>[`checkpoint_missing`](../reference/error-codes-catalog.md#checkpoint_missing) | caller | 1 | The approved source plan is missing; do not restart from a different revision. |
+| <a id="checkpoint_validation_timeout"></a>[`checkpoint_validation_timeout`](../reference/error-codes-catalog.md#checkpoint_validation_timeout) | retryable | 1 | Validating the managed-sync checkpoint timed out. |
+| <a id="client_behind"></a>[`client_behind`](../reference/error-codes-catalog.md#client_behind) | host_only | 1 | Schema setup (initSchema, which gbrain init, init --migrate-only and upgrade run, and apply-migrations before its orchestrators) refused because the brain's schema version is newer than this gbrain binary's newest migration; nothing in its schema ran and nothing changed. |
+| <a id="client_not_found"></a>[`client_not_found`](../reference/error-codes-catalog.md#client_not_found) | caller | 1 | No OAuth client with this id is registered on this brain, so nothing was read or changed. |
+| <a id="code_callees_requires_symbol"></a>[`code_callees_requires_symbol`](../reference/error-codes-catalog.md#code_callees_requires_symbol) | caller | 1 | code-callees requires a symbol name. |
+| <a id="code_callers_requires_symbol"></a>[`code_callers_requires_symbol`](../reference/error-codes-catalog.md#code_callers_requires_symbol) | caller | 1 | code-callers requires a symbol name. |
+| <a id="code_def_requires_symbol"></a>[`code_def_requires_symbol`](../reference/error-codes-catalog.md#code_def_requires_symbol) | caller | 1 | code-def requires a symbol name. |
+| <a id="code_refs_requires_symbol"></a>[`code_refs_requires_symbol`](../reference/error-codes-catalog.md#code_refs_requires_symbol) | caller | 1 | code-refs requires a symbol name. |
+| <a id="command_failed"></a>[`command_failed`](../reference/error-codes-catalog.md#command_failed) | server | 1 | The command failed before it wrote its JSON result. |
+| <a id="config_error"></a>[`config_error`](../reference/error-codes-catalog.md#config_error) | caller | 1 | A required configuration value or directory is missing or invalid. |
+| <a id="confirmation_required"></a>[`confirmation_required`](../reference/error-codes-catalog.md#confirmation_required) | consent | 3 | The command needs the user's authorization before it runs; nothing was changed. |
+| <a id="conflicting_source_scope"></a>[`conflicting_source_scope`](../reference/error-codes-catalog.md#conflicting_source_scope) | caller | 1 | --source and --all-sources were both given. |
+| <a id="connector_fence_below_timeline"></a>[`connector_fence_below_timeline`](../reference/error-codes-catalog.md#connector_fence_below_timeline) | caller | 1 | A stored page carries a fence the connector render cannot preserve. |
+| <a id="connector_holds_exhausted"></a>[`connector_holds_exhausted`](../reference/error-codes-catalog.md#connector_holds_exhausted) | caller | 1 | The source holds the maximum number of failed items; its cursor did not advance. |
+| <a id="connector_intent_outdated"></a>[`connector_intent_outdated`](../reference/error-codes-catalog.md#connector_intent_outdated) | caller | 1 | The connector request no longer matches the stored connector intent. |
+| <a id="consent_required"></a>[`consent_required`](../reference/error-codes-catalog.md#consent_required) | consent | 1 | A paid step is waiting for the user's opt-in, so it was skipped and nothing was spent. |
+| <a id="content_rejected"></a>[`content_rejected`](../reference/error-codes-catalog.md#content_rejected) | caller | 1 | The content-sanity gate rejected the content because the operator set `content_sanity.junk_disposition` to `reject`. |
+| <a id="corpus_chat_unavailable"></a>[`corpus_chat_unavailable`](../reference/error-codes-catalog.md#corpus_chat_unavailable) | unavailable | 1 | The sweep's corpus pass stopped because the extraction model is not servable in this process; the captured session files stay pending (no `.ingested` sidecar), so nothing was lost. |
+| <a id="corpus_window_backoff"></a>[`corpus_window_backoff`](../reference/error-codes-catalog.md#corpus_window_backoff) | retryable | 1 | A corpus window failed after its model call and waits out its retry delay (the next sweep, then 10, 20 and 40 minutes) before the sweep pays for it again. |
+| <a id="corpus_window_dead_lettered"></a>[`corpus_window_dead_lettered`](../reference/error-codes-catalog.md#corpus_window_dead_lettered) | consent | 1 | A corpus window failed after its model call on every allowed attempt, so the sweep stopped paying for it; its file stays pending until an operator retries it. |
+| <a id="cost_cap_exceeded"></a>[`cost_cap_exceeded`](../reference/error-codes-catalog.md#cost_cap_exceeded) | server | 1 | The run reached its cost cap before finishing. |
+| <a id="cost_preview_requires_yes"></a>[`cost_preview_requires_yes`](../reference/error-codes-catalog.md#cost_preview_requires_yes) | consent | 1 | Cost preview requires yes. |
+| <a id="cycle_already_running"></a>[`cycle_already_running`](../reference/error-codes-catalog.md#cycle_already_running) | retryable | 1 | Another maintenance cycle holds the brain cycle lock, so this run skipped instead of waiting. |
+| <a id="cycle_failed"></a>[`cycle_failed`](../reference/error-codes-catalog.md#cycle_failed) | server | 1 | The maintenance (dream) cycle failed, or a phase threw and was contained so later phases could run. |
+| <a id="d_sel_too_small"></a>[`d_sel_too_small`](../reference/error-codes-catalog.md#d_sel_too_small) | caller | 1 | The selection split has too few tasks for meaningful validation. |
+| <a id="database_error"></a>[`database_error`](../reference/error-codes-catalog.md#database_error) | server | 1 | The brain database could not be reached or refused the operation. |
+| <a id="dedupe_decision_store_mismatch"></a>[`dedupe_decision_store_mismatch`](../reference/error-codes-catalog.md#dedupe_decision_store_mismatch) | host_only | 1 | gbrain dedupe confirm, reject, decide, undo or reconcile refused because this brain's duplicate decisions are kept in git in its home source and this host sees no git work tree for that source, so nothing was written. |
+| <a id="dedupe_decision_unknown"></a>[`dedupe_decision_unknown`](../reference/error-codes-catalog.md#dedupe_decision_unknown) | caller | 1 | gbrain dedupe undo was given a decision id that no recorded duplicate decision has, so nothing was removed. |
+| <a id="dedupe_group_not_confirmable"></a>[`dedupe_group_not_confirmable`](../reference/error-codes-catalog.md#dedupe_group_not_confirmable) | caller | 1 | gbrain dedupe confirm refused a group it does not confirm: a conflict (an account or registry id disagrees), a thin page or a same-source group, a cross-source group holding two pages of one source, a group whose only shared keys are contact or handle keys or a person group that shares an account or registry id, given together with other groups, or a --join that would put two pages recorded as different people or companies in one identity; confirm and reject also refuse a group with a page in an owner-only, archived owner-only or removed source, or a page outside the default source that not every reader of it may read, on a brain whose default source has a repository. Nothing was written. |
+| <a id="dedupe_group_unknown"></a>[`dedupe_group_unknown`](../reference/error-codes-catalog.md#dedupe_group_unknown) | caller | 1 | gbrain dedupe confirm or reject was given a group id that neither the current preview nor any recorded decision names, so nothing was written. |
+| <a id="dedupe_page_changed"></a>[`dedupe_page_changed`](../reference/error-codes-catalog.md#dedupe_page_changed) | caller | 1 | gbrain dedupe reject recorded the decision, but a page changed while its distinct_from line was being written, so that page was not edited. |
+| <a id="demo_graph_failed"></a>[`demo_graph_failed`](../reference/error-codes-catalog.md#demo_graph_failed) | server | 1 | The fictional graph did not verify. |
+| <a id="demo_import_failed"></a>[`demo_import_failed`](../reference/error-codes-catalog.md#demo_import_failed) | server | 1 | The fictional page did not import successfully. |
+| <a id="demo_verification_failed"></a>[`demo_verification_failed`](../reference/error-codes-catalog.md#demo_verification_failed) | server | 1 | Expected ownership or decision provenance is missing. |
+| <a id="derived_cap_exhausted"></a>[`derived_cap_exhausted`](../reference/error-codes-catalog.md#derived_cap_exhausted) | server | 1 | Paid work stopped at the cost cap derived from its estimate; the run is resumable. |
+| <a id="destination_not_ready"></a>[`destination_not_ready`](../reference/error-codes-catalog.md#destination_not_ready) | host_only | 1 | The destination brain is not initialized for this operation. |
+| <a id="dirty_tree"></a>[`dirty_tree`](../reference/error-codes-catalog.md#dirty_tree) | caller | 1 | Commit or stash canonical skill edits before optimization. |
+| <a id="document_encrypted"></a>[`document_encrypted`](../reference/error-codes-catalog.md#document_encrypted) | caller | 1 | Document conversion refused an encrypted or password-protected file, so nothing was written. |
+| <a id="document_limit_exceeded"></a>[`document_limit_exceeded`](../reference/error-codes-catalog.md#document_limit_exceeded) | caller | 1 | Document conversion or image decoding refused the file because it exceeded a resource safety budget (input bytes, decompression ratio, archive entries, overlapping extents, XML/SVG nodes or depth, image pixels, or output bytes), so nothing was written. |
+| <a id="document_unreadable"></a>[`document_unreadable`](../reference/error-codes-catalog.md#document_unreadable) | caller | 1 | Document conversion refused a corrupted, truncated, or malformed container or XML/SVG payload, so nothing was written. |
+| <a id="document_unsupported"></a>[`document_unsupported`](../reference/error-codes-catalog.md#document_unsupported) | caller | 1 | Document conversion refused an unsupported format, container feature (such as ZIP64, multi-disk spans, non-DEFLATE codecs, symlinks, path traversal, or a spoofed extension), or a binary type without an installed converter, so nothing was written. |
+| <a id="effect_not_failed"></a>[`effect_not_failed`](../reference/error-codes-catalog.md#effect_not_failed) | caller | 1 | Only a failed, non-running embedding effect can be explicitly retried. |
+| <a id="embedding_budget_below_worst_case"></a>[`embedding_budget_below_worst_case`](../reference/error-codes-catalog.md#embedding_budget_below_worst_case) | unavailable | 1 | The embedding migration cap is below its worst-case cost; nothing was changed. |
+| <a id="embedding_configuration"></a>[`embedding_configuration`](../reference/error-codes-catalog.md#embedding_configuration) | host_only | 1 | The brain's embedding configuration is invalid. |
+| <a id="embedding_disabled"></a>[`embedding_disabled`](../reference/error-codes-catalog.md#embedding_disabled) | unavailable | 1 | Embeddings are disabled on this brain. |
+| <a id="embedding_failed"></a>[`embedding_failed`](../reference/error-codes-catalog.md#embedding_failed) | server | 1 | Computing embeddings for the content failed. |
+| <a id="embedding_model_mismatch"></a>[`embedding_model_mismatch`](../reference/error-codes-catalog.md#embedding_model_mismatch) | unavailable | 1 | The configured provider does not match the active embedding column. |
+| <a id="embedding_plane_split"></a>[`embedding_plane_split`](../reference/error-codes-catalog.md#embedding_plane_split) | unavailable | 1 | Embedding plane split. |
+| <a id="embedding_storage_unavailable"></a>[`embedding_storage_unavailable`](../reference/error-codes-catalog.md#embedding_storage_unavailable) | retryable | 1 | Embedding policy or claim storage is temporarily unavailable. |
+| <a id="embedding_unavailable"></a>[`embedding_unavailable`](../reference/error-codes-catalog.md#embedding_unavailable) | unavailable | 1 | The provider returned an incomplete embedding batch. |
+| <a id="embedding_unconfigured"></a>[`embedding_unconfigured`](../reference/error-codes-catalog.md#embedding_unconfigured) | host_only | 1 | The selected brain has no verifiable text embedding model and dimensions. |
+| <a id="embedding_width_mismatch"></a>[`embedding_width_mismatch`](../reference/error-codes-catalog.md#embedding_width_mismatch) | caller | 1 | The embedding model cannot produce the width of the brain's vector column; nothing was changed. |
+| <a id="engine_degraded"></a>[`engine_degraded`](../reference/error-codes-catalog.md#engine_degraded) | unavailable | 1 | The brain database was unreachable (the engine is in degraded mode), so background work such as unattended upkeep skipped this run. |
+| <a id="entity_types_unavailable"></a>[`entity_types_unavailable`](../reference/error-codes-catalog.md#entity_types_unavailable) | unavailable | 1 | A schema pack in scope did not load, so the entity page types are unknown; onboarding's entity_link_coverage and timeline_coverage warn instead of grading the old hardcoded type list. |
+| <a id="eval_suite_unwired"></a>[`eval_suite_unwired`](../reference/error-codes-catalog.md#eval_suite_unwired) | caller | 1 | `gbrain eval run-all` was asked for a suite it does not run in-process (longmemeval or replay); nothing ran. |
+| <a id="explicit_tasks_conflict"></a>[`explicit_tasks_conflict`](../reference/error-codes-catalog.md#explicit_tasks_conflict) | caller | 1 | SkillOpt was given explicit task lists and a benchmark file; it takes one or the other. |
+| <a id="export_limit"></a>[`export_limit`](../reference/error-codes-catalog.md#export_limit) | caller | 1 | This migration is bounded to 5,000 active pages per source; split or use a reviewed bulk export. |
+| <a id="extract_write_lost"></a>[`extract_write_lost`](../reference/error-codes-catalog.md#extract_write_lost) | retryable | 1 | A link or timeline write lost during extraction (after the engine's own retries) left its pages unstamped, so they stay due; pages whose writes landed were stamped. |
+| <a id="extraction_failed"></a>[`extraction_failed`](../reference/error-codes-catalog.md#extraction_failed) | server | 1 | The accepted atom extraction failed (malformed output, or a response stopped before the end); a new attempt needs approval. |
+| <a id="extractor_identity_mismatch"></a>[`extractor_identity_mismatch`](../reference/error-codes-catalog.md#extractor_identity_mismatch) | server | 1 | The approved extractor differs from the installed extractor; this receipt cannot resume or admit another revision. |
+| <a id="fact_already_expired"></a>[`fact_already_expired`](../reference/error-codes-catalog.md#fact_already_expired) | caller | 1 | The fact had already expired before this write. |
+| <a id="fact_not_found"></a>[`fact_not_found`](../reference/error-codes-catalog.md#fact_not_found) | caller | 1 | Fact not found. |
+| <a id="fact_withdrawn"></a>[`fact_withdrawn`](../reference/error-codes-catalog.md#fact_withdrawn) | caller | 1 | `remember`, or an owner `gbrain trust release` that writes a held fact into its entity page's `## Facts` table (a managed brain), refused a claim that was explicitly forgotten for this subject (wire `invalid_params`, message prefix `fact_withdrawn:`); nothing was saved, and a refused release leaves the fact held. |
+| <a id="facts_payload_expired"></a>[`facts_payload_expired`](../reference/error-codes-catalog.md#facts_payload_expired) | server | 1 | The accepted fact extraction failed and its retained payload has expired. |
+| <a id="fence_row_changed"></a>[`fence_row_changed`](../reference/error-codes-catalog.md#fence_row_changed) | caller | 1 | A fact was not indexed from the facts fence row its request names because that row no longer reads back as the fact (removed, struck, emptied, another visibility or other text), or, for an owner release of a held row, because its context or source was edited after the hold (`held_row_edited`, named in the message); nothing was written, and a refused release leaves the fact held. |
+| <a id="forget_requires_owner"></a>[`forget_requires_owner`](../reference/error-codes-catalog.md#forget_requires_owner) | consent | 3 | A caller asked to forget a fact (remote forget) or remove a take (takes_remove) more trusted than its own writes, so nothing was removed and the owner was asked instead. |
+| <a id="frontmatter_alias_limit"></a>[`frontmatter_alias_limit`](../reference/error-codes-catalog.md#frontmatter_alias_limit) | caller | 1 | A file an older gbrain imported nests YAML aliases in its frontmatter that expand past the size limit, so sync holds it alone. |
+| <a id="frontmatter_slug_conflict"></a>[`frontmatter_slug_conflict`](../reference/error-codes-catalog.md#frontmatter_slug_conflict) | caller | 1 | The file's frontmatter `slug:` names a different page than its path does. |
+| <a id="full_resync_required"></a>[`full_resync_required`](../reference/error-codes-catalog.md#full_resync_required) | retryable | 1 | The catalog cursor is invalid or expired. |
+| <a id="gate_failed"></a>[`gate_failed`](../reference/error-codes-catalog.md#gate_failed) | caller | 1 | The eval gate found retrieval regressions or correctness below its thresholds. |
+| <a id="git_branch_unborn"></a>[`git_branch_unborn`](../reference/error-codes-catalog.md#git_branch_unborn) | host_only | 1 | The canonical checkout's branch has no commit yet, so Git durability has nothing to build on. |
+| <a id="git_checkout_required"></a>[`git_checkout_required`](../reference/error-codes-catalog.md#git_checkout_required) | host_only | 1 | The canonical root is not inside a Git checkout, so its Git effects have nothing to commit to. |
+| <a id="git_detached_head"></a>[`git_detached_head`](../reference/error-codes-catalog.md#git_detached_head) | host_only | 1 | The canonical checkout is on a detached HEAD, so a push would target the wrong ref. |
+| <a id="git_index_conflict"></a>[`git_index_conflict`](../reference/error-codes-catalog.md#git_index_conflict) | caller | 1 | A strict (canonical: git) write found a staged change of its path that is not committed, so it committed nothing and left the index as it was. |
+| <a id="git_index_locked"></a>[`git_index_locked`](../reference/error-codes-catalog.md#git_index_locked) | retryable | 1 | Another Git process holds the canonical checkout index lock. |
+| <a id="git_index_stale"></a>[`git_index_stale`](../reference/error-codes-catalog.md#git_index_stale) | caller | 1 | Git index stale. |
+| <a id="git_push_unavailable"></a>[`git_push_unavailable`](../reference/error-codes-catalog.md#git_push_unavailable) | retryable | 1 | The canonical commit is durable locally; its push will retry. |
+| <a id="git_target_changed"></a>[`git_target_changed`](../reference/error-codes-catalog.md#git_target_changed) | caller | 1 | A strict (canonical: git) write's file changed on disk while it was being committed, so nothing was committed and the write was not published. |
+| <a id="git_target_ignored"></a>[`git_target_ignored`](../reference/error-codes-catalog.md#git_target_ignored) | caller | 1 | A .gitignore rule excludes the canonical file, so its Git effect cannot commit it; the effect parks at once. |
+| <a id="git_target_pending"></a>[`git_target_pending`](../reference/error-codes-catalog.md#git_target_pending) | retryable | 1 | Git still lists a removed canonical file in the index; the removal was not committed yet. |
+| <a id="git_target_unsafe"></a>[`git_target_unsafe`](../reference/error-codes-catalog.md#git_target_unsafe) | caller | 1 | Git cannot identify the existing canonical file by its native spelling. |
+| <a id="git_unavailable"></a>[`git_unavailable`](../reference/error-codes-catalog.md#git_unavailable) | retryable | 1 | A git command did not complete. |
+| <a id="git_worktree_link_broken"></a>[`git_worktree_link_broken`](../reference/error-codes-catalog.md#git_worktree_link_broken) | host_only | 1 | The directory is a linked Git worktree whose link to its repository is broken (the repository's entry was pruned, or the checkout moved), so it cannot be claimed as a canonical worktree; nothing was claimed. |
+| <a id="graph_incomplete"></a>[`graph_incomplete`](../reference/error-codes-catalog.md#graph_incomplete) | server | 1 | Source relationship reconciliation is incomplete. |
+| <a id="held_failed"></a>[`held_failed`](../reference/error-codes-catalog.md#held_failed) | unavailable | 1 | A managed atom origin (a page or transcript) failed atom extraction 3 times on the same content, or its atom write did not commit 3 times, so the drain stopped retrying it; doctor `extract_atoms_held_failed` lists it with its last request id. |
+| <a id="held_out_overlaps_benchmark"></a>[`held_out_overlaps_benchmark`](../reference/error-codes-catalog.md#held_out_overlaps_benchmark) | caller | 1 | Held out overlaps benchmark. |
+| <a id="held_out_required_for_bundled"></a>[`held_out_required_for_bundled`](../reference/error-codes-catalog.md#held_out_required_for_bundled) | caller | 1 | Held out required for bundled. |
+| <a id="idempotency_conflict"></a>[`idempotency_conflict`](../reference/error-codes-catalog.md#idempotency_conflict) | caller | 1 | The request_id already belongs to a different accepted operation. |
+| <a id="identity_link_owned_by_dedupe"></a>[`identity_link_owned_by_dedupe`](../reference/error-codes-catalog.md#identity_link_owned_by_dedupe) | caller | 1 | entity_identity_link or entity_identity_unlink refused to move or remove a page that gbrain dedupe confirm linked, or entity_identity_unlink refused to remove a company page the sync linked automatically, so nothing changed. |
+| <a id="identity_member_in_other_group"></a>[`identity_member_in_other_group`](../reference/error-codes-catalog.md#identity_member_in_other_group) | caller | 1 | A page of the group already belongs to another identity group, so gbrain dedupe confirm wrote nothing. |
+| <a id="independent_principal_required"></a>[`independent_principal_required`](../reference/error-codes-catalog.md#independent_principal_required) | consent | 1 | This local CLI principal already owns another source/destination for this harness. |
+| <a id="insufficient_scope"></a>[`insufficient_scope`](../reference/error-codes-catalog.md#insufficient_scope) | host_only | 1 | The connection lacks the OAuth scope the operation requires. |
+| <a id="internal"></a>[`internal`](../reference/error-codes-catalog.md#internal) | server | 1 | A memory verb failed on the server; this is not a caller mistake. |
+| <a id="internal_error"></a>[`internal_error`](../reference/error-codes-catalog.md#internal_error) | server | 1 | The server failed while running the operation; this is not a caller mistake. |
+| <a id="interrupted"></a>[`interrupted`](../reference/error-codes-catalog.md#interrupted) | server | 130 | The operation was interrupted by a signal before it finished. |
+| <a id="invalid_connector_text"></a>[`invalid_connector_text`](../reference/error-codes-catalog.md#invalid_connector_text) | caller | 1 | Invalid connector text. |
+| <a id="invalid_frontmatter"></a>[`invalid_frontmatter`](../reference/error-codes-catalog.md#invalid_frontmatter) | caller | 1 | The file's YAML frontmatter cannot be read without guessing, so it was not imported. |
+| <a id="invalid_params"></a>[`invalid_params`](../reference/error-codes-catalog.md#invalid_params) | caller | 2 | A parameter is missing, has the wrong type, or has an invalid value. |
+| <a id="invalid_request"></a>[`invalid_request`](../reference/error-codes-catalog.md#invalid_request) | caller | 1 | submit_agent over the local CLI: use `gbrain agent run` instead. |
+| <a id="invalid_source"></a>[`invalid_source`](../reference/error-codes-catalog.md#invalid_source) | caller | 1 | The source argument or source state is invalid for this operation. |
+| <a id="invalid_source_pin"></a>[`invalid_source_pin`](../reference/error-codes-catalog.md#invalid_source_pin) | caller | 1 | The .gbrain-source pin names an invalid source id. |
+| <a id="invalid_source_uri"></a>[`invalid_source_uri`](../reference/error-codes-catalog.md#invalid_source_uri) | caller | 1 | The page has a stored file source_uri that cannot be resolved to a local filesystem path. |
+| <a id="invalid_token"></a>[`invalid_token`](../reference/error-codes-catalog.md#invalid_token) | host_only | 1 | The bearer token is missing, invalid, or revoked. |
+| <a id="invalid_write_wait"></a>[`invalid_write_wait`](../reference/error-codes-catalog.md#invalid_write_wait) | caller | 1 | Invalid write wait. |
+| <a id="item_failures_systemic"></a>[`item_failures_systemic`](../reference/error-codes-catalog.md#item_failures_systemic) | server | 1 | Most items of one per-item loop failed (or many failed with one code, or none succeeded), so the failure is systemic and no item was held; the unit stopped instead of skipping every item. |
+| <a id="link_cursor_invalid"></a>[`link_cursor_invalid`](../reference/error-codes-catalog.md#link_cursor_invalid) | caller | 1 | A get_links / get_backlinks cursor was not one this listing returned: it belongs to another slug, direction, source scope or filter set, or is not a cursor. |
+| <a id="link_dates_unattributed"></a>[`link_dates_unattributed`](../reference/error-codes-catalog.md#link_dates_unattributed) | caller | 1 | add_link or remove_link would re-create or change a links section whose dated statements were stored before each row kept its own dates, and gbrain cannot tell which row each date belongs to; nothing was changed. |
+| <a id="local_conflict"></a>[`local_conflict`](../reference/error-codes-catalog.md#local_conflict) | caller | 1 | A local file or registration conflicts with the requested change. |
+| <a id="lock_busy"></a>[`lock_busy`](../reference/error-codes-catalog.md#lock_busy) | retryable | 1 | Another process holds the lock this command needs. |
+| <a id="maintenance_disabled"></a>[`maintenance_disabled`](../reference/error-codes-catalog.md#maintenance_disabled) | caller | 0 | Free unattended upkeep is off on this brain (maintenance.auto is false), so nothing ran. |
+| <a id="maintenance_owned_by_autopilot"></a>[`maintenance_owned_by_autopilot`](../reference/error-codes-catalog.md#maintenance_owned_by_autopilot) | caller | 0 | An autopilot keeps this brain maintained (its brain-wide pass stamped autopilot.last_global_at within 48 hours), so free upkeep did nothing. |
+| <a id="maintenance_owned_by_serve"></a>[`maintenance_owned_by_serve`](../reference/error-codes-catalog.md#maintenance_owned_by_serve) | caller | 0 | A live gbrain serve owns this brain and runs free upkeep while idle, so the scheduled upkeep run did nothing (serve owns upkeep). |
+| <a id="managed_failure_unsettled"></a>[`managed_failure_unsettled`](../reference/error-codes-catalog.md#managed_failure_unsettled) | caller | 1 | The recorded managed sync failure is not settled by the imported state, so it was not acknowledged. |
+| <a id="manual_only_skipped"></a>[`manual_only_skipped`](../reference/error-codes-catalog.md#manual_only_skipped) | consent | 1 | An automatic remediation run (`gbrain onboard --auto`, `doctor --remediate`, MCP `run_onboard`, autopilot) did not submit a manual-only step: the schema-pack upgrade (`unify-types`) or the paid takes bootstrap (`extract-takes-from-pages`). |
+| <a id="method_not_allowed"></a>[`method_not_allowed`](../reference/error-codes-catalog.md#method_not_allowed) | caller | 1 | The HTTP method is not allowed on this endpoint. |
+| <a id="migration_declined"></a>[`migration_declined`](../reference/error-codes-catalog.md#migration_declined) | consent | 3 | An explicit apply-migrations --migration named a migration the brain's config declines, so nothing was run or written. |
+| <a id="migration_failed"></a>[`migration_failed`](../reference/error-codes-catalog.md#migration_failed) | server | 1 | A migration orchestrator failed, so the migration chain stopped; finished migrations stay recorded. |
+| <a id="migration_lease_lost"></a>[`migration_lease_lost`](../reference/error-codes-catalog.md#migration_lease_lost) | server | 1 | This apply-migrations run's own migration lease no longer matched its fence, so it stopped before the next migration. |
+| <a id="migrations_pending"></a>[`migrations_pending`](../reference/error-codes-catalog.md#migrations_pending) | caller | 1 | Schema migrations are behind (or could not be confirmed at head), or an orchestrator migration is wedged, so the command did not report success. |
+| <a id="migrations_running"></a>[`migrations_running`](../reference/error-codes-catalog.md#migrations_running) | retryable | 75 | Another apply-migrations run holds the migration orchestration lock. |
+| <a id="missing_source_scope"></a>[`missing_source_scope`](../reference/error-codes-catalog.md#missing_source_scope) | server | 1 | A remote tool call reached dispatch without a resolved source scope; the shared default source is refused. |
+| <a id="missing_source_value"></a>[`missing_source_value`](../reference/error-codes-catalog.md#missing_source_value) | caller | 1 | A source flag was given without a value. |
+| <a id="models_strict_violation"></a>[`models_strict_violation`](../reference/error-codes-catalog.md#models_strict_violation) | caller | 1 | A configured model is not allowed under models strict mode. |
+| <a id="no_brain"></a>[`no_brain`](../reference/error-codes-catalog.md#no_brain) | caller | 1 | No brain is configured on this machine. |
+| <a id="no_routing_eval"></a>[`no_routing_eval`](../reference/error-codes-catalog.md#no_routing_eval) | caller | 1 | The skill has no routing-eval rows to bootstrap a benchmark from. |
+| <a id="no_skill_md"></a>[`no_skill_md`](../reference/error-codes-catalog.md#no_skill_md) | caller | 1 | The skill directory has no SKILL.md. |
+| <a id="no_worker"></a>[`no_worker`](../reference/error-codes-catalog.md#no_worker) | caller | 1 | No worker is running for this queue, so a queued job would wait until something runs it. |
+| <a id="no_worker_surface"></a>[`no_worker_surface`](../reference/error-codes-catalog.md#no_worker_surface) | caller | 1 | No worker surface. |
+| <a id="not_a_git_repo"></a>[`not_a_git_repo`](../reference/error-codes-catalog.md#not_a_git_repo) | caller | 1 | The source path must contain committed Git content. |
+| <a id="not_found"></a>[`not_found`](../reference/error-codes-catalog.md#not_found) | caller | 1 | The requested resource does not exist or is not visible to this caller. |
+| <a id="overlapping_path"></a>[`overlapping_path`](../reference/error-codes-catalog.md#overlapping_path) | caller | 1 | Sources cannot claim overlapping canonical directories. |
+| <a id="owner_busy"></a>[`owner_busy`](../reference/error-codes-catalog.md#owner_busy) | retryable | 1 | A Rust brain's owner refused a call or a connection because a bound on its memory was reached; `reason` says which bound, and nothing ran. |
+| <a id="owner_ipc_peer_refused"></a>[`owner_ipc_peer_refused`](../reference/error-codes-catalog.md#owner_ipc_peer_refused) | caller | 1 | A Rust brain's owner socket connected two processes of different OS users, or the socket itself was not private to this user, so the connection was refused and nothing ran. |
+| <a id="owner_ipc_protocol"></a>[`owner_ipc_protocol`](../reference/error-codes-catalog.md#owner_ipc_protocol) | server | 1 | A frame on a Rust brain's owner socket broke the owner protocol, so the call or the connection it came on was refused; `reason` says which rule. |
+| <a id="page_identity_changed"></a>[`page_identity_changed`](../reference/error-codes-catalog.md#page_identity_changed) | caller | 1 | The page was deleted or replaced while the operation ran. |
+| <a id="page_not_found"></a>[`page_not_found`](../reference/error-codes-catalog.md#page_not_found) | caller | 1 | No page with that slug exists in the selected source. |
+| <a id="param_not_on_surface"></a>[`param_not_on_surface`](../reference/error-codes-catalog.md#param_not_on_surface) | caller | 1 | A remote caller passed a parameter that its tool surface leaves out of the tool's schema; nothing ran. |
+| <a id="parse_error"></a>[`parse_error`](../reference/error-codes-catalog.md#parse_error) | caller | 1 | The request body is not valid JSON. |
+| <a id="parser_regression"></a>[`parser_regression`](../reference/error-codes-catalog.md#parser_regression) | server | 1 | A file whose exact bytes imported before is now refused by gbrain's frontmatter reader. |
+| <a id="part_splits_code_point"></a>[`part_splits_code_point`](../reference/error-codes-catalog.md#part_splits_code_point) | caller | 1 | An upload part starts or ends inside a code point (half of a surrogate pair), so it was not stored. |
+| <a id="part_too_large"></a>[`part_too_large`](../reference/error-codes-catalog.md#part_too_large) | caller | 1 | An upload part's encoded frame is over the connection's part limit (part_max_frame_bytes), so it was not stored. |
+| <a id="pat_file_unreadable"></a>[`pat_file_unreadable`](../reference/error-codes-catalog.md#pat_file_unreadable) | caller | 1 | The --pat-file token file is missing, empty, holds more than one token, or is readable by other users, so it was not read. |
+| <a id="pattern_claims_pending"></a>[`pattern_claims_pending`](../reference/error-codes-catalog.md#pattern_claims_pending) | retryable | 1 | An existing pattern page is waiting on the rewrite that de-duplicates its claim sources, so no patterns child was submitted this run. |
+| <a id="payload_too_large"></a>[`payload_too_large`](../reference/error-codes-catalog.md#payload_too_large) | caller | 1 | The payload exceeds the configured size cap. |
+| <a id="pending_writes"></a>[`pending_writes`](../reference/error-codes-catalog.md#pending_writes) | retryable | 1 | A pending source write prevents verified completion. |
+| <a id="permission_denied"></a>[`permission_denied`](../reference/error-codes-catalog.md#permission_denied) | host_only | 1 | This caller is not authorized for the operation. |
+| <a id="plan_output_failed"></a>[`plan_output_failed`](../reference/error-codes-catalog.md#plan_output_failed) | server | 1 | Writing the plan output failed. |
+| <a id="plan_stale"></a>[`plan_stale`](../reference/error-codes-catalog.md#plan_stale) | caller | 1 | The saved plan has no valid repository identity. |
+| <a id="postgres_channel_binding_required"></a>[`postgres_channel_binding_required`](../reference/error-codes-catalog.md#postgres_channel_binding_required) | host_only | 1 | The Postgres server did not complete SCRAM-SHA-256-PLUS authentication, so gbrain did not connect. |
+| <a id="postgres_md5_auth_refused"></a>[`postgres_md5_auth_refused`](../reference/error-codes-catalog.md#postgres_md5_auth_refused) | host_only | 1 | The Postgres server requested legacy MD5 password authentication, so gbrain refused to send a password response. |
+| <a id="postgres_tls13_unsupported"></a>[`postgres_tls13_unsupported`](../reference/error-codes-catalog.md#postgres_tls13_unsupported) | host_only | 1 | The Postgres endpoint could not negotiate the required TLS 1.3 connection. |
+| <a id="postgres_tls_cert_untrusted"></a>[`postgres_tls_cert_untrusted`](../reference/error-codes-catalog.md#postgres_tls_cert_untrusted) | host_only | 1 | Postgres certificate verification failed, so gbrain did not connect. |
+| <a id="postgres_tls_required"></a>[`postgres_tls_required`](../reference/error-codes-catalog.md#postgres_tls_required) | host_only | 1 | TLS was required by default for a non-local Postgres host, and the server does not accept TLS connections, so gbrain did not connect. |
+| <a id="profile_incompatible"></a>[`profile_incompatible`](../reference/error-codes-catalog.md#profile_incompatible) | caller | 1 | The stored profile is incompatible with this operation. |
+| <a id="projection_pending"></a>[`projection_pending`](../reference/error-codes-catalog.md#projection_pending) | retryable | 1 | The current text projection is not ready. |
+| <a id="provenance_required"></a>[`provenance_required`](../reference/error-codes-catalog.md#provenance_required) | caller | 1 | provenance is required and must be non-empty. |
+| <a id="provider_response_unparseable"></a>[`provider_response_unparseable`](../reference/error-codes-catalog.md#provider_response_unparseable) | host_only | 1 | A model provider answered with a success status, but its response body could not be parsed as one JSON document; no response text is kept. |
+| <a id="publication_pending"></a>[`publication_pending`](../reference/error-codes-catalog.md#publication_pending) | retryable | 1 | The catalog adoption is accepted but not fully committed. |
+| <a id="queue_capacity"></a>[`queue_capacity`](../reference/error-codes-catalog.md#queue_capacity) | retryable | 1 | The bounded queue is full; existing requests keep their place. |
+| <a id="rate_limited"></a>[`rate_limited`](../reference/error-codes-catalog.md#rate_limited) | retryable | 1 | The request was rate-limited; retry after the stated delay. |
+| <a id="recovery_required"></a>[`recovery_required`](../reference/error-codes-catalog.md#recovery_required) | host_only | 1 | An earlier write left state that must be inspected and recovered before new writes. |
+| <a id="relay_canary_required"></a>[`relay_canary_required`](../reference/error-codes-catalog.md#relay_canary_required) | host_only | 1 | Relay v2 startup refused because no fresh passing canary receipt matched the active release digest and listener configuration. |
+| <a id="relay_driver_version_incompatible"></a>[`relay_driver_version_incompatible`](../reference/error-codes-catalog.md#relay_driver_version_incompatible) | unavailable | 1 | A Relay v2 worker driver reported an incompatible harness CLI version or protocol schema hash. |
+| <a id="relay_epoch_mismatch"></a>[`relay_epoch_mismatch`](../reference/error-codes-catalog.md#relay_epoch_mismatch) | retryable | 1 | A Relay v2 session control command targeted a stale lease epoch after a handoff or worker restart. |
+| <a id="relay_idempotency_conflict"></a>[`relay_idempotency_conflict`](../reference/error-codes-catalog.md#relay_idempotency_conflict) | caller | 1 | A different Relay v2 request or event payload was submitted under an existing idempotency key; nothing was admitted. |
+| <a id="relay_quota_exceeded"></a>[`relay_quota_exceeded`](../reference/error-codes-catalog.md#relay_quota_exceeded) | caller | 1 | A Relay v2 grant reached its active max_concurrent_sessions or max_lanes quota; nothing was admitted. |
+| <a id="relay_secret_blocked"></a>[`relay_secret_blocked`](../reference/error-codes-catalog.md#relay_secret_blocked) | caller | 1 | A Relay v2 payload, stream chunk, artifact, or handoff file matched a secret credential or forbidden host path; nothing was written. |
+| <a id="relay_session_awaiting_approval"></a>[`relay_session_awaiting_approval`](../reference/error-codes-catalog.md#relay_session_awaiting_approval) | consent | 1 | A Relay v2 session has a pending approval and cannot accept steering until the approval is resolved. |
+| <a id="relay_session_reconciling"></a>[`relay_session_reconciling`](../reference/error-codes-catalog.md#relay_session_reconciling) | retryable | 1 | The Relay v2 session is reconciling after a worker disconnect or lease expiry. |
+| <a id="relay_steer_now_unsupported"></a>[`relay_steer_now_unsupported`](../reference/error-codes-catalog.md#relay_steer_now_unsupported) | consent | 1 | The Relay v2 harness driver does not support proven mid-turn steer_now. |
+| <a id="relay_store_security_error"></a>[`relay_store_security_error`](../reference/error-codes-catalog.md#relay_store_security_error) | host_only | 1 | Relay v2 refused to open its standalone SQLite store because of loose file permissions, a symlink, a Relay v1 database alias, or an unsupported schema version. |
+| <a id="relay_target_cannot_enforce_approvals"></a>[`relay_target_cannot_enforce_approvals`](../reference/error-codes-catalog.md#relay_target_cannot_enforce_approvals) | consent | 1 | The requested Relay v2 target runs in advisory same-UID isolation and cannot enforce approvals. |
+| <a id="relay_target_missing_base_commit"></a>[`relay_target_missing_base_commit`](../reference/error-codes-catalog.md#relay_target_missing_base_commit) | host_only | 1 | The Relay v2 destination target cannot reach the source base commit on the configured git remote. |
+| <a id="relay_turn_already_ended"></a>[`relay_turn_already_ended`](../reference/error-codes-catalog.md#relay_turn_already_ended) | consent | 1 | The active Relay v2 turn already ended before strict steer_now could attach. |
+| <a id="rename_held"></a>[`rename_held`](../reference/error-codes-catalog.md#rename_held) | caller | 1 | A renamed file is held because the page it was renamed from changed after the rename was recorded. |
+| <a id="rename_identity_unreadable"></a>[`rename_identity_unreadable`](../reference/error-codes-catalog.md#rename_identity_unreadable) | caller | 1 | A renamed file is held because the database refused to compare its title or frontmatter id (SQLSTATE 22021/22P05), so sync could not tell whether it is the page it replaces. |
+| <a id="rename_reconcile_failed"></a>[`rename_reconcile_failed`](../reference/error-codes-catalog.md#rename_reconcile_failed) | caller | 1 | A renamed file imported, but removing the page of its old name failed unexpectedly, so that page was kept and may be a duplicate. |
+| <a id="request_already_submitted"></a>[`request_already_submitted`](../reference/error-codes-catalog.md#request_already_submitted) | caller | 1 | This optimizer publication request has already been submitted. |
+| <a id="request_too_large"></a>[`request_too_large`](../reference/error-codes-catalog.md#request_too_large) | caller | 1 | The request exceeds a configured capacity; narrow it. |
+| <a id="requirements_changed"></a>[`requirements_changed`](../reference/error-codes-catalog.md#requirements_changed) | caller | 1 | The runtime requirements exceed the owner-approved publication policy. |
+| <a id="requires_local_engine"></a>[`requires_local_engine`](../reference/error-codes-catalog.md#requires_local_engine) | host_only | 1 | This command needs the brain's local database, and this install is a thin client of a remote brain. |
+| <a id="reserved_frontmatter_key"></a>[`reserved_frontmatter_key`](../reference/error-codes-catalog.md#reserved_frontmatter_key) | caller | 1 | A remote page write tried to add or change a frontmatter key only a trusted derived writer sets (`retired_by`, `retired_at`, `retired_generation`); nothing was written. |
+| <a id="response_too_large"></a>[`response_too_large`](../reference/error-codes-catalog.md#response_too_large) | caller | 1 | Persistence response exceeds the local transport limit. |
+| <a id="resume_spec_mismatch"></a>[`resume_spec_mismatch`](../reference/error-codes-catalog.md#resume_spec_mismatch) | caller | 1 | Resume spec mismatch. |
+| <a id="revision_conflict"></a>[`revision_conflict`](../reference/error-codes-catalog.md#revision_conflict) | caller | 1 | The target changed since it was read; the expected revision no longer matches. |
+| <a id="revision_required"></a>[`revision_required`](../reference/error-codes-catalog.md#revision_required) | caller | 1 | The target already exists and the write named no revision: supply the expected revision read from the page (or the policy epoch) before replacing it. |
+| <a id="revision_unavailable"></a>[`revision_unavailable`](../reference/error-codes-catalog.md#revision_unavailable) | unavailable | 1 | The exact authorized revision is unavailable. |
+| <a id="rust_engine_addon_mismatch"></a>[`rust_engine_addon_mismatch`](../reference/error-codes-catalog.md#rust_engine_addon_mismatch) | unavailable | 1 | The Rust engine addon on this machine does not match what this gbrain release expects (checksum, engine_abi, engine_build or target), so it was not used and gbrain wrote nothing. |
+| <a id="rust_engine_addon_missing"></a>[`rust_engine_addon_missing`](../reference/error-codes-catalog.md#rust_engine_addon_missing) | unavailable | 1 | The Rust engine is selected (engine: rust), but no addon for this gbrain release is installed on this machine, or no addon is published for this platform, so gbrain opened nothing and wrote nothing. |
+| <a id="rust_snapshot_stopped"></a>[`rust_snapshot_stopped`](../reference/error-codes-catalog.md#rust_snapshot_stopped) | retryable | 1 | A Rust brain's snapshot did not run or did not finish, and nothing of it remains; `reason` says why. |
+| <a id="rust_store_locked"></a>[`rust_store_locked`](../reference/error-codes-catalog.md#rust_store_locked) | unavailable | 1 | The Rust store could not be opened directly because another opener already has it open, so nothing was opened or written. |
+| <a id="rust_store_unreadable"></a>[`rust_store_unreadable`](../reference/error-codes-catalog.md#rust_store_unreadable) | unavailable | 1 | The Rust engine could not read or write this brain's store directory (its format is one this gbrain does not read, its records failed their integrity check, or the disk failed), so the call did not complete and nothing past the last committed write changed. |
+| <a id="schedule_install_failed"></a>[`schedule_install_failed`](../reference/error-codes-catalog.md#schedule_install_failed) | host_only | 1 | gbrain maintain --schedule wrote its files, but the operating-system scheduler (launchctl, systemctl --user or crontab) refused the job. |
+| <a id="schedule_unsupported"></a>[`schedule_unsupported`](../reference/error-codes-catalog.md#schedule_unsupported) | caller | 1 | gbrain maintain --schedule installed nothing: on Windows and in containers it has no installer, and it schedules the host brain only. |
+| <a id="scope_denied"></a>[`scope_denied`](../reference/error-codes-catalog.md#scope_denied) | host_only | 1 | The connection lacks the scope this memory verb requires. |
+| <a id="scorecard_group_by_local_only"></a>[`scorecard_group_by_local_only`](../reference/error-codes-catalog.md#scorecard_group_by_local_only) | caller | 1 | An agent-facing caller asked takes_scorecard for group_by or min_n, which read the private forecast journal and run only from the trusted local CLI. |
+| <a id="search_cursor_requires_keyword"></a>[`search_cursor_requires_keyword`](../reference/error-codes-catalog.md#search_cursor_requires_keyword) | caller | 1 | A search cursor was sent without match: "keyword"; cursors continue keyword listings only (hybrid rows are a ranked top-K with no next page). |
+| <a id="search_mode_local_only"></a>[`search_mode_local_only`](../reference/error-codes-catalog.md#search_mode_local_only) | caller | 1 | An agent-facing caller set search's mode, which only the brain's operator chooses. |
+| <a id="search_offset_over_cap"></a>[`search_offset_over_cap`](../reference/error-codes-catalog.md#search_offset_over_cap) | caller | 1 | A search offset was over the 10,000 limit. |
+| <a id="seed_budget"></a>[`seed_budget`](../reference/error-codes-catalog.md#seed_budget) | retryable | 1 | The shadow seed reached its time budget (`--budget-minutes`, GBRAIN_SHADOW_SEED_BUDGET_MINUTES, default 30) and stopped at its last checkpoint; nothing copied is lost. |
+| <a id="seed_busy"></a>[`seed_busy`](../reference/error-codes-catalog.md#seed_busy) | retryable | 1 | Another shadow lifecycle command (seed, start or stop) holds this brain's lifecycle lock, so nothing was changed. |
+| <a id="seed_checkpoint_failed"></a>[`seed_checkpoint_failed`](../reference/error-codes-catalog.md#seed_checkpoint_failed) | server | 1 | The shadow seed could not write its progress, its generation marker or seed.json, or could not read the store receipt, so it stopped; the next run checks the progress file and the receipt before it moves on. |
+| <a id="seed_connection_lost"></a>[`seed_connection_lost`](../reference/error-codes-catalog.md#seed_connection_lost) | retryable | 1 | The shadow seed lost its brain database connection three times in a row and stopped at its last checkpoint. |
+| <a id="seed_count_unknown"></a>[`seed_count_unknown`](../reference/error-codes-catalog.md#seed_count_unknown) | unavailable | 1 | A count the shadow seed records in seed.json did not finish inside the piece cap, or did not return one valid number, so seed.json was not written; the counts already taken are kept. |
+| <a id="seed_disk_short"></a>[`seed_disk_short`](../reference/error-codes-catalog.md#seed_disk_short) | caller | 1 | The volume that holds the shadow store has too little free space for the estimated store, so the seed did not start (or, below the 1 GiB floor during the copy, stopped at its last checkpoint). |
+| <a id="seed_disk_unknown"></a>[`seed_disk_unknown`](../reference/error-codes-catalog.md#seed_disk_unknown) | unavailable | 1 | The shadow seed could not tell whether the disk is big enough (the free space or the size estimate could not be read), so it did not start; that is never treated as enough space. |
+| <a id="seed_import_failed"></a>[`seed_import_failed`](../reference/error-codes-catalog.md#seed_import_failed) | server | 1 | The Rust store refused an import call of the shadow seed, so the seed stopped with its cursor unmoved. |
+| <a id="seed_interrupted"></a>[`seed_interrupted`](../reference/error-codes-catalog.md#seed_interrupted) | retryable | 130 | The shadow seed was interrupted (Ctrl-C or SIGTERM) and stopped at its last checkpoint; an import call in flight was given 30 seconds to finish. |
+| <a id="seed_marks_unreadable"></a>[`seed_marks_unreadable`](../reference/error-codes-catalog.md#seed_marks_unreadable) | caller | 1 | Row-level security limits what the shadow seed's brain database login reads of owner_only_marks, so the seed stopped and did not write seed.json; a store seeded so would read rows the brain hides. |
+| <a id="seed_partial"></a>[`seed_partial`](../reference/error-codes-catalog.md#seed_partial) | caller | 1 | The shadow store holds a seed that did not finish, so shadow mode was not started on it. |
+| <a id="seed_piece_timeout"></a>[`seed_piece_timeout`](../reference/error-codes-catalog.md#seed_piece_timeout) | unavailable | 1 | A shadow seed read did not finish inside the 60-second piece cap even after the piece shrank, so the seed stopped at its last checkpoint. |
+| <a id="seed_progress_corrupt"></a>[`seed_progress_corrupt`](../reference/error-codes-catalog.md#seed_progress_corrupt) | caller | 1 | The shadow seed's progress file (seed-progress.json) could not be used, so the partial seed was not resumed; a damaged file is kept as evidence under a .corrupt- name. |
+| <a id="seed_progress_mismatch"></a>[`seed_progress_mismatch`](../reference/error-codes-catalog.md#seed_progress_mismatch) | caller | 1 | The partial shadow seed does not match this brain, store or gbrain build, so it was not resumed and nothing was changed. |
+| <a id="seed_progress_orphan"></a>[`seed_progress_orphan`](../reference/error-codes-catalog.md#seed_progress_orphan) | caller | 1 | The shadow seed found a progress file without its Rust store, or a partial-seed marker without its progress file, so it could not resume; nothing was changed. |
+| <a id="seed_refused"></a>[`seed_refused`](../reference/error-codes-catalog.md#seed_refused) | caller | 1 | The shadow seed command refused before it copied anything (shadow mode is running, the brain is already seeded, the brain or the Rust engine could not be opened, or a reseed or restart could not move the old store), so nothing was changed. |
+| <a id="serve_port_in_use"></a>[`serve_port_in_use`](../reference/error-codes-catalog.md#serve_port_in_use) | unavailable | 1 | gbrain serve --http could not listen: another process already holds that host and port. |
+| <a id="serve_status_only"></a>[`serve_status_only`](../reference/error-codes-catalog.md#serve_status_only) | unavailable | 1 | gbrain serve is in status-only mode: its brain is locked by another server, missing, damaged, or its config is unreadable. |
+| <a id="setup_history_choice_required"></a>[`setup_history_choice_required`](../reference/error-codes-catalog.md#setup_history_choice_required) | caller | 1 | gbrain setup --serves several would turn a brain that serves one person shared while it holds pages no rule restricts, and nobody chose what happens to them, so setup wrote nothing. |
+| <a id="setup_serves_several"></a>[`setup_serves_several`](../reference/error-codes-catalog.md#setup_serves_several) | caller | 1 | gbrain setup for one person was run on a brain that serves several people, and neither this harness's entry (--stdio-member) nor config mcp.stdio_member binds its stdio connection, so setup wrote nothing. |
+| <a id="setup_serves_unreadable"></a>[`setup_serves_unreadable`](../reference/error-codes-catalog.md#setup_serves_unreadable) | caller | 1 | gbrain setup could not read whether the existing brain serves several people, so it wrote nothing. |
+| <a id="shadow_drill_failed"></a>[`shadow_drill_failed`](../reference/error-codes-catalog.md#shadow_drill_failed) | retryable | 1 | `gbrain engine shadow drill` did not run, or its restore drill of the shadow store did not pass; `reason` says why, and a drill that copied leaves its record, with the counts, under `<shadow dir>/drills/`. |
+| <a id="shared_skills_unavailable"></a>[`shared_skills_unavailable`](../reference/error-codes-catalog.md#shared_skills_unavailable) | unavailable | 1 | The shared-skills operation was refused. |
+| <a id="shared_skills_unsupported"></a>[`shared_skills_unsupported`](../reference/error-codes-catalog.md#shared_skills_unsupported) | unavailable | 1 | The server does not expose the shared-skills protocol. |
+| <a id="skill_asset_not_found"></a>[`skill_asset_not_found`](../reference/error-codes-catalog.md#skill_asset_not_found) | caller | 1 | The requested file is not in the approved revision manifest. |
+| <a id="skill_bundle_required"></a>[`skill_bundle_required`](../reference/error-codes-catalog.md#skill_bundle_required) | caller | 1 | Import cannot publish skill paths. |
+| <a id="skill_candidate_invalid"></a>[`skill_candidate_invalid`](../reference/error-codes-catalog.md#skill_candidate_invalid) | caller | 1 | The optimized candidate changed protected frontmatter or has an empty/invalid body. |
+| <a id="skill_not_found"></a>[`skill_not_found`](../reference/error-codes-catalog.md#skill_not_found) | caller | 1 | No authorized published skill matches this key. |
+| <a id="skill_retention_capacity"></a>[`skill_retention_capacity`](../reference/error-codes-catalog.md#skill_retention_capacity) | caller | 1 | Retained skill revisions exceed this source storage budget. |
+| <a id="slug_conflict"></a>[`slug_conflict`](../reference/error-codes-catalog.md#slug_conflict) | caller | 1 | Document admission refused to overwrite an existing unrelated page at the target slug, so nothing was written. |
+| <a id="slug_root_mode_mismatch"></a>[`slug_root_mode_mismatch`](../reference/error-codes-catalog.md#slug_root_mode_mismatch) | caller | 1 | A managed sync of a subdirectory source ran under one slug-root mode while the source pins the other (sources.config.slug_root_mode), so its checkpoint did not advance. |
+| <a id="source_binding_required"></a>[`source_binding_required`](../reference/error-codes-catalog.md#source_binding_required) | caller | 1 | A write needs an explicit source binding on this MCP server (--source-guard). |
+| <a id="source_changed"></a>[`source_changed`](../reference/error-codes-catalog.md#source_changed) | caller | 1 | The source changed during the operation; nothing was committed. |
+| <a id="source_id_taken"></a>[`source_id_taken`](../reference/error-codes-catalog.md#source_id_taken) | caller | 1 | This source already exists and does not match this exact admitted request. |
+| <a id="source_mismatch"></a>[`source_mismatch`](../reference/error-codes-catalog.md#source_mismatch) | caller | 1 | The request names a different source than the one this serve is bound to; it is refused, never rerouted. |
+| <a id="source_not_ready"></a>[`source_not_ready`](../reference/error-codes-catalog.md#source_not_ready) | caller | 1 | A committed source and approved schema are required. |
+| <a id="source_pages_remain"></a>[`source_pages_remain`](../reference/error-codes-catalog.md#source_pages_remain) | host_only | 1 | A source delete did not cascade to the source's pages, so it was rolled back and the source and its pages are unchanged. |
+| <a id="source_profile_no_backfill"></a>[`source_profile_no_backfill`](../reference/error-codes-catalog.md#source_profile_no_backfill) | unavailable | 1 | This source profile disables automatic embedding backfill. |
+| <a id="source_referenced"></a>[`source_referenced`](../reference/error-codes-catalog.md#source_referenced) | caller | 1 | OAuth clients still reference this source. |
+| <a id="source_retire_superseded"></a>[`source_retire_superseded`](../reference/error-codes-catalog.md#source_retire_superseded) | caller | 1 | A retried source remove or purge was superseded: its source has since been removed, replaced or changed by another lifecycle operation; nothing was changed. |
+| <a id="source_root_conflict"></a>[`source_root_conflict`](../reference/error-codes-catalog.md#source_root_conflict) | caller | 1 | Multiple active sources alias this canonical skill root; resolve ownership before publishing. |
+| <a id="source_root_unreadable"></a>[`source_root_unreadable`](../reference/error-codes-catalog.md#source_root_unreadable) | host_only | 1 | The source's registered root on its owner host cannot be read as a directory (gone, unmounted, not a directory, no permission or a symlink loop), so `gbrain sources canonical` planned and wrote nothing. |
+| <a id="source_writeback_required"></a>[`source_writeback_required`](../reference/error-codes-catalog.md#source_writeback_required) | host_only | 1 | Canonical preparation requires a source-content correction; this profile never writes repository files. |
+| <a id="split_bad_ratio"></a>[`split_bad_ratio`](../reference/error-codes-catalog.md#split_bad_ratio) | caller | 1 | Split bad ratio. |
+| <a id="split_unparseable"></a>[`split_unparseable`](../reference/error-codes-catalog.md#split_unparseable) | caller | 1 | Split unparseable. |
+| <a id="storage_error"></a>[`storage_error`](../reference/error-codes-catalog.md#storage_error) | server | 1 | Reading or writing durable storage failed. |
+| <a id="svg_active_content"></a>[`svg_active_content`](../reference/error-codes-catalog.md#svg_active_content) | caller | 1 | The SVG guard refused an SVG containing active or unsafe constructs (DOCTYPE/ENTITY declarations, scripts, event handlers, animations, external references, or disallowed elements), so nothing was written. |
+| <a id="sync_admission_restricted"></a>[`sync_admission_restricted`](../reference/error-codes-catalog.md#sync_admission_restricted) | host_only | 1 | `sync.admission` is not `normal`, so managed sync admits less than it classifies: `imports_only` admits no deletes and no keep_db writes (they wait as `paused_deletes` and `paused_keep_db`), and `classify_only` writes and stamps nothing. |
+| <a id="sync_cursor_replaced"></a>[`sync_cursor_replaced`](../reference/error-codes-catalog.md#sync_cursor_replaced) | caller | 1 | Another sync run of the source replaced the managed-sync cursor before this checkpoint published, so the checkpoint had nothing left to publish. |
+| <a id="sync_deadline_stalled"></a>[`sync_deadline_stalled`](../reference/error-codes-catalog.md#sync_deadline_stalled) | server | 1 | A gbrain sync reached its progress-aware deadline having committed nothing (no page written, deleted or renamed, no cursor advanced), so it stopped as a stall instead of extending. |
+| <a id="sync_not_applicable"></a>[`sync_not_applicable`](../reference/error-codes-catalog.md#sync_not_applicable) | caller | 1 | Sync does not apply to this source or path: it is not a registered Git checkout. |
+| <a id="sync_parser_regression"></a>[`sync_parser_regression`](../reference/error-codes-catalog.md#sync_parser_regression) | server | 1 | Sync stopped because gbrain would hold a file whose exact bytes imported before; this is a gbrain bug. |
+| <a id="sync_pass_superseded"></a>[`sync_pass_superseded`](../reference/error-codes-catalog.md#sync_pass_superseded) | caller | 1 | A sync pass's checkpoint did not publish because the pass that admitted it no longer holds the source (it ended, or another pass started); the next pass stamps its own checkpoint. |
+| <a id="tail_changed"></a>[`tail_changed`](../reference/error-codes-catalog.md#tail_changed) | caller | 1 | The end of the page no longer has the sha256 the append expected, so nothing was appended. |
+| <a id="take_row_collision"></a>[`take_row_collision`](../reference/error-codes-catalog.md#take_row_collision) | caller | 1 | A takes fence row number is already used by a different take that is not in this page's canonical fence. |
+| <a id="target_escape"></a>[`target_escape`](../reference/error-codes-catalog.md#target_escape) | caller | 1 | The skill target must remain within its selected root. |
+| <a id="telemetry_forget_failed"></a>[`telemetry_forget_failed`](../reference/error-codes-catalog.md#telemetry_forget_failed) | unavailable | 1 | gbrain telemetry forget could not get the telemetry server to confirm it deleted this install's record and unlinked its stored events, so the local install id was kept. |
+| <a id="telemetry_pulse_unavailable"></a>[`telemetry_pulse_unavailable`](../reference/error-codes-catalog.md#telemetry_pulse_unavailable) | unavailable | 1 | The public telemetry pulse is stale or could not be read (a 503, an error or no connection), so it says nothing about the current release. |
+| <a id="timeout"></a>[`timeout`](../reference/error-codes-catalog.md#timeout) | retryable | 124 | The operation did not finish within its time bound. |
+| <a id="topology_change_required"></a>[`topology_change_required`](../reference/error-codes-catalog.md#topology_change_required) | host_only | 1 | Adding this source would replace or overlap another owner root. |
+| <a id="transcript_source_mismatch"></a>[`transcript_source_mismatch`](../reference/error-codes-catalog.md#transcript_source_mismatch) | caller | 1 | An explicit atom retry was refused before it started: its transcript does not resolve to the retry's source (a captured session of another source, a session with no known source, or a transcript outside the session corpus on a source other than default). |
+| <a id="triage_unreliable_backoff"></a>[`triage_unreliable_backoff`](../reference/error-codes-catalog.md#triage_unreliable_backoff) | retryable | 1 | Dream triage did not re-judge a transcript because its last judge verdict was truncated, refused or unparseable and its backoff has not ended. |
+| <a id="trust_raise_refused"></a>[`trust_raise_refused`](../reference/error-codes-catalog.md#trust_raise_refused) | consent | 3 | A write tried to raise the trust tier of a fact, take, page or timeline entry without the owner's confirmation, so nothing was changed. |
+| <a id="trusted_local_only"></a>[`trusted_local_only`](../reference/error-codes-catalog.md#trusted_local_only) | host_only | 1 | The operation runs only from the trusted local CLI on the brain host; no MCP connection can call it. |
+| <a id="unavailable"></a>[`unavailable`](../reference/error-codes-catalog.md#unavailable) | unavailable | 1 | A required dependency or capability cannot serve this request. |
+| <a id="unexpected_file_bytes"></a>[`unexpected_file_bytes`](../reference/error-codes-catalog.md#unexpected_file_bytes) | server | 1 | A canonical file a write was publishing (or its file mode) matches neither its recorded prior nor its published bytes, so recovery left it untouched and its worktree stays blocked. |
+| <a id="unexpected_staging_bytes"></a>[`unexpected_staging_bytes`](../reference/error-codes-catalog.md#unexpected_staging_bytes) | server | 1 | Recovery staging has unexpected bytes or identity; the root and its recovery capacity remain reserved. |
+| <a id="unknown"></a>[`unknown`](../reference/error-codes-catalog.md#unknown) | server | 1 | An unclassified failure (legacy StructuredError fallback code). |
+| <a id="unknown_command"></a>[`unknown_command`](../reference/error-codes-catalog.md#unknown_command) | caller | 2 | The CLI has no command by that name. |
+| <a id="unknown_flag"></a>[`unknown_flag`](../reference/error-codes-catalog.md#unknown_flag) | caller | 2 | The command does not accept one of the flags passed. |
+| <a id="unknown_method"></a>[`unknown_method`](../reference/error-codes-catalog.md#unknown_method) | caller | 1 | The JSON-RPC method is not supported. |
+| <a id="unknown_source"></a>[`unknown_source`](../reference/error-codes-catalog.md#unknown_source) | caller | 1 | The named source is not registered or is archived. |
+| <a id="unknown_tool"></a>[`unknown_tool`](../reference/error-codes-catalog.md#unknown_tool) | caller | 1 | The named tool does not exist or is not callable on this connection. |
+| <a id="unknown_transport"></a>[`unknown_transport`](../reference/error-codes-catalog.md#unknown_transport) | unavailable | 1 | The caller's transport could not be identified. |
+| <a id="unmanaged_path"></a>[`unmanaged_path`](../reference/error-codes-catalog.md#unmanaged_path) | caller | 1 | Reclone only replaces a checkout created and managed by GBrain. |
+| <a id="unsupported_export_data"></a>[`unsupported_export_data`](../reference/error-codes-catalog.md#unsupported_export_data) | unavailable | 1 | The source contains data this export path cannot carry. |
+| <a id="unsupported_mutation_protocol"></a>[`unsupported_mutation_protocol`](../reference/error-codes-catalog.md#unsupported_mutation_protocol) | unavailable | 1 | Prepared mutation does not match its accepted target. |
+| <a id="upload_expired"></a>[`upload_expired`](../reference/error-codes-catalog.md#upload_expired) | caller | 1 | The upload session passed its idle or hard deadline before it was committed, so its parts were discarded and nothing was written. |
+| <a id="upload_not_found"></a>[`upload_not_found`](../reference/error-codes-catalog.md#upload_not_found) | caller | 1 | No open upload session matches this upload_id for this connection. |
+| <a id="upload_protected_content"></a>[`upload_protected_content`](../reference/error-codes-catalog.md#upload_protected_content) | caller | 1 | A remote replace upload over 24 MiB was refused because the page holds content it cannot carry over: a takes fence or facts rows remote reads hide, or timeline rows. |
+| <a id="usage_contract_mismatch"></a>[`usage_contract_mismatch`](../reference/error-codes-catalog.md#usage_contract_mismatch) | caller | 1 | The usage command or event payload used an unsupported contract version, subcommand, flag, or field value. |
+| <a id="usage_ledger_timeout"></a>[`usage_ledger_timeout`](../reference/error-codes-catalog.md#usage_ledger_timeout) | unavailable | 1 | The local usage ledger sidecar timed out waiting for a SQLite lock. |
+| <a id="usage_ledger_unavailable"></a>[`usage_ledger_unavailable`](../reference/error-codes-catalog.md#usage_ledger_unavailable) | unavailable | 1 | The local usage ledger sidecar (~/.gbrain/usage.sqlite) could not be opened or read, or the requested route is restricted to loopback. |
+| <a id="usage_schema_too_new"></a>[`usage_schema_too_new`](../reference/error-codes-catalog.md#usage_schema_too_new) | unavailable | 1 | The local usage.sqlite database has a schema version newer than this gbrain binary supports. |
+| <a id="verification_failed"></a>[`verification_failed`](../reference/error-codes-catalog.md#verification_failed) | server | 1 | Source content or relationships changed during verification. |
+| <a id="withdrawal_capacity"></a>[`withdrawal_capacity`](../reference/error-codes-catalog.md#withdrawal_capacity) | caller | 1 | Withdrawal capacity. |
+| <a id="withdrawal_mirror_failed"></a>[`withdrawal_mirror_failed`](../reference/error-codes-catalog.md#withdrawal_mirror_failed) | unavailable | 1 | A page's Git or embedding work is withheld because its withdrawal mirror failed before rewriting the page's file; the file may still hold the withdrawn text. |
+| <a id="withdrawal_mirror_pending"></a>[`withdrawal_mirror_pending`](../reference/error-codes-catalog.md#withdrawal_mirror_pending) | retryable | 1 | A page's Git or embedding work is waiting because its withdrawal mirror is queued or running again (for example after retry-effects). |
+| <a id="withdrawal_provenance"></a>[`withdrawal_provenance`](../reference/error-codes-catalog.md#withdrawal_provenance) | server | 1 | The withdrawal target manifest is invalid. |
+| <a id="write_claim_lost"></a>[`write_claim_lost`](../reference/error-codes-catalog.md#write_claim_lost) | retryable | 1 | Execution claim changed before publication. |
+| <a id="write_gate_rejected"></a>[`write_gate_rejected`](../reference/error-codes-catalog.md#write_gate_rejected) | caller | 1 | The write gate refused external instruction-like content because the operator set `write_gate.external_mode` to `reject`. |
+| <a id="write_held"></a>[`write_held`](../reference/error-codes-catalog.md#write_held) | consent | 3 | The write gate held this content for the owner's review instead of saving it as memory. |
+| <a id="write_pending"></a>[`write_pending`](../reference/error-codes-catalog.md#write_pending) | retryable | 10 | The write was accepted and is still pending; it may commit later. |
+| <a id="writer_admin_intent_required"></a>[`writer_admin_intent_required`](../reference/error-codes-catalog.md#writer_admin_intent_required) | host_only | 1 | Topology changes require an action-specific --admin-intent and the --expected-state from a reviewed writer status. |
+| <a id="writer_admin_locked"></a>[`writer_admin_locked`](../reference/error-codes-catalog.md#writer_admin_locked) | host_only | 1 | Writer administration is locked; deactivation was not applied. |
+| <a id="writer_admin_state_changed"></a>[`writer_admin_state_changed`](../reference/error-codes-catalog.md#writer_admin_state_changed) | caller | 1 | Writer topology changed since inspection; the administrative request was not applied. |
+| <a id="writer_busy"></a>[`writer_busy`](../reference/error-codes-catalog.md#writer_busy) | retryable | 1 | The canonical worktree is busy with another write. |
+| <a id="writer_coordinator_required"></a>[`writer_coordinator_required`](../reference/error-codes-catalog.md#writer_coordinator_required) | host_only | 1 | The operation needs managed persistence (a writer coordinator) on the brain host. |
+| <a id="writer_identity_invalid"></a>[`writer_identity_invalid`](../reference/error-codes-catalog.md#writer_identity_invalid) | host_only | 1 | The local writer identity is invalid. |
+| <a id="writer_identity_publish_failed"></a>[`writer_identity_publish_failed`](../reference/error-codes-catalog.md#writer_identity_publish_failed) | host_only | 1 | The replacement writer is durable but its credential file could not be published. |
+| <a id="writer_lock_unavailable"></a>[`writer_lock_unavailable`](../reference/error-codes-catalog.md#writer_lock_unavailable) | retryable | 1 | A writer lock could not be taken: another process holds it (busy), or this process cannot open the lock file at all. |
+| <a id="writer_manifest_mismatch"></a>[`writer_manifest_mismatch`](../reference/error-codes-catalog.md#writer_manifest_mismatch) | caller | 1 | Successor checkout differs from the recorded canonical manifest. |
+| <a id="writer_manifest_unsafe"></a>[`writer_manifest_unsafe`](../reference/error-codes-catalog.md#writer_manifest_unsafe) | caller | 1 | The canonical worktree manifest cannot be recorded safely: the checkout holds a symlink Git does not track as one (any symlink outside a Git checkout), a symlinked folder or a Git submodule, a Git-scoped comparison ran on a directory Git cannot list, or Git cannot read a directory that holds .git. |
+| <a id="writer_not_initialized"></a>[`writer_not_initialized`](../reference/error-codes-catalog.md#writer_not_initialized) | host_only | 1 | Persistence identity is missing. |
+| <a id="writer_not_quiesced"></a>[`writer_not_quiesced`](../reference/error-codes-catalog.md#writer_not_quiesced) | host_only | 1 | Older writers or maintenance jobs are still running. |
+| <a id="writer_pool_capacity"></a>[`writer_pool_capacity`](../reference/error-codes-catalog.md#writer_pool_capacity) | retryable | 1 | Mirror recovery is waiting for publication capacity. |
+| <a id="writer_registration_required"></a>[`writer_registration_required`](../reference/error-codes-catalog.md#writer_registration_required) | host_only | 1 | Writer registration required. |
+| <a id="writer_regrant_required"></a>[`writer_regrant_required`](../reference/error-codes-catalog.md#writer_regrant_required) | host_only | 1 | This lane already has a different grant. |
+| <a id="writer_transfer_conflict"></a>[`writer_transfer_conflict`](../reference/error-codes-catalog.md#writer_transfer_conflict) | caller | 1 | Writer transfer conflict. |
+| <a id="writer_transfer_required"></a>[`writer_transfer_required`](../reference/error-codes-catalog.md#writer_transfer_required) | caller | 1 | Writer transfer required. |
+| <a id="writer_upgrade_required"></a>[`writer_upgrade_required`](../reference/error-codes-catalog.md#writer_upgrade_required) | host_only | 1 | Apply the canonical writer guard, outbox, and source lifecycle migrations before activation. |
+
+## Additional catalog anchors
+
+All 649 remaining codes whose primary guide lives elsewhere also resolve here and link to their full entry in the [Error codes catalog](../reference/error-codes-catalog.md):
+
+<a id="absent_from_worktree"></a>[`absent_from_worktree`](../reference/error-codes-catalog.md#absent_from_worktree) · <a id="access_command_failed"></a>[`access_command_failed`](../reference/error-codes-catalog.md#access_command_failed) · <a id="access_denied_test_user"></a>[`access_denied_test_user`](../reference/error-codes-catalog.md#access_denied_test_user) · <a id="access_env_missing"></a>[`access_env_missing`](../reference/error-codes-catalog.md#access_env_missing) · <a id="access_identity_unavailable"></a>[`access_identity_unavailable`](../reference/error-codes-catalog.md#access_identity_unavailable) · <a id="access_member_disabled"></a>[`access_member_disabled`](../reference/error-codes-catalog.md#access_member_disabled) · <a id="access_member_id_retired"></a>[`access_member_id_retired`](../reference/error-codes-catalog.md#access_member_id_retired) · <a id="access_member_invalid"></a>[`access_member_invalid`](../reference/error-codes-catalog.md#access_member_invalid)
+<a id="access_policy_invalid"></a>[`access_policy_invalid`](../reference/error-codes-catalog.md#access_policy_invalid) · <a id="access_policy_pending"></a>[`access_policy_pending`](../reference/error-codes-catalog.md#access_policy_pending) · <a id="access_rule_invalid"></a>[`access_rule_invalid`](../reference/error-codes-catalog.md#access_rule_invalid) · <a id="account_number_key"></a>[`account_number_key`](../reference/error-codes-catalog.md#account_number_key) · <a id="act_not_mintable"></a>[`act_not_mintable`](../reference/error-codes-catalog.md#act_not_mintable) · <a id="action_invalid"></a>[`action_invalid`](../reference/error-codes-catalog.md#action_invalid) · <a id="action_not_found"></a>[`action_not_found`](../reference/error-codes-catalog.md#action_not_found) · <a id="action_transition_invalid"></a>[`action_transition_invalid`](../reference/error-codes-catalog.md#action_transition_invalid)
+<a id="actor_not_attested"></a>[`actor_not_attested`](../reference/error-codes-catalog.md#actor_not_attested) · <a id="actor_unlinked"></a>[`actor_unlinked`](../reference/error-codes-catalog.md#actor_unlinked) · <a id="admin_policy_enforced"></a>[`admin_policy_enforced`](../reference/error-codes-catalog.md#admin_policy_enforced) · <a id="ambient_capture_off"></a>[`ambient_capture_off`](../reference/error-codes-catalog.md#ambient_capture_off) · <a id="ambiguous_ref"></a>[`ambiguous_ref`](../reference/error-codes-catalog.md#ambiguous_ref) · <a id="ambiguous_slug"></a>[`ambiguous_slug`](../reference/error-codes-catalog.md#ambiguous_slug) · <a id="answer_not_yours"></a>[`answer_not_yours`](../reference/error-codes-catalog.md#answer_not_yours) · <a id="answer_pending"></a>[`answer_pending`](../reference/error-codes-catalog.md#answer_pending)
+<a id="answer_unavailable"></a>[`answer_unavailable`](../reference/error-codes-catalog.md#answer_unavailable) · <a id="api_not_enabled"></a>[`api_not_enabled`](../reference/error-codes-catalog.md#api_not_enabled) · <a id="apple_contacts_backup_failed"></a>[`apple_contacts_backup_failed`](../reference/error-codes-catalog.md#apple_contacts_backup_failed) · <a id="apple_contacts_bad_request"></a>[`apple_contacts_bad_request`](../reference/error-codes-catalog.md#apple_contacts_bad_request) · <a id="apple_contacts_config"></a>[`apple_contacts_config`](../reference/error-codes-catalog.md#apple_contacts_config) · <a id="apple_contacts_delete_floor"></a>[`apple_contacts_delete_floor`](../reference/error-codes-catalog.md#apple_contacts_delete_floor) · <a id="apple_contacts_destructive_off"></a>[`apple_contacts_destructive_off`](../reference/error-codes-catalog.md#apple_contacts_destructive_off) · <a id="apple_contacts_disabled"></a>[`apple_contacts_disabled`](../reference/error-codes-catalog.md#apple_contacts_disabled)
+<a id="apple_contacts_helper_error"></a>[`apple_contacts_helper_error`](../reference/error-codes-catalog.md#apple_contacts_helper_error) · <a id="apple_contacts_not_allowed"></a>[`apple_contacts_not_allowed`](../reference/error-codes-catalog.md#apple_contacts_not_allowed) · <a id="apple_contacts_owner_key_file"></a>[`apple_contacts_owner_key_file`](../reference/error-codes-catalog.md#apple_contacts_owner_key_file) · <a id="apple_contacts_token_file"></a>[`apple_contacts_token_file`](../reference/error-codes-catalog.md#apple_contacts_token_file) · <a id="apple_contacts_unauthorized"></a>[`apple_contacts_unauthorized`](../reference/error-codes-catalog.md#apple_contacts_unauthorized) · <a id="apple_contacts_unreachable"></a>[`apple_contacts_unreachable`](../reference/error-codes-catalog.md#apple_contacts_unreachable) · <a id="apple_contacts_write_off"></a>[`apple_contacts_write_off`](../reference/error-codes-catalog.md#apple_contacts_write_off) · <a id="apple_contacts_write_token_file"></a>[`apple_contacts_write_token_file`](../reference/error-codes-catalog.md#apple_contacts_write_token_file)
+<a id="apple_full_disk_access_pending"></a>[`apple_full_disk_access_pending`](../reference/error-codes-catalog.md#apple_full_disk_access_pending) · <a id="apple_helper_not_running"></a>[`apple_helper_not_running`](../reference/error-codes-catalog.md#apple_helper_not_running) · <a id="apple_helper_unauthorized"></a>[`apple_helper_unauthorized`](../reference/error-codes-catalog.md#apple_helper_unauthorized) · <a id="apple_schema_mismatch"></a>[`apple_schema_mismatch`](../reference/error-codes-catalog.md#apple_schema_mismatch) · <a id="archive_audience_changed"></a>[`archive_audience_changed`](../reference/error-codes-catalog.md#archive_audience_changed) · <a id="archive_audience_unproven"></a>[`archive_audience_unproven`](../reference/error-codes-catalog.md#archive_audience_unproven) · <a id="archive_gateway_auth"></a>[`archive_gateway_auth`](../reference/error-codes-catalog.md#archive_gateway_auth) · <a id="archive_gateway_failed"></a>[`archive_gateway_failed`](../reference/error-codes-catalog.md#archive_gateway_failed)
+<a id="archive_gateway_unreachable"></a>[`archive_gateway_unreachable`](../reference/error-codes-catalog.md#archive_gateway_unreachable) · <a id="archive_owner_unset"></a>[`archive_owner_unset`](../reference/error-codes-catalog.md#archive_owner_unset) · <a id="archive_redaction_failed"></a>[`archive_redaction_failed`](../reference/error-codes-catalog.md#archive_redaction_failed) · <a id="archive_run_busy"></a>[`archive_run_busy`](../reference/error-codes-catalog.md#archive_run_busy) · <a id="at_risk_digest_stale"></a>[`at_risk_digest_stale`](../reference/error-codes-catalog.md#at_risk_digest_stale) · <a id="at_risk_digest_unverifiable"></a>[`at_risk_digest_unverifiable`](../reference/error-codes-catalog.md#at_risk_digest_unverifiable) · <a id="at_risk_read_failed"></a>[`at_risk_read_failed`](../reference/error-codes-catalog.md#at_risk_read_failed) · <a id="backup_dump_failed"></a>[`backup_dump_failed`](../reference/error-codes-catalog.md#backup_dump_failed)
+<a id="backup_too_large"></a>[`backup_too_large`](../reference/error-codes-catalog.md#backup_too_large) · <a id="belief_coverage_required"></a>[`belief_coverage_required`](../reference/error-codes-catalog.md#belief_coverage_required) · <a id="belief_stale_preparation"></a>[`belief_stale_preparation`](../reference/error-codes-catalog.md#belief_stale_preparation) · <a id="bootstrap_cleanup_pending"></a>[`bootstrap_cleanup_pending`](../reference/error-codes-catalog.md#bootstrap_cleanup_pending) · <a id="broker_args_refused"></a>[`broker_args_refused`](../reference/error-codes-catalog.md#broker_args_refused) · <a id="broker_precondition_unmet"></a>[`broker_precondition_unmet`](../reference/error-codes-catalog.md#broker_precondition_unmet) · <a id="budget_below_recent_runtime"></a>[`budget_below_recent_runtime`](../reference/error-codes-catalog.md#budget_below_recent_runtime) · <a id="cache_quota_exceeded"></a>[`cache_quota_exceeded`](../reference/error-codes-catalog.md#cache_quota_exceeded)
+<a id="calendar_unreadable"></a>[`calendar_unreadable`](../reference/error-codes-catalog.md#calendar_unreadable) · <a id="capacity_paused"></a>[`capacity_paused`](../reference/error-codes-catalog.md#capacity_paused) · <a id="catalog_capacity_exceeded"></a>[`catalog_capacity_exceeded`](../reference/error-codes-catalog.md#catalog_capacity_exceeded) · <a id="change_reason_rejected"></a>[`change_reason_rejected`](../reference/error-codes-catalog.md#change_reason_rejected) · <a id="checkout_not_a_source"></a>[`checkout_not_a_source`](../reference/error-codes-catalog.md#checkout_not_a_source) · <a id="chronicle_skipped"></a>[`chronicle_skipped`](../reference/error-codes-catalog.md#chronicle_skipped) · <a id="chunkless_pages_healable"></a>[`chunkless_pages_healable`](../reference/error-codes-catalog.md#chunkless_pages_healable) · <a id="claim_already_used"></a>[`claim_already_used`](../reference/error-codes-catalog.md#claim_already_used)
+<a id="class_apply_busy"></a>[`class_apply_busy`](../reference/error-codes-catalog.md#class_apply_busy) · <a id="class_capacity_exceeded"></a>[`class_capacity_exceeded`](../reference/error-codes-catalog.md#class_capacity_exceeded) · <a id="class_manifest_stale"></a>[`class_manifest_stale`](../reference/error-codes-catalog.md#class_manifest_stale) · <a id="client_json_unreadable"></a>[`client_json_unreadable`](../reference/error-codes-catalog.md#client_json_unreadable) · <a id="client_json_wrong_type"></a>[`client_json_wrong_type`](../reference/error-codes-catalog.md#client_json_wrong_type) · <a id="client_not_agent"></a>[`client_not_agent`](../reference/error-codes-catalog.md#client_not_agent) · <a id="client_record_mismatch"></a>[`client_record_mismatch`](../reference/error-codes-catalog.md#client_record_mismatch) · <a id="client_shape_invalid"></a>[`client_shape_invalid`](../reference/error-codes-catalog.md#client_shape_invalid)
+<a id="client_swap_refused"></a>[`client_swap_refused`](../reference/error-codes-catalog.md#client_swap_refused) · <a id="client_user_mismatch"></a>[`client_user_mismatch`](../reference/error-codes-catalog.md#client_user_mismatch) · <a id="clock_mismatch"></a>[`clock_mismatch`](../reference/error-codes-catalog.md#clock_mismatch) · <a id="code_reused"></a>[`code_reused`](../reference/error-codes-catalog.md#code_reused) · <a id="colon_slug_windows_write_through"></a>[`colon_slug_windows_write_through`](../reference/error-codes-catalog.md#colon_slug_windows_write_through) · <a id="commit_base_moved"></a>[`commit_base_moved`](../reference/error-codes-catalog.md#commit_base_moved) · <a id="commit_lock_busy"></a>[`commit_lock_busy`](../reference/error-codes-catalog.md#commit_lock_busy) · <a id="commit_outside_source_root"></a>[`commit_outside_source_root`](../reference/error-codes-catalog.md#commit_outside_source_root)
+<a id="commit_paths_invalid"></a>[`commit_paths_invalid`](../reference/error-codes-catalog.md#commit_paths_invalid) · <a id="commit_paths_skipped"></a>[`commit_paths_skipped`](../reference/error-codes-catalog.md#commit_paths_skipped) · <a id="commit_paths_unmerged"></a>[`commit_paths_unmerged`](../reference/error-codes-catalog.md#commit_paths_unmerged) · <a id="commit_prestaged_paths"></a>[`commit_prestaged_paths`](../reference/error-codes-catalog.md#commit_prestaged_paths) · <a id="concurrent_write"></a>[`concurrent_write`](../reference/error-codes-catalog.md#concurrent_write) · <a id="connection_inherited_read_only"></a>[`connection_inherited_read_only`](../reference/error-codes-catalog.md#connection_inherited_read_only) · <a id="connection_lost"></a>[`connection_lost`](../reference/error-codes-catalog.md#connection_lost) · <a id="connector_access_denied"></a>[`connector_access_denied`](../reference/error-codes-catalog.md#connector_access_denied)
+<a id="connector_account_changed"></a>[`connector_account_changed`](../reference/error-codes-catalog.md#connector_account_changed) · <a id="connector_auth_required"></a>[`connector_auth_required`](../reference/error-codes-catalog.md#connector_auth_required) · <a id="connector_binding_missing"></a>[`connector_binding_missing`](../reference/error-codes-catalog.md#connector_binding_missing) · <a id="connector_item_too_large"></a>[`connector_item_too_large`](../reference/error-codes-catalog.md#connector_item_too_large) · <a id="connector_response_too_large"></a>[`connector_response_too_large`](../reference/error-codes-catalog.md#connector_response_too_large) · <a id="connector_shape_drift"></a>[`connector_shape_drift`](../reference/error-codes-catalog.md#connector_shape_drift) · <a id="consent_timeout"></a>[`consent_timeout`](../reference/error-codes-catalog.md#consent_timeout) · <a id="consumers_without_heartbeat"></a>[`consumers_without_heartbeat`](../reference/error-codes-catalog.md#consumers_without_heartbeat)
+<a id="contact_page_owned"></a>[`contact_page_owned`](../reference/error-codes-catalog.md#contact_page_owned) · <a id="content_filter_owned"></a>[`content_filter_owned`](../reference/error-codes-catalog.md#content_filter_owned) · <a id="content_null_bytes"></a>[`content_null_bytes`](../reference/error-codes-catalog.md#content_null_bytes) · <a id="content_receipt_stale"></a>[`content_receipt_stale`](../reference/error-codes-catalog.md#content_receipt_stale) · <a id="content_repair_needs_human"></a>[`content_repair_needs_human`](../reference/error-codes-catalog.md#content_repair_needs_human) · <a id="continuation_unproven"></a>[`continuation_unproven`](../reference/error-codes-catalog.md#continuation_unproven) · <a id="convergence_read_failed"></a>[`convergence_read_failed`](../reference/error-codes-catalog.md#convergence_read_failed) · <a id="conversion_file_in_source_root"></a>[`conversion_file_in_source_root`](../reference/error-codes-catalog.md#conversion_file_in_source_root)
+<a id="core_budget_exceeded"></a>[`core_budget_exceeded`](../reference/error-codes-catalog.md#core_budget_exceeded) · <a id="core_delete_owner_only"></a>[`core_delete_owner_only`](../reference/error-codes-catalog.md#core_delete_owner_only) · <a id="core_mark_owner_only"></a>[`core_mark_owner_only`](../reference/error-codes-catalog.md#core_mark_owner_only) · <a id="core_remote_edit_refused"></a>[`core_remote_edit_refused`](../reference/error-codes-catalog.md#core_remote_edit_refused) · <a id="correct_guest_refused"></a>[`correct_guest_refused`](../reference/error-codes-catalog.md#correct_guest_refused) · <a id="correct_instruction_refused"></a>[`correct_instruction_refused`](../reference/error-codes-catalog.md#correct_instruction_refused) · <a id="correct_origin_refused"></a>[`correct_origin_refused`](../reference/error-codes-catalog.md#correct_origin_refused) · <a id="correct_proposals_capped"></a>[`correct_proposals_capped`](../reference/error-codes-catalog.md#correct_proposals_capped)
+<a id="correct_receipt_not_found"></a>[`correct_receipt_not_found`](../reference/error-codes-catalog.md#correct_receipt_not_found) · <a id="coverage_from"></a>[`coverage_from`](../reference/error-codes-catalog.md#coverage_from) · <a id="coverage_gap"></a>[`coverage_gap`](../reference/error-codes-catalog.md#coverage_gap) · <a id="credential_scope_required"></a>[`credential_scope_required`](../reference/error-codes-catalog.md#credential_scope_required) · <a id="creds_already_exists"></a>[`creds_already_exists`](../reference/error-codes-catalog.md#creds_already_exists) · <a id="creds_env_missing"></a>[`creds_env_missing`](../reference/error-codes-catalog.md#creds_env_missing) · <a id="creds_input_invalid"></a>[`creds_input_invalid`](../reference/error-codes-catalog.md#creds_input_invalid) · <a id="creds_internal"></a>[`creds_internal`](../reference/error-codes-catalog.md#creds_internal)
+<a id="creds_secret_empty"></a>[`creds_secret_empty`](../reference/error-codes-catalog.md#creds_secret_empty) · <a id="creds_stdin_tty"></a>[`creds_stdin_tty`](../reference/error-codes-catalog.md#creds_stdin_tty) · <a id="cursor_incarnation_retired"></a>[`cursor_incarnation_retired`](../reference/error-codes-catalog.md#cursor_incarnation_retired) · <a id="day_cap"></a>[`day_cap`](../reference/error-codes-catalog.md#day_cap) · <a id="dedupe_exa_off"></a>[`dedupe_exa_off`](../reference/error-codes-catalog.md#dedupe_exa_off) · <a id="deep_health_probe_failed"></a>[`deep_health_probe_failed`](../reference/error-codes-catalog.md#deep_health_probe_failed) · <a id="deleted_page_chunks_overdue"></a>[`deleted_page_chunks_overdue`](../reference/error-codes-catalog.md#deleted_page_chunks_overdue) · <a id="delta_cursor_upgrade_required"></a>[`delta_cursor_upgrade_required`](../reference/error-codes-catalog.md#delta_cursor_upgrade_required)
+<a id="doctor_alert_act"></a>[`doctor_alert_act`](../reference/error-codes-catalog.md#doctor_alert_act) · <a id="doctor_alert_unknown"></a>[`doctor_alert_unknown`](../reference/error-codes-catalog.md#doctor_alert_unknown) · <a id="doctor_tier_unavailable"></a>[`doctor_tier_unavailable`](../reference/error-codes-catalog.md#doctor_tier_unavailable) · <a id="downgrade_blocked_deferred_writes"></a>[`downgrade_blocked_deferred_writes`](../reference/error-codes-catalog.md#downgrade_blocked_deferred_writes) · <a id="drain_holder_stalled"></a>[`drain_holder_stalled`](../reference/error-codes-catalog.md#drain_holder_stalled) · <a id="drain_stalled"></a>[`drain_stalled`](../reference/error-codes-catalog.md#drain_stalled) · <a id="dream_breaker_tripped"></a>[`dream_breaker_tripped`](../reference/error-codes-catalog.md#dream_breaker_tripped) · <a id="embed_backfill_stalled"></a>[`embed_backfill_stalled`](../reference/error-codes-catalog.md#embed_backfill_stalled)
+<a id="embedded_core_required"></a>[`embedded_core_required`](../reference/error-codes-catalog.md#embedded_core_required) · <a id="embedded_engine_required"></a>[`embedded_engine_required`](../reference/error-codes-catalog.md#embedded_engine_required) · <a id="embedding_auth_failed"></a>[`embedding_auth_failed`](../reference/error-codes-catalog.md#embedding_auth_failed) · <a id="embedding_identity_unqualified"></a>[`embedding_identity_unqualified`](../reference/error-codes-catalog.md#embedding_identity_unqualified) · <a id="embedding_state_unknown"></a>[`embedding_state_unknown`](../reference/error-codes-catalog.md#embedding_state_unknown) · <a id="enforced_member_refused"></a>[`enforced_member_refused`](../reference/error-codes-catalog.md#enforced_member_refused) · <a id="engine_capability_missing"></a>[`engine_capability_missing`](../reference/error-codes-catalog.md#engine_capability_missing) · <a id="engine_closed"></a>[`engine_closed`](../reference/error-codes-catalog.md#engine_closed)
+<a id="engine_embedding_mismatch"></a>[`engine_embedding_mismatch`](../reference/error-codes-catalog.md#engine_embedding_mismatch) · <a id="engine_graduated"></a>[`engine_graduated`](../reference/error-codes-catalog.md#engine_graduated) · <a id="engine_host_missing"></a>[`engine_host_missing`](../reference/error-codes-catalog.md#engine_host_missing) · <a id="engine_scope_missing"></a>[`engine_scope_missing`](../reference/error-codes-catalog.md#engine_scope_missing) · <a id="engine_scope_required"></a>[`engine_scope_required`](../reference/error-codes-catalog.md#engine_scope_required) · <a id="engine_settings_invalid"></a>[`engine_settings_invalid`](../reference/error-codes-catalog.md#engine_settings_invalid) · <a id="engine_swap_refused"></a>[`engine_swap_refused`](../reference/error-codes-catalog.md#engine_swap_refused) · <a id="fact_rows_collide"></a>[`fact_rows_collide`](../reference/error-codes-catalog.md#fact_rows_collide)
+<a id="facts_absorb_write_refused"></a>[`facts_absorb_write_refused`](../reference/error-codes-catalog.md#facts_absorb_write_refused) · <a id="facts_backstop_skipped"></a>[`facts_backstop_skipped`](../reference/error-codes-catalog.md#facts_backstop_skipped) · <a id="facts_drain_deferred"></a>[`facts_drain_deferred`](../reference/error-codes-catalog.md#facts_drain_deferred) · <a id="facts_drain_job_failed"></a>[`facts_drain_job_failed`](../reference/error-codes-catalog.md#facts_drain_job_failed) · <a id="feed_author_mismatch"></a>[`feed_author_mismatch`](../reference/error-codes-catalog.md#feed_author_mismatch) · <a id="feedback_disabled"></a>[`feedback_disabled`](../reference/error-codes-catalog.md#feedback_disabled) · <a id="feedback_not_authorized"></a>[`feedback_not_authorized`](../reference/error-codes-catalog.md#feedback_not_authorized) · <a id="fence_unrenderable"></a>[`fence_unrenderable`](../reference/error-codes-catalog.md#fence_unrenderable)
+<a id="fetch_failed"></a>[`fetch_failed`](../reference/error-codes-catalog.md#fetch_failed) · <a id="file_database_drift"></a>[`file_database_drift`](../reference/error-codes-catalog.md#file_database_drift) · <a id="file_drift"></a>[`file_drift`](../reference/error-codes-catalog.md#file_drift) · <a id="file_drift_mixed_selection"></a>[`file_drift_mixed_selection`](../reference/error-codes-catalog.md#file_drift_mixed_selection) · <a id="file_drift_state_required"></a>[`file_drift_state_required`](../reference/error-codes-catalog.md#file_drift_state_required) · <a id="file_removed_during_scan"></a>[`file_removed_during_scan`](../reference/error-codes-catalog.md#file_removed_during_scan) · <a id="file_too_large"></a>[`file_too_large`](../reference/error-codes-catalog.md#file_too_large) · <a id="file_unreadable"></a>[`file_unreadable`](../reference/error-codes-catalog.md#file_unreadable)
+<a id="file_wins_rewrite"></a>[`file_wins_rewrite`](../reference/error-codes-catalog.md#file_wins_rewrite) · <a id="fix_not_writable"></a>[`fix_not_writable`](../reference/error-codes-catalog.md#fix_not_writable) · <a id="follow_approval_required"></a>[`follow_approval_required`](../reference/error-codes-catalog.md#follow_approval_required) · <a id="foreign_table"></a>[`foreign_table`](../reference/error-codes-catalog.md#foreign_table) · <a id="gbrainio_account_mismatch"></a>[`gbrainio_account_mismatch`](../reference/error-codes-catalog.md#gbrainio_account_mismatch) · <a id="gbrainio_command_failed"></a>[`gbrainio_command_failed`](../reference/error-codes-catalog.md#gbrainio_command_failed) · <a id="gbrainio_command_missing"></a>[`gbrainio_command_missing`](../reference/error-codes-catalog.md#gbrainio_command_missing) · <a id="gbrainio_limit_reached"></a>[`gbrainio_limit_reached`](../reference/error-codes-catalog.md#gbrainio_limit_reached)
+<a id="gbrainio_not_connected"></a>[`gbrainio_not_connected`](../reference/error-codes-catalog.md#gbrainio_not_connected) · <a id="gbrainio_unsupported"></a>[`gbrainio_unsupported`](../reference/error-codes-catalog.md#gbrainio_unsupported) · <a id="generation_fenced"></a>[`generation_fenced`](../reference/error-codes-catalog.md#generation_fenced) · <a id="generation_held"></a>[`generation_held`](../reference/error-codes-catalog.md#generation_held) · <a id="generation_live_conflict"></a>[`generation_live_conflict`](../reference/error-codes-catalog.md#generation_live_conflict) · <a id="ghost_mass_delete_refused"></a>[`ghost_mass_delete_refused`](../reference/error-codes-catalog.md#ghost_mass_delete_refused) · <a id="ghost_storage_unknown"></a>[`ghost_storage_unknown`](../reference/error-codes-catalog.md#ghost_storage_unknown) · <a id="git_command_stopped"></a>[`git_command_stopped`](../reference/error-codes-catalog.md#git_command_stopped)
+<a id="git_conversion_blocked"></a>[`git_conversion_blocked`](../reference/error-codes-catalog.md#git_conversion_blocked) · <a id="git_conversion_delta"></a>[`git_conversion_delta`](../reference/error-codes-catalog.md#git_conversion_delta) · <a id="git_conversion_incomplete"></a>[`git_conversion_incomplete`](../reference/error-codes-catalog.md#git_conversion_incomplete) · <a id="git_durability_not_enabled"></a>[`git_durability_not_enabled`](../reference/error-codes-catalog.md#git_durability_not_enabled) · <a id="git_home_required"></a>[`git_home_required`](../reference/error-codes-catalog.md#git_home_required) · <a id="git_lfs_not_enabled"></a>[`git_lfs_not_enabled`](../reference/error-codes-catalog.md#git_lfs_not_enabled) · <a id="git_object_missing"></a>[`git_object_missing`](../reference/error-codes-catalog.md#git_object_missing) · <a id="git_operation_in_progress"></a>[`git_operation_in_progress`](../reference/error-codes-catalog.md#git_operation_in_progress)
+<a id="git_private_commit_refused"></a>[`git_private_commit_refused`](../reference/error-codes-catalog.md#git_private_commit_refused) · <a id="git_protocol_required"></a>[`git_protocol_required`](../reference/error-codes-catalog.md#git_protocol_required) · <a id="gitlink_not_followed"></a>[`gitlink_not_followed`](../reference/error-codes-catalog.md#gitlink_not_followed) · <a id="graduation_drain_timeout"></a>[`graduation_drain_timeout`](../reference/error-codes-catalog.md#graduation_drain_timeout) · <a id="graduation_embedding_dimension_mismatch"></a>[`graduation_embedding_dimension_mismatch`](../reference/error-codes-catalog.md#graduation_embedding_dimension_mismatch) · <a id="graduation_foreign_host_binding"></a>[`graduation_foreign_host_binding`](../reference/error-codes-catalog.md#graduation_foreign_host_binding) · <a id="graduation_in_progress"></a>[`graduation_in_progress`](../reference/error-codes-catalog.md#graduation_in_progress) · <a id="graduation_interrupted"></a>[`graduation_interrupted`](../reference/error-codes-catalog.md#graduation_interrupted)
+<a id="graduation_rollback_writes_lost"></a>[`graduation_rollback_writes_lost`](../reference/error-codes-catalog.md#graduation_rollback_writes_lost) · <a id="graduation_source_writer_held"></a>[`graduation_source_writer_held`](../reference/error-codes-catalog.md#graduation_source_writer_held) · <a id="graduation_split_brain"></a>[`graduation_split_brain`](../reference/error-codes-catalog.md#graduation_split_brain) · <a id="graduation_target_auth_failed"></a>[`graduation_target_auth_failed`](../reference/error-codes-catalog.md#graduation_target_auth_failed) · <a id="graduation_target_ddl_unreachable"></a>[`graduation_target_ddl_unreachable`](../reference/error-codes-catalog.md#graduation_target_ddl_unreachable) · <a id="graduation_target_not_empty"></a>[`graduation_target_not_empty`](../reference/error-codes-catalog.md#graduation_target_not_empty) · <a id="graduation_target_unsupported"></a>[`graduation_target_unsupported`](../reference/error-codes-catalog.md#graduation_target_unsupported) · <a id="graduation_unclassified_table"></a>[`graduation_unclassified_table`](../reference/error-codes-catalog.md#graduation_unclassified_table)
+<a id="graduation_unsupported_platform"></a>[`graduation_unsupported_platform`](../reference/error-codes-catalog.md#graduation_unsupported_platform) · <a id="graduation_verify_failed"></a>[`graduation_verify_failed`](../reference/error-codes-catalog.md#graduation_verify_failed) · <a id="grant_scope"></a>[`grant_scope`](../reference/error-codes-catalog.md#grant_scope) · <a id="guest_attribution_missing"></a>[`guest_attribution_missing`](../reference/error-codes-catalog.md#guest_attribution_missing) · <a id="guest_frontmatter_refused"></a>[`guest_frontmatter_refused`](../reference/error-codes-catalog.md#guest_frontmatter_refused) · <a id="guest_mark_immutable"></a>[`guest_mark_immutable`](../reference/error-codes-catalog.md#guest_mark_immutable) · <a id="guest_page_immutable"></a>[`guest_page_immutable`](../reference/error-codes-catalog.md#guest_page_immutable) · <a id="guest_page_promoted"></a>[`guest_page_promoted`](../reference/error-codes-catalog.md#guest_page_promoted)
+<a id="guest_promotion_owner_only"></a>[`guest_promotion_owner_only`](../reference/error-codes-catalog.md#guest_promotion_owner_only) · <a id="guest_readers_invalid"></a>[`guest_readers_invalid`](../reference/error-codes-catalog.md#guest_readers_invalid) · <a id="guest_source_database_only"></a>[`guest_source_database_only`](../reference/error-codes-catalog.md#guest_source_database_only) · <a id="handover_member_enabled"></a>[`handover_member_enabled`](../reference/error-codes-catalog.md#handover_member_enabled) · <a id="handover_owner_unset"></a>[`handover_owner_unset`](../reference/error-codes-catalog.md#handover_owner_unset) · <a id="handover_partial"></a>[`handover_partial`](../reference/error-codes-catalog.md#handover_partial) · <a id="handover_rules_held"></a>[`handover_rules_held`](../reference/error-codes-catalog.md#handover_rules_held) · <a id="handover_undo_member_disabled"></a>[`handover_undo_member_disabled`](../reference/error-codes-catalog.md#handover_undo_member_disabled)
+<a id="harness_hook_duplicates"></a>[`harness_hook_duplicates`](../reference/error-codes-catalog.md#harness_hook_duplicates) · <a id="harness_hook_unowned"></a>[`harness_hook_unowned`](../reference/error-codes-catalog.md#harness_hook_unowned) · <a id="head_blocked"></a>[`head_blocked`](../reference/error-codes-catalog.md#head_blocked) · <a id="hook_session_cwd"></a>[`hook_session_cwd`](../reference/error-codes-catalog.md#hook_session_cwd) · <a id="host_identity_mismatch"></a>[`host_identity_mismatch`](../reference/error-codes-catalog.md#host_identity_mismatch) · <a id="host_upgrade_required"></a>[`host_upgrade_required`](../reference/error-codes-catalog.md#host_upgrade_required) · <a id="hosted_repo_refused"></a>[`hosted_repo_refused`](../reference/error-codes-catalog.md#hosted_repo_refused) · <a id="household_exists"></a>[`household_exists`](../reference/error-codes-catalog.md#household_exists)
+<a id="household_reclassify"></a>[`household_reclassify`](../reference/error-codes-catalog.md#household_reclassify) · <a id="household_scale"></a>[`household_scale`](../reference/error-codes-catalog.md#household_scale) · <a id="household_team_needs_members"></a>[`household_team_needs_members`](../reference/error-codes-catalog.md#household_team_needs_members) · <a id="household_team_not_member"></a>[`household_team_not_member`](../reference/error-codes-catalog.md#household_team_not_member) · <a id="household_team_unknown"></a>[`household_team_unknown`](../reference/error-codes-catalog.md#household_team_unknown) · <a id="household_transition"></a>[`household_transition`](../reference/error-codes-catalog.md#household_transition) · <a id="identity_unproven"></a>[`identity_unproven`](../reference/error-codes-catalog.md#identity_unproven) · <a id="import_invalid"></a>[`import_invalid`](../reference/error-codes-catalog.md#import_invalid)
+<a id="input_required"></a>[`input_required`](../reference/error-codes-catalog.md#input_required) · <a id="integrate_conflict"></a>[`integrate_conflict`](../reference/error-codes-catalog.md#integrate_conflict) · <a id="intent_unknown"></a>[`intent_unknown`](../reference/error-codes-catalog.md#intent_unknown) · <a id="invalid_acknowledgment"></a>[`invalid_acknowledgment`](../reference/error-codes-catalog.md#invalid_acknowledgment) · <a id="invalid_client"></a>[`invalid_client`](../reference/error-codes-catalog.md#invalid_client) · <a id="invalid_fence"></a>[`invalid_fence`](../reference/error-codes-catalog.md#invalid_fence) · <a id="invalid_grant_clock_skew"></a>[`invalid_grant_clock_skew`](../reference/error-codes-catalog.md#invalid_grant_clock_skew) · <a id="invalid_grant_revoked"></a>[`invalid_grant_revoked`](../reference/error-codes-catalog.md#invalid_grant_revoked)
+<a id="invalid_grant_testing_expiry"></a>[`invalid_grant_testing_expiry`](../reference/error-codes-catalog.md#invalid_grant_testing_expiry) · <a id="invalid_rating"></a>[`invalid_rating`](../reference/error-codes-catalog.md#invalid_rating) · <a id="invalid_receipt"></a>[`invalid_receipt`](../reference/error-codes-catalog.md#invalid_receipt) · <a id="invalid_receipt_transition"></a>[`invalid_receipt_transition`](../reference/error-codes-catalog.md#invalid_receipt_transition) · <a id="ipc_path_too_long"></a>[`ipc_path_too_long`](../reference/error-codes-catalog.md#ipc_path_too_long) · <a id="keyword_candidates_incomplete"></a>[`keyword_candidates_incomplete`](../reference/error-codes-catalog.md#keyword_candidates_incomplete) · <a id="keyword_skipped_after_timeout"></a>[`keyword_skipped_after_timeout`](../reference/error-codes-catalog.md#keyword_skipped_after_timeout) · <a id="knock_on_exhausted"></a>[`knock_on_exhausted`](../reference/error-codes-catalog.md#knock_on_exhausted)
+<a id="known_as_of_unproven"></a>[`known_as_of_unproven`](../reference/error-codes-catalog.md#known_as_of_unproven) · <a id="known_names_changed"></a>[`known_names_changed`](../reference/error-codes-catalog.md#known_names_changed) · <a id="known_names_not_granted"></a>[`known_names_not_granted`](../reference/error-codes-catalog.md#known_names_not_granted) · <a id="known_names_owner_busy"></a>[`known_names_owner_busy`](../reference/error-codes-catalog.md#known_names_owner_busy) · <a id="known_names_schema_mismatch"></a>[`known_names_schema_mismatch`](../reference/error-codes-catalog.md#known_names_schema_mismatch) · <a id="known_names_surface_hidden"></a>[`known_names_surface_hidden`](../reference/error-codes-catalog.md#known_names_surface_hidden) · <a id="known_names_unavailable"></a>[`known_names_unavailable`](../reference/error-codes-catalog.md#known_names_unavailable) · <a id="label_edit_refused"></a>[`label_edit_refused`](../reference/error-codes-catalog.md#label_edit_refused)
+<a id="ledger_action_not_found"></a>[`ledger_action_not_found`](../reference/error-codes-catalog.md#ledger_action_not_found) · <a id="ledger_busy"></a>[`ledger_busy`](../reference/error-codes-catalog.md#ledger_busy) · <a id="ledger_confirm_required"></a>[`ledger_confirm_required`](../reference/error-codes-catalog.md#ledger_confirm_required) · <a id="ledger_log_action_only"></a>[`ledger_log_action_only`](../reference/error-codes-catalog.md#ledger_log_action_only) · <a id="ledger_owner_member_missing"></a>[`ledger_owner_member_missing`](../reference/error-codes-catalog.md#ledger_owner_member_missing) · <a id="ledger_scan_too_large"></a>[`ledger_scan_too_large`](../reference/error-codes-catalog.md#ledger_scan_too_large) · <a id="legacy_job_selection_invalid"></a>[`legacy_job_selection_invalid`](../reference/error-codes-catalog.md#legacy_job_selection_invalid) · <a id="legacy_jobs_active"></a>[`legacy_jobs_active`](../reference/error-codes-catalog.md#legacy_jobs_active)
+<a id="legacy_lock_removal_refused"></a>[`legacy_lock_removal_refused`](../reference/error-codes-catalog.md#legacy_lock_removal_refused) · <a id="legacy_slug_spelling"></a>[`legacy_slug_spelling`](../reference/error-codes-catalog.md#legacy_slug_spelling) · <a id="legacy_twin_mass_merge_refused"></a>[`legacy_twin_mass_merge_refused`](../reference/error-codes-catalog.md#legacy_twin_mass_merge_refused) · <a id="legacy_twins_storage_unknown"></a>[`legacy_twins_storage_unknown`](../reference/error-codes-catalog.md#legacy_twins_storage_unknown) · <a id="loops_extraction_skipped"></a>[`loops_extraction_skipped`](../reference/error-codes-catalog.md#loops_extraction_skipped) · <a id="maintenance_backpressure"></a>[`maintenance_backpressure`](../reference/error-codes-catalog.md#maintenance_backpressure) · <a id="maintenance_lock_busy"></a>[`maintenance_lock_busy`](../reference/error-codes-catalog.md#maintenance_lock_busy) · <a id="malformed_request"></a>[`malformed_request`](../reference/error-codes-catalog.md#malformed_request)
+<a id="managed_pull_skipped"></a>[`managed_pull_skipped`](../reference/error-codes-catalog.md#managed_pull_skipped) · <a id="managed_remedy_unavailable"></a>[`managed_remedy_unavailable`](../reference/error-codes-catalog.md#managed_remedy_unavailable) · <a id="managed_sync_flag_refused"></a>[`managed_sync_flag_refused`](../reference/error-codes-catalog.md#managed_sync_flag_refused) · <a id="managed_sync_not_moving"></a>[`managed_sync_not_moving`](../reference/error-codes-catalog.md#managed_sync_not_moving) · <a id="membership_inactive"></a>[`membership_inactive`](../reference/error-codes-catalog.md#membership_inactive) · <a id="membership_not_found"></a>[`membership_not_found`](../reference/error-codes-catalog.md#membership_not_found) · <a id="memory_setting_write_outcome_unknown"></a>[`memory_setting_write_outcome_unknown`](../reference/error-codes-catalog.md#memory_setting_write_outcome_unknown) · <a id="merge_recommended"></a>[`merge_recommended`](../reference/error-codes-catalog.md#merge_recommended)
+<a id="migration_host_work_owed"></a>[`migration_host_work_owed`](../reference/error-codes-catalog.md#migration_host_work_owed) · <a id="migration_host_work_pending"></a>[`migration_host_work_pending`](../reference/error-codes-catalog.md#migration_host_work_pending) · <a id="mint_socket_down"></a>[`mint_socket_down`](../reference/error-codes-catalog.md#mint_socket_down) · <a id="money_unevidenced"></a>[`money_unevidenced`](../reference/error-codes-catalog.md#money_unevidenced) · <a id="moved_pages_mass_fold_refused"></a>[`moved_pages_mass_fold_refused`](../reference/error-codes-catalog.md#moved_pages_mass_fold_refused) · <a id="movement_unknown"></a>[`movement_unknown`](../reference/error-codes-catalog.md#movement_unknown) · <a id="no_context_ceiling"></a>[`no_context_ceiling`](../reference/error-codes-catalog.md#no_context_ceiling) · <a id="no_pricing"></a>[`no_pricing`](../reference/error-codes-catalog.md#no_pricing)
+<a id="no_refresh_token"></a>[`no_refresh_token`](../reference/error-codes-catalog.md#no_refresh_token) · <a id="not_connected"></a>[`not_connected`](../reference/error-codes-catalog.md#not_connected) · <a id="not_converged"></a>[`not_converged`](../reference/error-codes-catalog.md#not_converged) · <a id="not_owner_host"></a>[`not_owner_host`](../reference/error-codes-catalog.md#not_owner_host) · <a id="notifier_stalled"></a>[`notifier_stalled`](../reference/error-codes-catalog.md#notifier_stalled) · <a id="on_behalf_of_in_arguments"></a>[`on_behalf_of_in_arguments`](../reference/error-codes-catalog.md#on_behalf_of_in_arguments) · <a id="on_behalf_of_invalid_audience"></a>[`on_behalf_of_invalid_audience`](../reference/error-codes-catalog.md#on_behalf_of_invalid_audience) · <a id="on_behalf_of_not_permitted"></a>[`on_behalf_of_not_permitted`](../reference/error-codes-catalog.md#on_behalf_of_not_permitted)
+<a id="on_behalf_of_unknown_member"></a>[`on_behalf_of_unknown_member`](../reference/error-codes-catalog.md#on_behalf_of_unknown_member) · <a id="onboard_import_decision_expired"></a>[`onboard_import_decision_expired`](../reference/error-codes-catalog.md#onboard_import_decision_expired) · <a id="onboard_import_decision_unavailable"></a>[`onboard_import_decision_unavailable`](../reference/error-codes-catalog.md#onboard_import_decision_unavailable) · <a id="onboard_import_failed"></a>[`onboard_import_failed`](../reference/error-codes-catalog.md#onboard_import_failed) · <a id="onboard_import_ineligible"></a>[`onboard_import_ineligible`](../reference/error-codes-catalog.md#onboard_import_ineligible) · <a id="onboard_ingest_google_failed"></a>[`onboard_ingest_google_failed`](../reference/error-codes-catalog.md#onboard_ingest_google_failed) · <a id="onboard_propose_ingest_failed"></a>[`onboard_propose_ingest_failed`](../reference/error-codes-catalog.md#onboard_propose_ingest_failed) · <a id="onboarding_owner_only"></a>[`onboarding_owner_only`](../reference/error-codes-catalog.md#onboarding_owner_only)
+<a id="openclaw_not_found"></a>[`openclaw_not_found`](../reference/error-codes-catalog.md#openclaw_not_found) · <a id="origin_twin_mass_merge_refused"></a>[`origin_twin_mass_merge_refused`](../reference/error-codes-catalog.md#origin_twin_mass_merge_refused) · <a id="outcome_unknown"></a>[`outcome_unknown`](../reference/error-codes-catalog.md#outcome_unknown) · <a id="owned_day_secret_held"></a>[`owned_day_secret_held`](../reference/error-codes-catalog.md#owned_day_secret_held) · <a id="owned_folder_conflict"></a>[`owned_folder_conflict`](../reference/error-codes-catalog.md#owned_folder_conflict) · <a id="owner_confirm_required"></a>[`owner_confirm_required`](../reference/error-codes-catalog.md#owner_confirm_required) · <a id="owner_degraded"></a>[`owner_degraded`](../reference/error-codes-catalog.md#owner_degraded) · <a id="owner_marker_missing"></a>[`owner_marker_missing`](../reference/error-codes-catalog.md#owner_marker_missing)
+<a id="owner_unavailable"></a>[`owner_unavailable`](../reference/error-codes-catalog.md#owner_unavailable) · <a id="page_body_rows_unreadable"></a>[`page_body_rows_unreadable`](../reference/error-codes-catalog.md#page_body_rows_unreadable) · <a id="page_body_segmented"></a>[`page_body_segmented`](../reference/error-codes-catalog.md#page_body_segmented) · <a id="page_projection_conflict"></a>[`page_projection_conflict`](../reference/error-codes-catalog.md#page_projection_conflict) · <a id="page_projection_stale"></a>[`page_projection_stale`](../reference/error-codes-catalog.md#page_projection_stale) · <a id="page_shrink_refused"></a>[`page_shrink_refused`](../reference/error-codes-catalog.md#page_shrink_refused) · <a id="page_too_large_for_inline"></a>[`page_too_large_for_inline`](../reference/error-codes-catalog.md#page_too_large_for_inline) · <a id="pasted_wrong_url"></a>[`pasted_wrong_url`](../reference/error-codes-catalog.md#pasted_wrong_url)
+<a id="path_not_utf8"></a>[`path_not_utf8`](../reference/error-codes-catalog.md#path_not_utf8) · <a id="patterns_min_interval"></a>[`patterns_min_interval`](../reference/error-codes-catalog.md#patterns_min_interval) · <a id="peer_refused"></a>[`peer_refused`](../reference/error-codes-catalog.md#peer_refused) · <a id="pending_import_expired"></a>[`pending_import_expired`](../reference/error-codes-catalog.md#pending_import_expired) · <a id="pending_verify"></a>[`pending_verify`](../reference/error-codes-catalog.md#pending_verify) · <a id="people_candidate_not_found"></a>[`people_candidate_not_found`](../reference/error-codes-catalog.md#people_candidate_not_found) · <a id="people_owner_only"></a>[`people_owner_only`](../reference/error-codes-catalog.md#people_owner_only) · <a id="people_promote_busy"></a>[`people_promote_busy`](../reference/error-codes-catalog.md#people_promote_busy)
+<a id="people_promote_refused"></a>[`people_promote_refused`](../reference/error-codes-catalog.md#people_promote_refused) · <a id="people_receipt_unknown"></a>[`people_receipt_unknown`](../reference/error-codes-catalog.md#people_receipt_unknown) · <a id="people_undo_refused"></a>[`people_undo_refused`](../reference/error-codes-catalog.md#people_undo_refused) · <a id="people_verdict_refused"></a>[`people_verdict_refused`](../reference/error-codes-catalog.md#people_verdict_refused) · <a id="persistence_restart_required"></a>[`persistence_restart_required`](../reference/error-codes-catalog.md#persistence_restart_required) · <a id="persistence_write_stall"></a>[`persistence_write_stall`](../reference/error-codes-catalog.md#persistence_write_stall) · <a id="personal_account_required"></a>[`personal_account_required`](../reference/error-codes-catalog.md#personal_account_required) · <a id="pg_connection_recovery_failed"></a>[`pg_connection_recovery_failed`](../reference/error-codes-catalog.md#pg_connection_recovery_failed)
+<a id="pg_connection_stuck"></a>[`pg_connection_stuck`](../reference/error-codes-catalog.md#pg_connection_stuck) · <a id="pg_pool_stalled"></a>[`pg_pool_stalled`](../reference/error-codes-catalog.md#pg_pool_stalled) · <a id="pg_statement_build_failed"></a>[`pg_statement_build_failed`](../reference/error-codes-catalog.md#pg_statement_build_failed) · <a id="pg_storage_interrupted"></a>[`pg_storage_interrupted`](../reference/error-codes-catalog.md#pg_storage_interrupted) · <a id="pglite_busy"></a>[`pglite_busy`](../reference/error-codes-catalog.md#pglite_busy) · <a id="pglite_vector_index_too_large"></a>[`pglite_vector_index_too_large`](../reference/error-codes-catalog.md#pglite_vector_index_too_large) · <a id="policy_approval_invalid"></a>[`policy_approval_invalid`](../reference/error-codes-catalog.md#policy_approval_invalid) · <a id="policy_approval_required"></a>[`policy_approval_required`](../reference/error-codes-catalog.md#policy_approval_required)
+<a id="policy_approval_reserved"></a>[`policy_approval_reserved`](../reference/error-codes-catalog.md#policy_approval_reserved) · <a id="policy_ask"></a>[`policy_ask`](../reference/error-codes-catalog.md#policy_ask) · <a id="policy_budget_exhausted"></a>[`policy_budget_exhausted`](../reference/error-codes-catalog.md#policy_budget_exhausted) · <a id="policy_confirm_required"></a>[`policy_confirm_required`](../reference/error-codes-catalog.md#policy_confirm_required) · <a id="policy_denied"></a>[`policy_denied`](../reference/error-codes-catalog.md#policy_denied) · <a id="policy_hook_missing"></a>[`policy_hook_missing`](../reference/error-codes-catalog.md#policy_hook_missing) · <a id="policy_hook_silent"></a>[`policy_hook_silent`](../reference/error-codes-catalog.md#policy_hook_silent) · <a id="policy_hook_timeout"></a>[`policy_hook_timeout`](../reference/error-codes-catalog.md#policy_hook_timeout)
+<a id="policy_malformed"></a>[`policy_malformed`](../reference/error-codes-catalog.md#policy_malformed) · <a id="policy_owner_only"></a>[`policy_owner_only`](../reference/error-codes-catalog.md#policy_owner_only) · <a id="policy_publication_failed"></a>[`policy_publication_failed`](../reference/error-codes-catalog.md#policy_publication_failed) · <a id="policy_revision_stale"></a>[`policy_revision_stale`](../reference/error-codes-catalog.md#policy_revision_stale) · <a id="policy_served_mismatch"></a>[`policy_served_mismatch`](../reference/error-codes-catalog.md#policy_served_mismatch) · <a id="policy_served_missing"></a>[`policy_served_missing`](../reference/error-codes-catalog.md#policy_served_missing) · <a id="policy_served_stale"></a>[`policy_served_stale`](../reference/error-codes-catalog.md#policy_served_stale) · <a id="policy_upgrade_reapproval"></a>[`policy_upgrade_reapproval`](../reference/error-codes-catalog.md#policy_upgrade_reapproval)
+<a id="pool_inflight_over_budget"></a>[`pool_inflight_over_budget`](../reference/error-codes-catalog.md#pool_inflight_over_budget) · <a id="port_in_use"></a>[`port_in_use`](../reference/error-codes-catalog.md#port_in_use) · <a id="preparation_stalled"></a>[`preparation_stalled`](../reference/error-codes-catalog.md#preparation_stalled) · <a id="preview_changed"></a>[`preview_changed`](../reference/error-codes-catalog.md#preview_changed) · <a id="private_senders_unreadable"></a>[`private_senders_unreadable`](../reference/error-codes-catalog.md#private_senders_unreadable) · <a id="profile_entity_not_self"></a>[`profile_entity_not_self`](../reference/error-codes-catalog.md#profile_entity_not_self) · <a id="profile_facet_unknown"></a>[`profile_facet_unknown`](../reference/error-codes-catalog.md#profile_facet_unknown) · <a id="profile_flag_conflict"></a>[`profile_flag_conflict`](../reference/error-codes-catalog.md#profile_flag_conflict)
+<a id="profile_format_unknown"></a>[`profile_format_unknown`](../reference/error-codes-catalog.md#profile_format_unknown) · <a id="profile_metric_reserved"></a>[`profile_metric_reserved`](../reference/error-codes-catalog.md#profile_metric_reserved) · <a id="projection_owner_resident"></a>[`projection_owner_resident`](../reference/error-codes-catalog.md#projection_owner_resident) · <a id="proposal_closed"></a>[`proposal_closed`](../reference/error-codes-catalog.md#proposal_closed) · <a id="proposal_expired"></a>[`proposal_expired`](../reference/error-codes-catalog.md#proposal_expired) · <a id="proposals_pending_limit"></a>[`proposals_pending_limit`](../reference/error-codes-catalog.md#proposals_pending_limit) · <a id="propose_answer_unverified"></a>[`propose_answer_unverified`](../reference/error-codes-catalog.md#propose_answer_unverified) · <a id="propose_list_changed"></a>[`propose_list_changed`](../reference/error-codes-catalog.md#propose_list_changed)
+<a id="propose_list_stale"></a>[`propose_list_stale`](../reference/error-codes-catalog.md#propose_list_stale) · <a id="propose_nothing_found"></a>[`propose_nothing_found`](../reference/error-codes-catalog.md#propose_nothing_found) · <a id="propose_owner_only"></a>[`propose_owner_only`](../reference/error-codes-catalog.md#propose_owner_only) · <a id="propose_unexpected"></a>[`propose_unexpected`](../reference/error-codes-catalog.md#propose_unexpected) · <a id="protected_fence_in_section"></a>[`protected_fence_in_section`](../reference/error-codes-catalog.md#protected_fence_in_section) · <a id="publish_scan_unreadable"></a>[`publish_scan_unreadable`](../reference/error-codes-catalog.md#publish_scan_unreadable) · <a id="publish_secret_found"></a>[`publish_secret_found`](../reference/error-codes-catalog.md#publish_secret_found) · <a id="publish_secret_rebuild_race"></a>[`publish_secret_rebuild_race`](../reference/error-codes-catalog.md#publish_secret_rebuild_race)
+<a id="publish_secret_rebuild_unbounded"></a>[`publish_secret_rebuild_unbounded`](../reference/error-codes-catalog.md#publish_secret_rebuild_unbounded) · <a id="pull_blocked_local_changes"></a>[`pull_blocked_local_changes`](../reference/error-codes-catalog.md#pull_blocked_local_changes) · <a id="purge_blocked_pending_recovery"></a>[`purge_blocked_pending_recovery`](../reference/error-codes-catalog.md#purge_blocked_pending_recovery) · <a id="purge_lookup_timeout"></a>[`purge_lookup_timeout`](../reference/error-codes-catalog.md#purge_lookup_timeout) · <a id="purge_mirror_unwritable"></a>[`purge_mirror_unwritable`](../reference/error-codes-catalog.md#purge_mirror_unwritable) · <a id="purge_replay_incomplete"></a>[`purge_replay_incomplete`](../reference/error-codes-catalog.md#purge_replay_incomplete) · <a id="purged_content"></a>[`purged_content`](../reference/error-codes-catalog.md#purged_content) · <a id="push_credential_refused"></a>[`push_credential_refused`](../reference/error-codes-catalog.md#push_credential_refused)
+<a id="push_unconfirmed"></a>[`push_unconfirmed`](../reference/error-codes-catalog.md#push_unconfirmed) · <a id="question_not_found"></a>[`question_not_found`](../reference/error-codes-catalog.md#question_not_found) · <a id="question_owner_only"></a>[`question_owner_only`](../reference/error-codes-catalog.md#question_owner_only) · <a id="rank_entities_timeout"></a>[`rank_entities_timeout`](../reference/error-codes-catalog.md#rank_entities_timeout) · <a id="read_budget_exhausted"></a>[`read_budget_exhausted`](../reference/error-codes-catalog.md#read_budget_exhausted) · <a id="readable_by_invalid"></a>[`readable_by_invalid`](../reference/error-codes-catalog.md#readable_by_invalid) · <a id="readers_noncanonical"></a>[`readers_noncanonical`](../reference/error-codes-catalog.md#readers_noncanonical) · <a id="reason_purge_scan_capped"></a>[`reason_purge_scan_capped`](../reference/error-codes-catalog.md#reason_purge_scan_capped)
+<a id="reason_purge_scan_failed"></a>[`reason_purge_scan_failed`](../reference/error-codes-catalog.md#reason_purge_scan_failed) · <a id="reason_scan_capped"></a>[`reason_scan_capped`](../reference/error-codes-catalog.md#reason_scan_capped) · <a id="reason_scan_failed"></a>[`reason_scan_failed`](../reference/error-codes-catalog.md#reason_scan_failed) · <a id="reason_trailer_secret"></a>[`reason_trailer_secret`](../reference/error-codes-catalog.md#reason_trailer_secret) · <a id="receipt_conflict"></a>[`receipt_conflict`](../reference/error-codes-catalog.md#receipt_conflict) · <a id="receipt_fence_changed"></a>[`receipt_fence_changed`](../reference/error-codes-catalog.md#receipt_fence_changed) · <a id="receipt_fence_required"></a>[`receipt_fence_required`](../reference/error-codes-catalog.md#receipt_fence_required) · <a id="receipt_identity_mismatch"></a>[`receipt_identity_mismatch`](../reference/error-codes-catalog.md#receipt_identity_mismatch)
+<a id="reconcile_host_required"></a>[`reconcile_host_required`](../reference/error-codes-catalog.md#reconcile_host_required) · <a id="reconcile_read_incomplete"></a>[`reconcile_read_incomplete`](../reference/error-codes-catalog.md#reconcile_read_incomplete) · <a id="recovery_prior_stage_unavailable"></a>[`recovery_prior_stage_unavailable`](../reference/error-codes-catalog.md#recovery_prior_stage_unavailable) · <a id="recovery_version_unsupported"></a>[`recovery_version_unsupported`](../reference/error-codes-catalog.md#recovery_version_unsupported) · <a id="redirect_uri_mismatch"></a>[`redirect_uri_mismatch`](../reference/error-codes-catalog.md#redirect_uri_mismatch) · <a id="ref_not_in_answer"></a>[`ref_not_in_answer`](../reference/error-codes-catalog.md#ref_not_in_answer) · <a id="refresh_barrier_expired"></a>[`refresh_barrier_expired`](../reference/error-codes-catalog.md#refresh_barrier_expired) · <a id="refresh_dirty"></a>[`refresh_dirty`](../reference/error-codes-catalog.md#refresh_dirty)
+<a id="refresh_diverged"></a>[`refresh_diverged`](../reference/error-codes-catalog.md#refresh_diverged) · <a id="refresh_drain_timeout"></a>[`refresh_drain_timeout`](../reference/error-codes-catalog.md#refresh_drain_timeout) · <a id="refresh_lease_busy"></a>[`refresh_lease_busy`](../reference/error-codes-catalog.md#refresh_lease_busy) · <a id="refresh_lock_timeout"></a>[`refresh_lock_timeout`](../reference/error-codes-catalog.md#refresh_lock_timeout) · <a id="refresh_no_upstream"></a>[`refresh_no_upstream`](../reference/error-codes-catalog.md#refresh_no_upstream) · <a id="refresh_not_managed"></a>[`refresh_not_managed`](../reference/error-codes-catalog.md#refresh_not_managed) · <a id="refresh_not_owner"></a>[`refresh_not_owner`](../reference/error-codes-catalog.md#refresh_not_owner) · <a id="refresh_required"></a>[`refresh_required`](../reference/error-codes-catalog.md#refresh_required)
+<a id="refresh_source_changed"></a>[`refresh_source_changed`](../reference/error-codes-catalog.md#refresh_source_changed) · <a id="refresh_sync_timeout"></a>[`refresh_sync_timeout`](../reference/error-codes-catalog.md#refresh_sync_timeout) · <a id="relay_disabled"></a>[`relay_disabled`](../reference/error-codes-catalog.md#relay_disabled) · <a id="relay_session_expired"></a>[`relay_session_expired`](../reference/error-codes-catalog.md#relay_session_expired) · <a id="relay_unreachable"></a>[`relay_unreachable`](../reference/error-codes-catalog.md#relay_unreachable) · <a id="rename_file_first"></a>[`rename_file_first`](../reference/error-codes-catalog.md#rename_file_first) · <a id="repair_preview_timeout"></a>[`repair_preview_timeout`](../reference/error-codes-catalog.md#repair_preview_timeout) · <a id="repair_propose_dir_in_git"></a>[`repair_propose_dir_in_git`](../reference/error-codes-catalog.md#repair_propose_dir_in_git)
+<a id="requester_scope_required"></a>[`requester_scope_required`](../reference/error-codes-catalog.md#requester_scope_required) · <a id="requester_scope_unknown"></a>[`requester_scope_unknown`](../reference/error-codes-catalog.md#requester_scope_unknown) · <a id="reset_upstream_refused"></a>[`reset_upstream_refused`](../reference/error-codes-catalog.md#reset_upstream_refused) · <a id="restart_refused"></a>[`restart_refused`](../reference/error-codes-catalog.md#restart_refused) · <a id="restart_unverified"></a>[`restart_unverified`](../reference/error-codes-catalog.md#restart_unverified) · <a id="restore_step_unsupported"></a>[`restore_step_unsupported`](../reference/error-codes-catalog.md#restore_step_unsupported) · <a id="result_too_large"></a>[`result_too_large`](../reference/error-codes-catalog.md#result_too_large) · <a id="revision_backfill_pending"></a>[`revision_backfill_pending`](../reference/error-codes-catalog.md#revision_backfill_pending)
+<a id="revision_changed"></a>[`revision_changed`](../reference/error-codes-catalog.md#revision_changed) · <a id="revoked"></a>[`revoked`](../reference/error-codes-catalog.md#revoked) · <a id="rule_busy"></a>[`rule_busy`](../reference/error-codes-catalog.md#rule_busy) · <a id="rule_exists"></a>[`rule_exists`](../reference/error-codes-catalog.md#rule_exists) · <a id="rule_owner_only"></a>[`rule_owner_only`](../reference/error-codes-catalog.md#rule_owner_only) · <a id="rule_proposed"></a>[`rule_proposed`](../reference/error-codes-catalog.md#rule_proposed) · <a id="rule_revision_stale"></a>[`rule_revision_stale`](../reference/error-codes-catalog.md#rule_revision_stale) · <a id="rule_transition"></a>[`rule_transition`](../reference/error-codes-catalog.md#rule_transition)
+<a id="runtime_build_skew"></a>[`runtime_build_skew`](../reference/error-codes-catalog.md#runtime_build_skew) · <a id="schema_lock_blocked"></a>[`schema_lock_blocked`](../reference/error-codes-catalog.md#schema_lock_blocked) · <a id="schema_owner_required"></a>[`schema_owner_required`](../reference/error-codes-catalog.md#schema_owner_required) · <a id="schema_pack_emit_mismatch"></a>[`schema_pack_emit_mismatch`](../reference/error-codes-catalog.md#schema_pack_emit_mismatch) · <a id="schema_pack_too_large"></a>[`schema_pack_too_large`](../reference/error-codes-catalog.md#schema_pack_too_large) · <a id="scope_missing"></a>[`scope_missing`](../reference/error-codes-catalog.md#scope_missing) · <a id="secret_in_write"></a>[`secret_in_write`](../reference/error-codes-catalog.md#secret_in_write) · <a id="secret_reveal_forbidden"></a>[`secret_reveal_forbidden`](../reference/error-codes-catalog.md#secret_reveal_forbidden)
+<a id="secret_store_key_mismatch"></a>[`secret_store_key_mismatch`](../reference/error-codes-catalog.md#secret_store_key_mismatch) · <a id="secret_store_key_missing"></a>[`secret_store_key_missing`](../reference/error-codes-catalog.md#secret_store_key_missing) · <a id="secret_store_unwritable"></a>[`secret_store_unwritable`](../reference/error-codes-catalog.md#secret_store_unwritable) · <a id="segmented_mirror_writer_gate"></a>[`segmented_mirror_writer_gate`](../reference/error-codes-catalog.md#segmented_mirror_writer_gate) · <a id="serve_build_drift"></a>[`serve_build_drift`](../reference/error-codes-catalog.md#serve_build_drift) · <a id="serve_build_skew"></a>[`serve_build_skew`](../reference/error-codes-catalog.md#serve_build_skew) · <a id="serve_self_exit_suppressed"></a>[`serve_self_exit_suppressed`](../reference/error-codes-catalog.md#serve_self_exit_suppressed) · <a id="serve_unhealthy_exit"></a>[`serve_unhealthy_exit`](../reference/error-codes-catalog.md#serve_unhealthy_exit)
+<a id="settle_mismatch"></a>[`settle_mismatch`](../reference/error-codes-catalog.md#settle_mismatch) · <a id="setup_harness_unsupported"></a>[`setup_harness_unsupported`](../reference/error-codes-catalog.md#setup_harness_unsupported) · <a id="setup_history_decision_expired"></a>[`setup_history_decision_expired`](../reference/error-codes-catalog.md#setup_history_decision_expired) · <a id="setup_history_decision_unavailable"></a>[`setup_history_decision_unavailable`](../reference/error-codes-catalog.md#setup_history_decision_unavailable) · <a id="setup_history_failed"></a>[`setup_history_failed`](../reference/error-codes-catalog.md#setup_history_failed) · <a id="setup_history_ineligible"></a>[`setup_history_ineligible`](../reference/error-codes-catalog.md#setup_history_ineligible) · <a id="setup_hosted_connection"></a>[`setup_hosted_connection`](../reference/error-codes-catalog.md#setup_hosted_connection) · <a id="setup_household_unbound"></a>[`setup_household_unbound`](../reference/error-codes-catalog.md#setup_household_unbound)
+<a id="setup_owner_conflict"></a>[`setup_owner_conflict`](../reference/error-codes-catalog.md#setup_owner_conflict) · <a id="setup_receipt_not_found"></a>[`setup_receipt_not_found`](../reference/error-codes-catalog.md#setup_receipt_not_found) · <a id="setup_receipt_target_mismatch"></a>[`setup_receipt_target_mismatch`](../reference/error-codes-catalog.md#setup_receipt_target_mismatch) · <a id="setup_team_unbound"></a>[`setup_team_unbound`](../reference/error-codes-catalog.md#setup_team_unbound) · <a id="shadow_reseed_refused"></a>[`shadow_reseed_refused`](../reference/error-codes-catalog.md#shadow_reseed_refused) · <a id="shared_skills_unmanifested"></a>[`shared_skills_unmanifested`](../reference/error-codes-catalog.md#shared_skills_unmanifested) · <a id="shared_source_unowned"></a>[`shared_source_unowned`](../reference/error-codes-catalog.md#shared_source_unowned) · <a id="skill_activate_conflict"></a>[`skill_activate_conflict`](../reference/error-codes-catalog.md#skill_activate_conflict)
+<a id="skill_busy"></a>[`skill_busy`](../reference/error-codes-catalog.md#skill_busy) · <a id="skill_catalog_mismatch"></a>[`skill_catalog_mismatch`](../reference/error-codes-catalog.md#skill_catalog_mismatch) · <a id="skill_catalog_too_large"></a>[`skill_catalog_too_large`](../reference/error-codes-catalog.md#skill_catalog_too_large) · <a id="skill_catalog_unknown"></a>[`skill_catalog_unknown`](../reference/error-codes-catalog.md#skill_catalog_unknown) · <a id="skill_check_failed"></a>[`skill_check_failed`](../reference/error-codes-catalog.md#skill_check_failed) · <a id="skill_draft_exists"></a>[`skill_draft_exists`](../reference/error-codes-catalog.md#skill_draft_exists) · <a id="skill_follow_quarantined"></a>[`skill_follow_quarantined`](../reference/error-codes-catalog.md#skill_follow_quarantined) · <a id="skill_index_incompatible"></a>[`skill_index_incompatible`](../reference/error-codes-catalog.md#skill_index_incompatible)
+<a id="skill_index_locked"></a>[`skill_index_locked`](../reference/error-codes-catalog.md#skill_index_locked) · <a id="skill_index_missing"></a>[`skill_index_missing`](../reference/error-codes-catalog.md#skill_index_missing) · <a id="skill_index_removed"></a>[`skill_index_removed`](../reference/error-codes-catalog.md#skill_index_removed) · <a id="skill_managed_readonly"></a>[`skill_managed_readonly`](../reference/error-codes-catalog.md#skill_managed_readonly) · <a id="skill_personal_source_unavailable"></a>[`skill_personal_source_unavailable`](../reference/error-codes-catalog.md#skill_personal_source_unavailable) · <a id="skill_proposal_not_found"></a>[`skill_proposal_not_found`](../reference/error-codes-catalog.md#skill_proposal_not_found) · <a id="skill_resolve_invalid_input"></a>[`skill_resolve_invalid_input`](../reference/error-codes-catalog.md#skill_resolve_invalid_input) · <a id="skill_resolve_no_input"></a>[`skill_resolve_no_input`](../reference/error-codes-catalog.md#skill_resolve_no_input)
+<a id="skill_resolve_timeout"></a>[`skill_resolve_timeout`](../reference/error-codes-catalog.md#skill_resolve_timeout) · <a id="skill_resolver_config_invalid"></a>[`skill_resolver_config_invalid`](../reference/error-codes-catalog.md#skill_resolver_config_invalid) · <a id="skill_resolver_config_unreadable"></a>[`skill_resolver_config_unreadable`](../reference/error-codes-catalog.md#skill_resolver_config_unreadable) · <a id="skill_resolver_host_hidden"></a>[`skill_resolver_host_hidden`](../reference/error-codes-catalog.md#skill_resolver_host_hidden) · <a id="skill_resolver_host_load_cut"></a>[`skill_resolver_host_load_cut`](../reference/error-codes-catalog.md#skill_resolver_host_load_cut) · <a id="skill_resolver_host_not_local"></a>[`skill_resolver_host_not_local`](../reference/error-codes-catalog.md#skill_resolver_host_not_local) · <a id="skill_resolver_internal"></a>[`skill_resolver_internal`](../reference/error-codes-catalog.md#skill_resolver_internal) · <a id="skill_resolver_library_mismatch"></a>[`skill_resolver_library_mismatch`](../reference/error-codes-catalog.md#skill_resolver_library_mismatch)
+<a id="skill_resolver_library_missing"></a>[`skill_resolver_library_missing`](../reference/error-codes-catalog.md#skill_resolver_library_missing) · <a id="skill_resolver_library_skew"></a>[`skill_resolver_library_skew`](../reference/error-codes-catalog.md#skill_resolver_library_skew) · <a id="skill_resolver_owner_skill_outside_owner"></a>[`skill_resolver_owner_skill_outside_owner`](../reference/error-codes-catalog.md#skill_resolver_owner_skill_outside_owner) · <a id="skill_resolver_owner_unverified"></a>[`skill_resolver_owner_unverified`](../reference/error-codes-catalog.md#skill_resolver_owner_unverified) · <a id="skill_resolver_pin_unknown"></a>[`skill_resolver_pin_unknown`](../reference/error-codes-catalog.md#skill_resolver_pin_unknown) · <a id="skill_resolver_plugin_not_installed"></a>[`skill_resolver_plugin_not_installed`](../reference/error-codes-catalog.md#skill_resolver_plugin_not_installed) · <a id="skill_resolver_plugin_outdated"></a>[`skill_resolver_plugin_outdated`](../reference/error-codes-catalog.md#skill_resolver_plugin_outdated) · <a id="skill_resolver_selftest_failed"></a>[`skill_resolver_selftest_failed`](../reference/error-codes-catalog.md#skill_resolver_selftest_failed)
+<a id="skill_resolver_send_guard_outdated"></a>[`skill_resolver_send_guard_outdated`](../reference/error-codes-catalog.md#skill_resolver_send_guard_outdated) · <a id="skill_resolver_send_guard_set"></a>[`skill_resolver_send_guard_set`](../reference/error-codes-catalog.md#skill_resolver_send_guard_set) · <a id="skill_resolver_setup_incomplete"></a>[`skill_resolver_setup_incomplete`](../reference/error-codes-catalog.md#skill_resolver_setup_incomplete) · <a id="skill_resolver_state_missing"></a>[`skill_resolver_state_missing`](../reference/error-codes-catalog.md#skill_resolver_state_missing) · <a id="skill_resolver_worker_crash"></a>[`skill_resolver_worker_crash`](../reference/error-codes-catalog.md#skill_resolver_worker_crash) · <a id="skill_resolver_worker_stuck"></a>[`skill_resolver_worker_stuck`](../reference/error-codes-catalog.md#skill_resolver_worker_stuck) · <a id="skill_resolver_worker_unavailable"></a>[`skill_resolver_worker_unavailable`](../reference/error-codes-catalog.md#skill_resolver_worker_unavailable) · <a id="skill_save_agent_unknown"></a>[`skill_save_agent_unknown`](../reference/error-codes-catalog.md#skill_save_agent_unknown)
+<a id="skill_save_agent_unresolved"></a>[`skill_save_agent_unresolved`](../reference/error-codes-catalog.md#skill_save_agent_unresolved) · <a id="skill_save_dir_invalid"></a>[`skill_save_dir_invalid`](../reference/error-codes-catalog.md#skill_save_dir_invalid) · <a id="skill_save_dir_managed"></a>[`skill_save_dir_managed`](../reference/error-codes-catalog.md#skill_save_dir_managed) · <a id="skill_save_dir_unresolved"></a>[`skill_save_dir_unresolved`](../reference/error-codes-catalog.md#skill_save_dir_unresolved) · <a id="skill_save_invalid"></a>[`skill_save_invalid`](../reference/error-codes-catalog.md#skill_save_invalid) · <a id="skill_save_log_io"></a>[`skill_save_log_io`](../reference/error-codes-catalog.md#skill_save_log_io) · <a id="skill_save_log_locked"></a>[`skill_save_log_locked`](../reference/error-codes-catalog.md#skill_save_log_locked) · <a id="skill_save_log_unsafe"></a>[`skill_save_log_unsafe`](../reference/error-codes-catalog.md#skill_save_log_unsafe)
+<a id="skill_saves_cursor_invalid"></a>[`skill_saves_cursor_invalid`](../reference/error-codes-catalog.md#skill_saves_cursor_invalid) · <a id="skill_source_invalid"></a>[`skill_source_invalid`](../reference/error-codes-catalog.md#skill_source_invalid) · <a id="skill_source_unreadable"></a>[`skill_source_unreadable`](../reference/error-codes-catalog.md#skill_source_unreadable) · <a id="skill_unavailable"></a>[`skill_unavailable`](../reference/error-codes-catalog.md#skill_unavailable) · <a id="skill_version_not_found"></a>[`skill_version_not_found`](../reference/error-codes-catalog.md#skill_version_not_found) · <a id="skillpack_backup_corrupt"></a>[`skillpack_backup_corrupt`](../reference/error-codes-catalog.md#skillpack_backup_corrupt) · <a id="skillpack_journal_not_found"></a>[`skillpack_journal_not_found`](../reference/error-codes-catalog.md#skillpack_journal_not_found) · <a id="skillpack_restore_conflict"></a>[`skillpack_restore_conflict`](../reference/error-codes-catalog.md#skillpack_restore_conflict)
+<a id="skillpack_state_locked"></a>[`skillpack_state_locked`](../reference/error-codes-catalog.md#skillpack_state_locked) · <a id="skillpack_update_incomplete"></a>[`skillpack_update_incomplete`](../reference/error-codes-catalog.md#skillpack_update_incomplete) · <a id="skillpack_workspace_locked"></a>[`skillpack_workspace_locked`](../reference/error-codes-catalog.md#skillpack_workspace_locked) · <a id="skills_subcommand_unavailable"></a>[`skills_subcommand_unavailable`](../reference/error-codes-catalog.md#skills_subcommand_unavailable) · <a id="slug_page_mismatch"></a>[`slug_page_mismatch`](../reference/error-codes-catalog.md#slug_page_mismatch) · <a id="slug_spelling_collision"></a>[`slug_spelling_collision`](../reference/error-codes-catalog.md#slug_spelling_collision) · <a id="slug_spelling_encoding"></a>[`slug_spelling_encoding`](../reference/error-codes-catalog.md#slug_spelling_encoding) · <a id="slug_too_long"></a>[`slug_too_long`](../reference/error-codes-catalog.md#slug_too_long)
+<a id="source_writer_restricted"></a>[`source_writer_restricted`](../reference/error-codes-catalog.md#source_writer_restricted) · <a id="sources_not_readable"></a>[`sources_not_readable`](../reference/error-codes-catalog.md#sources_not_readable) · <a id="stable_channel_unresolved"></a>[`stable_channel_unresolved`](../reference/error-codes-catalog.md#stable_channel_unresolved) · <a id="stable_invalid"></a>[`stable_invalid`](../reference/error-codes-catalog.md#stable_invalid) · <a id="stable_missing"></a>[`stable_missing`](../reference/error-codes-catalog.md#stable_missing) · <a id="stable_unreadable"></a>[`stable_unreadable`](../reference/error-codes-catalog.md#stable_unreadable) · <a id="stale_unavailable"></a>[`stale_unavailable`](../reference/error-codes-catalog.md#stale_unavailable) · <a id="state_mismatch"></a>[`state_mismatch`](../reference/error-codes-catalog.md#state_mismatch)
+<a id="storage_adopt_field_refused"></a>[`storage_adopt_field_refused`](../reference/error-codes-catalog.md#storage_adopt_field_refused) · <a id="storage_adopt_unverified"></a>[`storage_adopt_unverified`](../reference/error-codes-catalog.md#storage_adopt_unverified) · <a id="storage_card_exists"></a>[`storage_card_exists`](../reference/error-codes-catalog.md#storage_card_exists) · <a id="storage_manifest_missing"></a>[`storage_manifest_missing`](../reference/error-codes-catalog.md#storage_manifest_missing) · <a id="storage_record_invalid"></a>[`storage_record_invalid`](../reference/error-codes-catalog.md#storage_record_invalid) · <a id="storage_record_secret"></a>[`storage_record_secret`](../reference/error-codes-catalog.md#storage_record_secret) · <a id="storage_revision_conflict"></a>[`storage_revision_conflict`](../reference/error-codes-catalog.md#storage_revision_conflict) · <a id="storage_source_managed"></a>[`storage_source_managed`](../reference/error-codes-catalog.md#storage_source_managed)
+<a id="store_unavailable"></a>[`store_unavailable`](../reference/error-codes-catalog.md#store_unavailable) · <a id="strict_requires_managed"></a>[`strict_requires_managed`](../reference/error-codes-catalog.md#strict_requires_managed) · <a id="sync_anchor_relative"></a>[`sync_anchor_relative`](../reference/error-codes-catalog.md#sync_anchor_relative) · <a id="sync_drain_lease_held"></a>[`sync_drain_lease_held`](../reference/error-codes-catalog.md#sync_drain_lease_held) · <a id="sync_first_run_in_progress"></a>[`sync_first_run_in_progress`](../reference/error-codes-catalog.md#sync_first_run_in_progress) · <a id="sync_in_progress"></a>[`sync_in_progress`](../reference/error-codes-catalog.md#sync_in_progress) · <a id="sync_no_successful_sync"></a>[`sync_no_successful_sync`](../reference/error-codes-catalog.md#sync_no_successful_sync) · <a id="sync_usage_limited"></a>[`sync_usage_limited`](../reference/error-codes-catalog.md#sync_usage_limited)
+<a id="tag_too_long"></a>[`tag_too_long`](../reference/error-codes-catalog.md#tag_too_long) · <a id="tail_exposure_approval"></a>[`tail_exposure_approval`](../reference/error-codes-catalog.md#tail_exposure_approval) · <a id="team_template_not_fresh"></a>[`team_template_not_fresh`](../reference/error-codes-catalog.md#team_template_not_fresh) · <a id="team_template_rules_pending"></a>[`team_template_rules_pending`](../reference/error-codes-catalog.md#team_template_rules_pending) · <a id="timeline_comment_markup"></a>[`timeline_comment_markup`](../reference/error-codes-catalog.md#timeline_comment_markup) · <a id="timeline_rows_would_be_removed"></a>[`timeline_rows_would_be_removed`](../reference/error-codes-catalog.md#timeline_rows_would_be_removed) · <a id="tool_error"></a>[`tool_error`](../reference/error-codes-catalog.md#tool_error) · <a id="tool_not_allowed"></a>[`tool_not_allowed`](../reference/error-codes-catalog.md#tool_not_allowed)
+<a id="transcript_secret_exposure"></a>[`transcript_secret_exposure`](../reference/error-codes-catalog.md#transcript_secret_exposure) · <a id="trust_lowering_refused"></a>[`trust_lowering_refused`](../reference/error-codes-catalog.md#trust_lowering_refused) · <a id="turn_cap"></a>[`turn_cap`](../reference/error-codes-catalog.md#turn_cap) · <a id="turn_hook_not_loaded"></a>[`turn_hook_not_loaded`](../reference/error-codes-catalog.md#turn_hook_not_loaded) · <a id="two_consumers_on_host"></a>[`two_consumers_on_host`](../reference/error-codes-catalog.md#two_consumers_on_host) · <a id="unclosed_ambiguous_tail"></a>[`unclosed_ambiguous_tail`](../reference/error-codes-catalog.md#unclosed_ambiguous_tail) · <a id="unknown_op"></a>[`unknown_op`](../reference/error-codes-catalog.md#unknown_op) · <a id="unmanaged_database_path"></a>[`unmanaged_database_path`](../reference/error-codes-catalog.md#unmanaged_database_path)
+<a id="unpriced_model"></a>[`unpriced_model`](../reference/error-codes-catalog.md#unpriced_model) · <a id="unsupported_path"></a>[`unsupported_path`](../reference/error-codes-catalog.md#unsupported_path) · <a id="unsupported_version"></a>[`unsupported_version`](../reference/error-codes-catalog.md#unsupported_version) · <a id="untrack_not_db_only"></a>[`untrack_not_db_only`](../reference/error-codes-catalog.md#untrack_not_db_only) · <a id="upload_too_many_parts"></a>[`upload_too_many_parts`](../reference/error-codes-catalog.md#upload_too_many_parts) · <a id="upstream"></a>[`upstream`](../reference/error-codes-catalog.md#upstream) · <a id="upstream_diverged"></a>[`upstream_diverged`](../reference/error-codes-catalog.md#upstream_diverged) · <a id="upstream_rewritten"></a>[`upstream_rewritten`](../reference/error-codes-catalog.md#upstream_rewritten)
+<a id="upstream_unknown"></a>[`upstream_unknown`](../reference/error-codes-catalog.md#upstream_unknown) · <a id="valid_time_undeclared"></a>[`valid_time_undeclared`](../reference/error-codes-catalog.md#valid_time_undeclared) · <a id="value_unavailable"></a>[`value_unavailable`](../reference/error-codes-catalog.md#value_unavailable) · <a id="vault_generation_changed"></a>[`vault_generation_changed`](../reference/error-codes-catalog.md#vault_generation_changed) · <a id="vault_lock_busy"></a>[`vault_lock_busy`](../reference/error-codes-catalog.md#vault_lock_busy) · <a id="vector_prewarm_extension_missing"></a>[`vector_prewarm_extension_missing`](../reference/error-codes-catalog.md#vector_prewarm_extension_missing) · <a id="vector_prewarm_unsupported_engine"></a>[`vector_prewarm_unsupported_engine`](../reference/error-codes-catalog.md#vector_prewarm_unsupported_engine) · <a id="vector_prewarm_wont_fit"></a>[`vector_prewarm_wont_fit`](../reference/error-codes-catalog.md#vector_prewarm_wont_fit)
+<a id="verdict_already_answered"></a>[`verdict_already_answered`](../reference/error-codes-catalog.md#verdict_already_answered) · <a id="verdict_expired"></a>[`verdict_expired`](../reference/error-codes-catalog.md#verdict_expired) · <a id="verdict_mismatch"></a>[`verdict_mismatch`](../reference/error-codes-catalog.md#verdict_mismatch) · <a id="visibility_noncanonical"></a>[`visibility_noncanonical`](../reference/error-codes-catalog.md#visibility_noncanonical) · <a id="visibility_not_applied"></a>[`visibility_not_applied`](../reference/error-codes-catalog.md#visibility_not_applied) · <a id="wakeshift_key_invalid"></a>[`wakeshift_key_invalid`](../reference/error-codes-catalog.md#wakeshift_key_invalid) · <a id="wakeshift_needs_conversation"></a>[`wakeshift_needs_conversation`](../reference/error-codes-catalog.md#wakeshift_needs_conversation) · <a id="wakeshift_not_enabled"></a>[`wakeshift_not_enabled`](../reference/error-codes-catalog.md#wakeshift_not_enabled)
+<a id="wakeshift_refused"></a>[`wakeshift_refused`](../reference/error-codes-catalog.md#wakeshift_refused) · <a id="wakeshift_shared_brain"></a>[`wakeshift_shared_brain`](../reference/error-codes-catalog.md#wakeshift_shared_brain) · <a id="wakeshift_unavailable"></a>[`wakeshift_unavailable`](../reference/error-codes-catalog.md#wakeshift_unavailable) · <a id="whole_class_prefer_unsupported"></a>[`whole_class_prefer_unsupported`](../reference/error-codes-catalog.md#whole_class_prefer_unsupported) · <a id="works_ambiguous_feed_flags"></a>[`works_ambiguous_feed_flags`](../reference/error-codes-catalog.md#works_ambiguous_feed_flags) · <a id="works_ambiguous_source"></a>[`works_ambiguous_source`](../reference/error-codes-catalog.md#works_ambiguous_source) · <a id="works_feed_not_found"></a>[`works_feed_not_found`](../reference/error-codes-catalog.md#works_feed_not_found) · <a id="works_feed_not_xml"></a>[`works_feed_not_xml`](../reference/error-codes-catalog.md#works_feed_not_xml)
+<a id="works_import_file_changed"></a>[`works_import_file_changed`](../reference/error-codes-catalog.md#works_import_file_changed) · <a id="works_owner_slug_invalid"></a>[`works_owner_slug_invalid`](../reference/error-codes-catalog.md#works_owner_slug_invalid) · <a id="works_podcast_directory_unsupported"></a>[`works_podcast_directory_unsupported`](../reference/error-codes-catalog.md#works_podcast_directory_unsupported) · <a id="works_private_feed_rejected"></a>[`works_private_feed_rejected`](../reference/error-codes-catalog.md#works_private_feed_rejected) · <a id="works_public_status_unverified"></a>[`works_public_status_unverified`](../reference/error-codes-catalog.md#works_public_status_unverified) · <a id="works_source_missing"></a>[`works_source_missing`](../reference/error-codes-catalog.md#works_source_missing) · <a id="worktree_dirty"></a>[`worktree_dirty`](../reference/error-codes-catalog.md#worktree_dirty) · <a id="worktree_refreshing"></a>[`worktree_refreshing`](../reference/error-codes-catalog.md#worktree_refreshing)
+<a id="write_capacity_backpressure"></a>[`write_capacity_backpressure`](../reference/error-codes-catalog.md#write_capacity_backpressure) · <a id="write_capacity_low"></a>[`write_capacity_low`](../reference/error-codes-catalog.md#write_capacity_low) · <a id="write_interrupted"></a>[`write_interrupted`](../reference/error-codes-catalog.md#write_interrupted) · <a id="write_outcome_unknown"></a>[`write_outcome_unknown`](../reference/error-codes-catalog.md#write_outcome_unknown) · <a id="write_quota_exhausted"></a>[`write_quota_exhausted`](../reference/error-codes-catalog.md#write_quota_exhausted) · <a id="write_quota_insufficient"></a>[`write_quota_insufficient`](../reference/error-codes-catalog.md#write_quota_insufficient) · <a id="write_scope_refused"></a>[`write_scope_refused`](../reference/error-codes-catalog.md#write_scope_refused) · <a id="writer_manifest_rescope_required"></a>[`writer_manifest_rescope_required`](../reference/error-codes-catalog.md#writer_manifest_rescope_required)
+<a id="wrong_account_consented"></a>[`wrong_account_consented`](../reference/error-codes-catalog.md#wrong_account_consented)

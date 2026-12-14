@@ -9,6 +9,7 @@
  * security boundaries.
  */
 import type { BrainEngine } from '../engine.ts';
+import { lacksRawSql } from '../engine-capabilities.ts';
 import {
   assertTransition, SOURCE_ROW_STATES, SOURCE_TRANSITIONS, TARGET_ROW_STATES, TARGET_TRANSITIONS,
   type ReplayProbeResult, type SourceRowState, type TableReceipt, type TargetRowState, type TriggerBypass,
@@ -39,7 +40,7 @@ CREATE TABLE IF NOT EXISTS persistence_graduation (
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE OR REPLACE FUNCTION gbrain_graduation_fence() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public AS $fence$
+CREATE OR REPLACE FUNCTION gbrain_graduation_fence() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $fence$
 DECLARE fence_run text;
 BEGIN
   SELECT run_id::text INTO fence_run FROM persistence_graduation WHERE singleton = 1;
@@ -115,6 +116,34 @@ export async function readGraduationRow(engine: BrainEngine, opts: { forUpdate?:
     doctor: parseJson(row.doctor),
     rollback: parseJson(row.rollback),
     graduated_at: (row.graduated_at as string | null) ?? null,
+  };
+}
+
+/**
+ * The connect gate's read of the custody row in one statement (#7147): every CLI call pays this read before its
+ * work, so it reads the row directly and treats only an undefined table (42P01, a brain before the migration) as "no
+ * row" instead of probing for the table first. Outside a transaction only: a failed statement would abort one.
+ *
+ * An engine without raw SQL (the Rust engine, decision D18) has no custody table, so it reads as "no row", the same
+ * answer as a brain before the migration. PGLite and Postgres report `raw_sql`, so they always read the table.
+ */
+export async function readGraduationConnectRow(engine: BrainEngine): Promise<Pick<GraduationRow, 'role' | 'run_id' | 'state' | 'source_data_dir'> | null> {
+  if (lacksRawSql(engine)) return null;
+  let row: Record<string, unknown> | undefined;
+  try {
+    [row] = await engine.executeRaw<Record<string, unknown>>(
+      `SELECT role, run_id::text AS run_id, state, source_data_dir FROM persistence_graduation WHERE singleton = 1`);
+  } catch (error) {
+    if ((error as { code?: unknown } | null)?.code === '42P01') return null;
+    throw error;
+  }
+  tablePresent.add(rootEngine(engine));
+  if (!row) return null;
+  return {
+    role: row.role as GraduationRow['role'],
+    run_id: String(row.run_id),
+    state: row.state as GraduationRow['state'],
+    source_data_dir: (row.source_data_dir as string | null) ?? null,
   };
 }
 

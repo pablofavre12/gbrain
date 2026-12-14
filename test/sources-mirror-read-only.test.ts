@@ -20,6 +20,8 @@ import { join } from 'node:path';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { acquireWorktree, claimWorktree, getWorktreeBinding } from '../src/core/persistence/ownership.ts';
+import { markGitDurable } from './helpers/git-fixture.ts';
+import { settleManagedGitEffects } from './helpers/managed-brain.ts';
 import { claimNextWrite } from '../src/core/persistence/journal.ts';
 import { localHostId } from '../src/core/persistence/identity.ts';
 import { preparePageMutation } from '../src/core/persistence/page-prepare.ts';
@@ -62,6 +64,8 @@ for (const backend of testBackends()) {
     async function mirror(readOnly: boolean) {
       const id = `mirror-${randomUUID().slice(0, 8)}`;
       const root = join(home, id); mkdirSync(root); git(root, 'init', '-q');
+      // GST-3743: write-back reaches a non-default checkout only when this host commits it (durable); a foreign one stays database-only.
+      markGitDurable(root);
       writeFileSync(join(root, 'TODOS.md'), TODOS);
       commit(root);
       await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
@@ -125,7 +129,10 @@ for (const backend of testBackends()) {
       const m = await mirror(false);
       await overlaySync(m);
       expect(readFileSync(join(m.root, 'TODOS.md'), 'utf8')).toContain('kept-in-brain');
-      expect(tracked(m.root)).toBe('M TODOS.md');
+      // The checkout is durable (GST-3743), so the written-back overlay is committed once its Git effect settles.
+      await settleManagedGitEffects(engine, m.id);
+      expect(tracked(m.root)).toBe('');
+      expect(git(m.root, 'show', 'HEAD:TODOS.md')).toContain('kept-in-brain');
     }), 120_000);
 
     test('a page write into a read-only mirror is stored database-only and says so; a writable source gets its file', () => withEnv({ GBRAIN_HOME: home }, async () => {
@@ -180,22 +187,20 @@ for (const backend of testBackends()) {
       expect(existsSync(join(m.root, 'notes/brain-only.md'))).toBe(false);
     }), 120_000);
 
-    test('a fact withdrawal in a read-only mirror settles its Git effect as skipped, never failed (Codex review)', () => withEnv({ GBRAIN_HOME: home }, async () => {
+    test('a fact withdrawal in a read-only mirror commits database-only with no Git or mirror effect, never failed (Codex review)', () => withEnv({ GBRAIN_HOME: home }, async () => {
       const m = await mirror(true);
       await submitPageMutation(ctx(m.id), { operation: 'put_page', params: { slug: 'people/alice-example', request_id: randomUUID(),
         content: '---\ntitle: Alice Example\ntype: person\n---\n# Alice Example\n' } });
       const [{ id }] = await engine.transaction(tx => withCoordinatedWrite(tx, [m.id], () => tx.executeRaw<{ id: number }>(
         `INSERT INTO facts (source_id, entity_slug, fact, kind, visibility, source) VALUES ($1, 'people/alice-example', 'Alice prefers mornings', 'preference', 'private', 'test')
          RETURNING id::int AS id`, [m.id]), TEST_WRITE_ATTRIBUTION));
-      const forgot = await submitForgetMutation(ctx(m.id), 'forget', { id: Number(id), request_id: randomUUID() }) as { request_id: string };
-      let effects: Array<{ kind: string; state: string; outcome: Record<string, unknown> | null }> = [];
-      for (let i = 0; i < 100; i++) {
-        effects = await engine.executeRaw(`SELECT e.kind, e.state, e.outcome FROM persistence_effects e JOIN persistence_requests r ON r.id=e.request_id
-          WHERE r.request_id=$1::uuid AND e.kind='git'`, [forgot.request_id]);
-        if (effects.length && effects.every(e => e.state !== 'queued' && e.state !== 'running')) break;
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-      expect(effects).toEqual([expect.objectContaining({ kind: 'git', state: 'committed', outcome: expect.objectContaining({ git: 'skipped', reason: 'mirror_read_only' }) })]);
+      const forgot = await submitForgetMutation(ctx(m.id), 'forget', { id: Number(id), request_id: randomUUID() }) as { request_id: string; state: string; persistence: unknown };
+      // GBRA-190 G4: a withdrawal is a page publication; a read-only mirror publishes its writes database-only, so nothing
+      // is left for a Git or withdrawal-mirror effect to do.
+      expect(forgot).toMatchObject({ state: 'committed', persistence: { mode: 'database' } });
+      const effects = await engine.executeRaw<{ kind: string }>(`SELECT e.kind FROM persistence_effects e JOIN persistence_requests r ON r.id=e.request_id
+        WHERE r.request_id=$1::uuid AND e.kind IN ('git','withdrawal-mirror')`, [forgot.request_id]);
+      expect(effects).toEqual([]);
       expect(tracked(m.root)).toBe('');
     }), 120_000);
   });

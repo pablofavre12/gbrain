@@ -1,10 +1,42 @@
 import { createHash } from 'node:crypto';
-import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, parseFactsFence, renderFactsTable, type ParsedFact } from '../facts-fence.ts';
+import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, parseFactsFence, parseFactsFenceFor, renderFactsTable, type ParsedFact } from '../facts-fence.ts';
 import type { PageWithdrawal } from '../page-state/types.ts';
 import { OperationError } from '../ops/contract.ts';
 import { normalizeLoweredClaim } from './withdrawal-schema.ts';
 
 export const WITHDRAWAL_MARKER_LIMIT = 16_384;
+export const WITHDRAWAL_LIMITS = { targets: 256, targetBytes: 1024 * 1024, scanMs: 10_000, batch: 128, matchRows: 16_384, matchBytes: 8 * 1024 * 1024 } as const;
+
+const RECOVERY = 'See docs/guides/concurrent-writes.md#withdrawal-recovery.';
+
+export function chunkJsonRows<T>(items: readonly T[], maxRows: number, maxBytes: number): T[][] | null {
+  const batches: T[][] = [];
+  let batch: T[] = [], bytes = 2;
+  for (const item of items) {
+    const rowBytes = Buffer.byteLength(JSON.stringify(item) ?? 'null', 'utf8');
+    if (rowBytes + 2 > maxBytes || maxRows < 1) return null;
+    if (batch.length >= maxRows || bytes + (batch.length ? 1 : 0) + rowBytes > maxBytes) {
+      batches.push(batch);
+      batch = [];
+      bytes = 2;
+    }
+    bytes += (batch.length ? 1 : 0) + rowBytes;
+    batch.push(item);
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
+}
+
+export function withdrawalMatchBatches<T>(items: readonly T[]): T[][] {
+  const batches = chunkJsonRows(items, WITHDRAWAL_LIMITS.matchRows, WITHDRAWAL_LIMITS.matchBytes);
+  if (batches === null) {
+    throw new OperationError('withdrawal_capacity', `A single claim row exceeds the ${WITHDRAWAL_LIMITS.matchBytes}-byte withdrawal lookup limit.`,
+      `Do not retry unchanged. Inspect the oversized row with the host operator. ${RECOVERY}`);
+  }
+  return batches;
+}
+/** A withdrawal reads a held row's `entity` cell wherever writes let it be (memory/unattributed, GST-2492). */
+const READER = { reader: true } as const;
 
 /** Preserve historical expiry and context while emitting the parser's explicit withdrawal marker. */
 export function withdrawnFact(fact: ParsedFact, date: string, reason = 'memory withdrawn'): ParsedFact {
@@ -27,7 +59,7 @@ export function withdrawalFenceBlocks(body: string): Array<{ start: number; end:
       continue;
     }
     if (!open) continue;
-    blocks.push({ start: open.start, end: marker.end, parsed: parseFactsFence(body.slice(open.start, marker.end)) });
+    blocks.push({ start: open.start, end: marker.end, parsed: parseFactsFenceFor(body.slice(open.start, marker.end), READER) });
     open = undefined;
   }
   const inline: typeof blocks = [];
@@ -67,7 +99,7 @@ function inlineCodeFenceBlocks(body: string, markers: FenceMarker[]): Array<{ st
   for (let i = 0; i < markers.length; i++) {
     const begin = markers[i], end = markers[i + 1];
     if (begin.kind !== 'begin' || end?.kind !== 'end' || !(begin.inlineCode || end.inlineCode)) continue;
-    const parsed = parseFactsFence(body.slice(begin.start, end.end));
+    const parsed = parseFactsFenceFor(body.slice(begin.start, end.end), READER);
     if (parsed.facts.length || parsed.warnings.length) blocks.push({ start: begin.start, end: end.end, parsed });
   }
   return blocks;
@@ -94,7 +126,7 @@ export function ambiguousWithdrawalFenceSegments(body: string): string[] {
       continue;
     }
     const segment = body.slice(open.start, marker.end);
-    if (parseFactsFence(segment).warnings.length) segments.push(segment);
+    if (parseFactsFenceFor(segment, READER).warnings.length) segments.push(segment);
     boundary = marker.end;
     open = undefined;
   }
@@ -123,6 +155,28 @@ export function fenceClaimHashes(normalizedTexts: readonly string[]): string[] {
     }
   }
   return [...hashes];
+}
+
+/**
+ * Wave B: the per-segment form of the overlay's block walk. A segment is overlaid alone (`overlayWithdrawalBody` over
+ * its text, so the WITHDRAWAL_MARKER_LIMIT applies to one segment), which is exact for every block inside it: the
+ * segmenter never cuts inside a fence block except at a forced cut. Returns the runs of a block a forced cut splits,
+ * which a lone segment cannot overlay: `[0, head)`, the end of a block opened in an earlier segment (`entryOpen`), and
+ * `[tail, length)`, a block still open at the segment's end (`tail = 0` when the whole segment is inside one).
+ */
+export function partialFenceRuns(text: string, entryOpen: boolean): { head: number; tail: number } {
+  let open: number | null = entryOpen ? -1 : null;
+  let head = 0;
+  for (const marker of literalFenceMarkers(text)) {
+    if (marker.kind === 'begin') {
+      if (!marker.inlineCode) open = marker.start;
+      continue;
+    }
+    if (open === null) continue;
+    if (open === -1) head = marker.end;
+    open = null;
+  }
+  return { head, tail: open === null ? text.length : Math.max(open, 0) };
 }
 
 /** Apply hashes from DB-normalized companion text to the original Markdown. */

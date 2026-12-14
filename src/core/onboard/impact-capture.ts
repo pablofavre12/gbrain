@@ -27,6 +27,7 @@ import type { BrainEngine } from './../engine.ts';
 import type { RemediationStep } from '../remediation-step.ts';
 import { loadOrphanPolicyOverrides, shouldExcludeFromOrphanReporting } from '../orphan-policy.ts';
 import { LINK_COVERAGE_FEATURE, TIMELINE_COVERAGE_FEATURE, visibleEntityCoverageSql } from './checks.ts';
+import { resolveEntityTypes } from '../schema-pack/entity-types.ts';
 
 export type MetricName =
   | 'orphan_count'
@@ -99,7 +100,10 @@ export async function captureMetric(
       case 'entity_link_coverage':
       case 'timeline_coverage': {
         const feature = metric === 'entity_link_coverage' ? LINK_COVERAGE_FEATURE : TIMELINE_COVERAGE_FEATURE;
-        const [row] = await engine.executeRaw<{ sample_size: number; matched: number }>(visibleEntityCoverageSql(feature));
+        const entityTypes = await resolveEntityTypes(engine, null);
+        if (entityTypes.status === 'pack_unavailable') return null;
+        const sql = visibleEntityCoverageSql(feature, entityTypes.filter);
+        const [row] = await engine.executeRaw<{ sample_size: number; matched: number }>(sql.text, sql.params);
         const population = Number(row?.sample_size ?? 0);
         // An empty population is vacuously covered.
         return population === 0 ? 1 : Number(row?.matched ?? 0) / population;
@@ -132,26 +136,19 @@ export async function writeImpactLogRow(
   details?: Record<string, unknown>,
 ): Promise<void> {
   try {
-    await engine.executeRaw(
-      `INSERT INTO migration_impact_log (
-         remediation_id, metric_name, metric_before, metric_after,
-         job_id, source_id, brain_id, started_at, idempotency_key,
-         applied_by, details
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::jsonb)`,
-      [
-        attribution.remediation_id,
-        metricName,
-        metricBefore,
-        metricAfter,
-        attribution.job_id ?? null,
-        attribution.source_id ?? null,
-        attribution.brain_id ?? null,
-        attribution.started_at ?? new Date().toISOString(),
-        attribution.idempotency_key ?? null,
-        attribution.applied_by ?? null,
-        JSON.stringify(details ?? {}),
-      ],
-    );
+    await engine.insertImpactLogRow({
+      remediation_id: attribution.remediation_id,
+      metric_name: metricName,
+      metric_before: metricBefore,
+      metric_after: metricAfter,
+      job_id: attribution.job_id ?? null,
+      source_id: attribution.source_id ?? null,
+      brain_id: attribution.brain_id ?? null,
+      started_at: attribution.started_at ?? new Date().toISOString(),
+      idempotency_key: attribution.idempotency_key ?? null,
+      applied_by: attribution.applied_by ?? null,
+      details: details ?? {},
+    });
   } catch (err) {
     process.stderr.write(
       `[impact-capture] failed to write log row for ${attribution.remediation_id}: ${err instanceof Error ? err.message : String(err)}\n`,

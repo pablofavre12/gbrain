@@ -73,7 +73,8 @@ describe('chat touchpoint — recipe registry', () => {
     // predicate: Claude Code caches automatically on every model it routes,
     // `--print` runs included. See the recipe for the measurement and
     // test/ai/recipe-claude-cli-prompt-cache.test.ts for the behavior.
-    const ALWAYS_CACHES = new Set(['anthropic', 'deepseek', 'llama-server', 'claude-cli']);
+    // Particle caches prompts server-side and bills cached input separately.
+    const ALWAYS_CACHES = new Set(['anthropic', 'deepseek', 'llama-server', 'claude-cli', 'particle']);
     for (const r of listRecipes()) {
       if (!r.touchpoints.chat) continue;
       const flag = r.touchpoints.chat.supports_prompt_cache;
@@ -234,9 +235,9 @@ describe('chat touchpoint — model resolver + aliases (Codex F-OV-5)', () => {
 describe('chat touchpoint — gateway config plumbing', () => {
   beforeEach(() => resetGateway());
 
-  test('default chat_model is anthropic:claude-sonnet-4-6', () => {
+  test('default chat_model is anthropic:claude-sonnet-5-5', () => {
     configureGateway({ env: {} });
-    expect(getChatModel()).toBe('anthropic:claude-sonnet-4-6');
+    expect(getChatModel()).toBe('anthropic:claude-sonnet-5-5');
   });
 
   test('explicit chat_model overrides the default', () => {

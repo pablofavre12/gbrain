@@ -75,6 +75,8 @@ export const CHRONICLE_REASONS = {
     meaning: () => 'The page body is under 80 characters, too short to hold events.' },
   dream_generated: { stage: 'decision',
     meaning: () => 'Dream-generated pages are never mined for events.' },
+  page_body_segmented: { stage: 'decision',
+    meaning: () => 'An earlier release skipped this page: its body is over the 24 MiB single-string ceiling and is stored in segments. This release reads segmented pages, so the next revision or a backfill extracts it.' },
   no_write_decision: { stage: 'discovery',
     meaning: () => 'This revision has no recorded write decision (written by an older binary or before this release activated), so only a trusted backfill extracts it.',
     fix: backfill('agent', FIX_BY_BACKFILL) },
@@ -82,6 +84,11 @@ export const CHRONICLE_REASONS = {
     meaning: () => 'The page is no longer a meeting, conversation or calendar page, so the events extracted from it were retired.' },
   already_extracted: { stage: 'decision',
     meaning: () => 'This exact content was already extracted; its events are current, so no new call is made.' },
+  judge_input_unchanged: { stage: 'execution',
+    meaning: () => 'Nothing the extraction reads changed since the page was last extracted (for example only text past a long page\'s first 12,000 characters changed), so the earlier events are current and no new call is made.' },
+  judge_input_failed: { stage: 'execution',
+    meaning: () => 'Earlier revisions of the page already spent every extraction attempt on exactly this text without publishing events (the judge\'s answer was cut off, unreadable, malformed or over the per-page spend cap), so it is not paid for again until the text extraction reads changes.',
+    fix: backfill('agent', 'After fixing the cause the earlier failure named (doctor auto_chronicle), preview and backfill the page if the user agrees to one more paid chat call.') },
   superseded: { stage: 'execution',
     meaning: () => 'A newer revision replaced this content before extraction ran; the newer revision carries its own decision.' },
   daily_limit: { stage: 'execution',
@@ -143,7 +150,7 @@ export const CHRONICLE_REASONS = {
 export type ChronicleReasonCode = keyof typeof CHRONICLE_REASONS;
 
 /** Eligibility reasons for pages that are not chronicle-shaped: the receipt omits the field for them. */
-const NOT_CHRONICLE_SHAPED = /^(kind:|diary_excluded$|event_self$|subagent_scratch$)/;
+const NOT_CHRONICLE_SHAPED = /^(kind:|diary_excluded$|event_self$|subagent_scratch$|retired_page$)/;
 
 /**
  * The write-time decision (ledger.ts `decideChronicle`): `pending` with no reason is

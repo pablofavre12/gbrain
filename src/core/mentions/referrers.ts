@@ -24,17 +24,19 @@ import { pageAclFilter } from '../search/page-acl.ts';
  */
 
 import type { BrainEngine } from '../engine.ts';
-import { privateLinkOriginFilterFragment, privatePagesFilterFragment, privatePagesFilterFragmentFast } from '../search/private-visibility.ts';
+import { boundedBodyPrefixSql } from '../page-window/bounded-lead.ts';
+import { privatePagesFilterFastForCaller, privatePagesFilterForCaller, privateLinkOriginFilterForCaller } from '../search/private-visibility.ts';
 import { isIdentityUnionEnabled, listEntityIdentities } from '../entity-identity.ts';
 import { stripTakesFence } from '../takes-fence.ts';
 import { stripFactsFence } from '../facts-fence.ts';
 import { redactFindings } from '../secret-scan.ts';
 import { typeAliasPairs, type PackTypes } from './policy.ts';
 import { quarantineFilterFragment, isQuarantined } from '../quarantine.ts';
-import { activationSuppressedSql, pageEligibleSql } from '../eligibility/sql.ts';
+import { activationSuppressedSql, pageEligibleSql, rederiveHiddenSql } from '../eligibility/sql.ts';
 import { trustFields, type TrustFields } from '../eligibility/labels.ts';
 import type { ReadEligibility } from '../eligibility/policy.ts';
 import { pageReadFilter } from '../search/read-policy-sql.ts';
+import { temporalLinkJoinSql } from '../link-validity.ts';
 
 export const PREVIEW_CHARS = 160;
 export const GROUP_ROW_CAP = 10;
@@ -79,9 +81,9 @@ interface RawRow { id: number; slug: string; source_id: string; type: string | n
   trust_tier: string; write_origin: unknown; flagged: boolean; frontmatter: Record<string, unknown> | null }
 
 /** The entity page plus, under `entity_identity.union`, its identity co-members. */
-async function targetPages(engine: BrainEngine, scope: ReferrerScope): Promise<{ sources: string[]; slugs: string[] }> {
+async function targetPages(engine: BrainEngine, scope: ReferrerScope, union?: boolean): Promise<{ sources: string[]; slugs: string[] }> {
   const targets = [{ slug: scope.slug, source_id: scope.sourceId }];
-  if (await isIdentityUnionEnabled(engine)) {
+  if (union ?? await isIdentityUnionEnabled(engine)) {
     try {
       const members = await listEntityIdentities(engine, { slug: scope.slug, slugSourceId: scope.sourceId, sourceId: scope.sourceId,
         allowedSources: scope.referrerSources, aclSubjectIds: scope.aclSubjectIds, excludePrivate: scope.excludePrivate });
@@ -99,23 +101,42 @@ async function targetPages(engine: BrainEngine, scope: ReferrerScope): Promise<{
  * ids are collected once in `refs`, so a hub with thousands of inbound links
  * costs one hashed membership test per candidate page.
  */
-function referrersCte(scope: ReferrerScope, params: unknown[]): string {
-  const originPolicy = pageReadFilter('origin', { sourceIds: scope.referrerSources,
-    aclSubjectIds: scope.aclSubjectIds, excludePrivate: scope.excludePrivate,
+/**
+ * The caller's read filters, shared by the single-target CTE, its batched
+ * variant and the record metadata read. Policy values are appended to
+ * `params` (bound, never inlined). A link counts only when its origin is
+ * absent or readable under the caller's full policy (source grant, ACL,
+ * liveness, eligibility); targets and referrers carry the page ACL and the
+ * archived-source check.
+ */
+function referrerFilters(scope: Pick<ReferrerScope, 'excludePrivate' | 'eligibility' | 'includeQuarantined' | 'aclSubjectIds' | 'referrerSources'>, params: unknown[]) {
+  const originPolicy = pageReadFilter('o', { sourceIds: scope.referrerSources,
+    aclSubjectIds: scope.aclSubjectIds, excludePrivate: scope.excludePrivate, includeQuarantined: scope.includeQuarantined,
     minTrust: scope.eligibility?.floor, suppressFlagged: scope.eligibility?.suppressFlagged }, params, true);
-  const targetPriv = scope.excludePrivate ? ` AND ${privatePagesFilterFragment('t')}` : '';
-  const linkPriv = scope.excludePrivate ? ` AND ${privateLinkOriginFilterFragment('l')}` : '';
-  const pagePriv = scope.excludePrivate ? ` AND ${privatePagesFilterFragmentFast('f')}` : '';
-  const pageTrust = ` AND ${pageEligibleSql('f', scope.eligibility)}${scope.includeQuarantined ? '' : ` AND ${quarantineFilterFragment('f')}`}`;
+  let acl = (_alias: string) => '';
+  if (scope.aclSubjectIds !== undefined) {
+    params.push(scope.aclSubjectIds);
+    const at = `$${params.length}`;
+    acl = (alias: string) => ` AND ${pageAclFilter(alias, at)}`;
+  }
+  const live = (alias: string) => ` AND EXISTS (SELECT 1 FROM sources ${alias}_source WHERE ${alias}_source.id = ${alias}.source_id AND NOT ${alias}_source.archived)`;
+  return {
+    targetPriv: (scope.excludePrivate ? ` AND ${privatePagesFilterForCaller('t')}` : '') + live('t') + acl('t'),
+    linkPriv: ` AND (l.origin_page_id IS NULL OR EXISTS (SELECT 1 FROM pages o WHERE o.id = l.origin_page_id AND ${originPolicy}))`
+      + (scope.excludePrivate ? ` AND ${privateLinkOriginFilterForCaller('l')}` : ''),
+    pagePriv: (scope.excludePrivate ? ` AND ${privatePagesFilterFastForCaller('f')}` : '') + live('f') + acl('f'),
+    pageTrust: ` AND ${pageEligibleSql('f', scope.eligibility)}${scope.includeQuarantined ? '' : ` AND ${quarantineFilterFragment('f')}`}`,
+  };
+}
+
+function referrersCte(scope: ReferrerScope, params: unknown[]): string {
+  const { targetPriv, linkPriv, pagePriv, pageTrust } = referrerFilters(scope, params);
   return `WITH tgt AS MATERIALIZED (
       SELECT t.id FROM pages t JOIN unnest($1::text[], $2::text[]) AS k(s, g) ON t.source_id = k.s AND t.slug = k.g
-       WHERE t.deleted_at IS NULL${targetPriv}
-         AND EXISTS (SELECT 1 FROM sources source WHERE source.id=t.source_id AND NOT source.archived)
-         AND ($6::text[] IS NULL OR ${pageAclFilter('t', `$6`)})
+       WHERE t.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 't')}${targetPriv}
     ),
     refs AS MATERIALIZED (
       SELECT DISTINCT l.from_page_id AS id FROM links l WHERE l.to_page_id IN (SELECT id FROM tgt)${linkPriv}
-        AND (l.origin_page_id IS NULL OR EXISTS (SELECT 1 FROM pages origin WHERE origin.id=l.origin_page_id AND ${originPolicy}))
     ),
     typed AS MATERIALIZED (
       SELECT f.id, f.slug, f.source_id, f.type,
@@ -123,10 +144,8 @@ function referrersCte(scope: ReferrerScope, params: unknown[]): string {
              COALESCE(($5::text[])[array_position($4::text[], f.type)], NULLIF(f.type, ''), 'untyped') AS canonical_type
         FROM pages f
        WHERE f.id IN (SELECT id FROM refs)
-         AND f.deleted_at IS NULL AND f.source_id = ANY($3::text[])
-         AND EXISTS (SELECT 1 FROM sources source WHERE source.id=f.source_id AND NOT source.archived)
+         AND f.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'f')} AND f.source_id = ANY($3::text[])
          AND f.id NOT IN (SELECT id FROM tgt)${pagePriv}${pageTrust}
-         AND ($6::text[] IS NULL OR ${pageAclFilter('f', `$6`)})
     )`;
 }
 
@@ -144,7 +163,7 @@ function preview(body: string | null, keep: ('private' | 'world')[]): string {
 
 /** Read content after the bounded selection, within its authorization snapshot. */
 function contentFields(): string {
-  return `p.title, left(p.compiled_truth, 4000) AS body,
+  return `p.title, left(${boundedBodyPrefixSql('p')}, 4000) AS body,
     CASE WHEN p.effective_date IS NULL THEN 'updated_at' ELSE COALESCE(p.effective_date_source, 'effective_date') END AS date_source,
     p.trust_tier, p.write_origin, ${activationSuppressedSql('pages', 'p')} AS flagged, p.frontmatter`;
 }
@@ -179,7 +198,7 @@ export function decodeCursor(cursor: string): [string | null, string, string] | 
 export async function referrerTypes(engine: BrainEngine, scope: ReferrerScope): Promise<string[]> {
   const t = await targetPages(engine, scope);
   const pairs = typeAliasPairs(scope.pack);
-  const params: unknown[] = [t.sources, t.slugs, scope.referrerSources, pairs.stored, pairs.canonical, scope.aclSubjectIds ?? null];
+  const params: unknown[] = [t.sources, t.slugs, scope.referrerSources, pairs.stored, pairs.canonical];
   const cte = referrersCte(scope, params);
   const rows = await engine.executeRaw<{ canonical_type: string; type: string | null }>(
     `${cte} SELECT DISTINCT canonical_type, type FROM typed`, params);
@@ -188,11 +207,11 @@ export async function referrerTypes(engine: BrainEngine, scope: ReferrerScope): 
 
 /** One page of referring pages (newest first), optionally of one type. */
 export async function readReferrerPage(engine: BrainEngine, scope: ReferrerScope,
-  opts: { type?: string; limit: number; cursor?: [string | null, string, string] | null }): Promise<{ rows: ReferenceRow[]; total: number; truncated: boolean; cursor: string | null }> {
+  opts: { type?: string; limit: number; cursor?: [string | null, string, string] | null; recordMetadata?: boolean; pageStatus?: boolean }): Promise<{ rows: Array<ReferenceRow & RecordMetadata>; total: number; truncated: boolean; cursor: string | null }> {
   const t = await targetPages(engine, scope);
   const pairs = typeAliasPairs(scope.pack);
-  const params: unknown[] = [t.sources, t.slugs, scope.referrerSources, pairs.stored, pairs.canonical, scope.aclSubjectIds ?? null, opts.type ?? null];
-  const typeFilter = `($7::text IS NULL OR canonical_type = $7 OR type = $7)`;
+  const params: unknown[] = [t.sources, t.slugs, scope.referrerSources, pairs.stored, pairs.canonical, opts.type ?? null];
+  const typeFilter = `($6::text IS NULL OR canonical_type = $6 OR type = $6)`;
   const cte = referrersCte(scope, params);
   const [count] = await engine.executeRaw<{ n: number }>(`${cte} SELECT count(*)::int AS n FROM typed WHERE ${typeFilter}`, params);
   let after = '';
@@ -212,7 +231,15 @@ export async function readReferrerPage(engine: BrainEngine, scope: ReferrerScope
        FROM selected s JOIN pages p ON p.id=s.id
       ORDER BY s.d DESC NULLS LAST, s.source_id, s.slug`, params);
   const truncated = raw.length > opts.limit;
-  const rows = hydrate(raw.slice(0, opts.limit), scope.keepVisibility);
+  const page = raw.slice(0, opts.limit);
+  const rows: Array<ReferenceRow & RecordMetadata> = hydrate(page, scope.keepVisibility);
+  if (opts.recordMetadata) {
+    const meta = await readRecordMetadata(engine, page.map(r => Number(r.id)), scope);
+    page.forEach((r, i) => Object.assign(rows[i]!, meta.get(Number(r.id)) ?? {}));
+  } else if (opts.pageStatus) {
+    const status = await readPageStatusByRef(engine, rows, scope);
+    rows.forEach(r => { const value = status.get(`${r.source_id}:${r.slug}`); if (value) r.page_status = value; });
+  }
   return { rows, total: Number(count?.n ?? 0), truncated, cursor: truncated ? encodeCursor(rows[rows.length - 1]!) : null };
 }
 
@@ -231,7 +258,7 @@ export interface ReferenceGroup {
 export async function readReferrerGroups(engine: BrainEngine, scope: ReferrerScope): Promise<{ total: number; groups: ReferenceGroup[] }> {
   const t = await targetPages(engine, scope);
   const pairs = typeAliasPairs(scope.pack);
-  const params: unknown[] = [t.sources, t.slugs, scope.referrerSources, pairs.stored, pairs.canonical, scope.aclSubjectIds ?? null, GROUP_ROW_CAP];
+  const params: unknown[] = [t.sources, t.slugs, scope.referrerSources, pairs.stored, pairs.canonical, GROUP_ROW_CAP];
   const cte = referrersCte(scope, params);
   // Per-type totals by hash aggregate, then a bounded top-N per type (no full sort of the referrers).
   const raw = await engine.executeRaw<RawRow>(
@@ -239,7 +266,7 @@ export async function readReferrerGroups(engine: BrainEngine, scope: ReferrerSco
      counts AS (SELECT canonical_type, count(*)::int AS n FROM typed GROUP BY canonical_type)
      SELECT x.id, x.slug, x.source_id, x.type, c.canonical_type, ${dateText('x.d')} AS d, c.n AS gtotal, ${contentFields()}
        FROM counts c CROSS JOIN LATERAL (
-         SELECT * FROM typed t WHERE t.canonical_type = c.canonical_type ORDER BY t.d DESC NULLS LAST, t.source_id, t.slug LIMIT $7
+         SELECT * FROM typed t WHERE t.canonical_type = c.canonical_type ORDER BY t.d DESC NULLS LAST, t.source_id, t.slug LIMIT $6
        ) x JOIN pages p ON p.id=x.id
       ORDER BY c.canonical_type, x.d DESC NULLS LAST, x.source_id, x.slug`,
     params);
@@ -263,3 +290,278 @@ export async function readReferrerGroups(engine: BrainEngine, scope: ReferrerSco
   return { total: groups.reduce((n, g) => n + g.total, 0), groups };
 }
 
+
+// ---------------------------------------------------------------------------
+// Records: the referring pages of enrolled record types, for many entities at once
+// ---------------------------------------------------------------------------
+
+/** Record rows per target page (all of them when it has this many or fewer). */
+export const RECORD_ROWS_PER_TARGET = 5;
+/** Record rows per call, allotted to target pages in input order. */
+export const RECORD_ROWS_PER_CALL = 24;
+/** `amends` / `supersedes` entries kept per record row. */
+export const RECORD_LINKS_CAP = 5;
+/** A frontmatter `status` longer than this, or not a string, is not shown. */
+export const PAGE_STATUS_MAX_CHARS = 40;
+
+/** The metadata a record row adds to a referring page; shared by the record view and its `get_backlinks` continuation. */
+export interface RecordMetadata {
+  /** The page's own frontmatter `status` (a string up to PAGE_STATUS_MAX_CHARS), only when set. */
+  page_status?: string;
+  /** Records this page amends (an `amends` link), each with the terms-start date its link records (`since`), when recorded. */
+  amends?: Array<{ slug: string; since?: string }>;
+  /** Records this page replaces as a whole (a `supersedes` link). */
+  supersedes?: Array<{ slug: string }>;
+}
+
+/** One record: the referring page, its own date labeled as a page date with its source, and its record metadata. */
+export interface RecordRow extends RecordMetadata {
+  slug: string;
+  title: string;
+  /** The page's own date (when it was written or dated), not when its terms take effect. */
+  date: string | null;
+  date_source: string;
+}
+
+export interface RecordGroupRaw {
+  canonical_type: string;
+  total: number;
+  rows: RecordRow[];
+  /** The cursor that continues this type after the last shown row (null when no row is shown). */
+  cursor: string | null;
+  /** Why rows < total: the per-page cap, or the per-call cap (an earlier entity in the call took the rows). */
+  capped?: 'per_page' | 'per_call';
+}
+
+export interface TargetReferences {
+  /** Distinct referring pages, every type (the card's `referenced_by_count`). */
+  referenced_by_count: number;
+  /** Record groups, one per enrolled type with at least one record, newest group first. Absent when nothing is enrolled. */
+  records?: RecordGroupRaw[];
+}
+
+export interface RecordTarget { slug: string; sourceId: string }
+
+/** Enrolled types as pack-canonical types (a stored alias maps to its type), in enrollment order. */
+export function canonicalRecordTypes(types: string[], pack: PackTypes | null): string[] {
+  const pairs = typeAliasPairs(pack);
+  return [...new Set(types.map(t => pairs.canonical[pairs.stored.indexOf(t)] ?? t))];
+}
+
+/**
+ * The batched variant of `referrersCte`: the same membership, filters and
+ * date, with a target index `i` on every row so many entities are read in
+ * one statement. Params $1..$3 are the targets (sources, slugs, indexes);
+ * $4 referrer sources; $5/$6 the stored type aliases and their canonical types; $7 the
+ * record types. The caller's policy values are appended after the caller's own params.
+ */
+function referrersCteBatched(scope: Pick<ReferrerScope, 'excludePrivate' | 'eligibility' | 'includeQuarantined' | 'aclSubjectIds' | 'referrerSources'>,
+  params: unknown[]): string {
+  const { targetPriv, linkPriv, pagePriv, pageTrust } = referrerFilters(scope, params);
+  return `WITH tgt AS MATERIALIZED (
+      SELECT k.i, t.id FROM pages t JOIN unnest($1::text[], $2::text[], $3::int[]) AS k(s, g, i) ON t.source_id = k.s AND t.slug = k.g
+       WHERE t.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 't')}${targetPriv}
+    ),
+    refs AS MATERIALIZED (
+      SELECT DISTINCT tg.i, l.from_page_id AS id FROM links l JOIN tgt tg ON l.to_page_id = tg.id WHERE true${linkPriv}
+    ),
+    typed AS MATERIALIZED (
+      SELECT r.i, f.id, f.slug, f.source_id, f.type,
+             COALESCE(f.effective_date, f.updated_at) AS d,
+             COALESCE(($6::text[])[array_position($5::text[], f.type)], NULLIF(f.type, ''), 'untyped') AS canonical_type
+        FROM refs r JOIN pages f ON f.id = r.id
+       WHERE f.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'f')} AND f.source_id = ANY($4::text[])
+         AND NOT EXISTS (SELECT 1 FROM tgt x WHERE x.i = r.i AND x.id = f.id)${pagePriv}${pageTrust}
+    )`;
+}
+
+/** A frontmatter `status` as `page_status`: a string, trimmed, at most PAGE_STATUS_MAX_CHARS; anything else is not shown. */
+export function pageStatusValue(raw: unknown): string | undefined {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  return value && value.length <= PAGE_STATUS_MAX_CHARS ? value : undefined;
+}
+
+/**
+ * F3: `page_status` of live pages by `(source_id, slug)`, keyed
+ * `source_id:slug`, one statement. A private page (for an untrusted caller)
+ * or a quarantined page (unless the caller may read quarantined pages) gets
+ * none.
+ */
+export async function readPageStatusByRef(engine: BrainEngine, refs: Array<{ source_id: string; slug: string }>,
+  scope: { excludePrivate: boolean; includeQuarantined?: boolean; aclSubjectIds?: string[] }): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (!refs.length) return out;
+  const params: unknown[] = [refs.map(r => r.source_id), refs.map(r => r.slug)];
+  const priv = scope.excludePrivate ? ` AND ${privatePagesFilterForCaller('p')}` : '';
+  const quarantine = scope.includeQuarantined ? '' : ` AND ${quarantineFilterFragment('p')}`;
+  let acl = '';
+  if (scope.aclSubjectIds !== undefined) {
+    params.push(scope.aclSubjectIds);
+    acl = ` AND ${pageAclFilter('p', `$${params.length}`)}`;
+  }
+  const rows = await engine.executeRaw<{ source_id: string; slug: string; status: unknown }>(
+    `SELECT p.source_id, p.slug, p.frontmatter->'status' AS status
+       FROM pages p JOIN unnest($1::text[], $2::text[]) AS u(s, g) ON p.source_id = u.s AND p.slug = u.g
+      WHERE p.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'p')} AND p.frontmatter ? 'status'${priv}${quarantine}${acl}`,
+    params);
+  for (const row of rows) {
+    const value = pageStatusValue(row.status);
+    if (value) out.set(`${row.source_id}:${row.slug}`, value);
+  }
+  return out;
+}
+
+/**
+ * The record metadata of referring pages: `page_status` from frontmatter,
+ * `amends` and `supersedes` links to pages the caller can see (targets in the
+ * caller's referrer sources, link origins under the same privacy rule as the
+ * referrer read), and each amends link's
+ * `since` from the temporal relationship state the caller may read (derived
+ * from readable evidence only for restricted callers, so a date whose only
+ * evidence is private or ACL-hidden stays hidden).
+ */
+export async function readRecordMetadata(engine: BrainEngine, pageIds: number[],
+  scope: Pick<ReferrerScope, 'referrerSources' | 'excludePrivate' | 'includeQuarantined' | 'aclSubjectIds' | 'eligibility'>): Promise<Map<number, RecordMetadata>> {
+  const out = new Map<number, RecordMetadata>();
+  if (!pageIds.length) return out;
+  const params: unknown[] = [pageIds, scope.referrerSources];
+  const { linkPriv, targetPriv } = referrerFilters(scope, params);
+  const temporal = temporalLinkJoinSql('l', { aclSubjectIds: scope.aclSubjectIds, excludePrivate: scope.excludePrivate }, params);
+  const targetQuarantine = scope.includeQuarantined ? '' : ` AND ${quarantineFilterFragment('t')}`;
+  const [status, links] = await Promise.all([
+    engine.executeRaw<{ id: number; status: unknown }>(`SELECT id, frontmatter->'status' AS status FROM pages WHERE id = ANY($1::int[]) AND ${rederiveHiddenSql('pages', 'pages')}`, [pageIds]),
+    engine.executeRaw<{ from_id: number; slug: string; link_type: string; since: string | null }>(
+      `SELECT DISTINCT l.from_page_id AS from_id, t.slug, l.link_type,
+              CASE WHEN l.link_type = 'amends' THEN to_char(lr_t.first_start, 'YYYY-MM-DD') END AS since
+         FROM links l JOIN pages f ON f.id = l.from_page_id AND ${rederiveHiddenSql('pages', 'f')}
+         JOIN pages t ON t.id = l.to_page_id AND t.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 't')} AND t.source_id = ANY($2::text[])${targetPriv}${targetQuarantine}
+         ${temporal}
+        WHERE l.from_page_id = ANY($1::int[]) AND l.link_type IN ('amends', 'supersedes')${linkPriv}
+        ORDER BY l.from_page_id, t.slug`, params).catch(() => []),
+  ]);
+  for (const row of status) {
+    const value = pageStatusValue(row.status);
+    if (value) out.set(Number(row.id), { page_status: value });
+  }
+  for (const link of links) {
+    const id = Number(link.from_id);
+    const meta = out.get(id) ?? {};
+    if (link.link_type === 'amends') {
+      const list = meta.amends ?? [];
+      const existing = list.find(a => a.slug === link.slug);
+      if (existing) { if (!existing.since && link.since) existing.since = link.since; }
+      else if (list.length < RECORD_LINKS_CAP) list.push({ slug: link.slug, ...(link.since ? { since: link.since } : {}) });
+      meta.amends = list;
+    } else {
+      const list = meta.supersedes ?? [];
+      if (!list.some(s => s.slug === link.slug) && list.length < RECORD_LINKS_CAP) list.push({ slug: link.slug });
+      meta.supersedes = list;
+    }
+    out.set(id, meta);
+  }
+  return out;
+}
+
+interface RecordCandidate { i: number; id: number; slug: string; source_id: string; canonical_type: string; d: string | null }
+
+/**
+ * `referenced_by_count` and the enrolled-type records of many target pages in
+ * one batched read. Each target expands like the single-target read (its
+ * identity co-members under `entity_identity.union`), and its rows, totals
+ * and cursors equal `readReferrerPage(…, { type })` for that target: records
+ * are filtered by type inside the membership query, before ORDER BY, LIMIT
+ * and hydration. Rows per target are capped at RECORD_ROWS_PER_TARGET, newest
+ * page date first across the target's record types; the call cap is applied
+ * after, in target order, before hydration. Targets repeating a page reuse
+ * its result without taking more of the call cap.
+ */
+export async function readTargetReferences(engine: BrainEngine,
+  scope: Omit<ReferrerScope, 'slug' | 'sourceId'>, targets: RecordTarget[],
+  opts: { recordTypes: string[]; perTarget?: number; perCall?: number; isExpired?: () => boolean }): Promise<TargetReferences[]> {
+  const keyOf = (t: RecordTarget) => `${t.sourceId}\0${t.slug}`;
+  const unique: RecordTarget[] = [];
+  const index = new Map<string, number>();
+  for (const t of targets) if (!index.has(keyOf(t))) { index.set(keyOf(t), unique.length); unique.push(t); }
+  if (!unique.length) return [];
+  const union = await isIdentityUnionEnabled(engine);
+  const expanded = await Promise.all(unique.map(t => targetPages(engine, { ...scope, slug: t.slug, sourceId: t.sourceId }, union)));
+  const sources: string[] = [];
+  const slugs: string[] = [];
+  const idx: number[] = [];
+  expanded.forEach((e, i) => e.slugs.forEach((slug, j) => { sources.push(e.sources[j]!); slugs.push(slug); idx.push(i); }));
+  const pairs = typeAliasPairs(scope.pack);
+  const recordTypes = canonicalRecordTypes(opts.recordTypes, scope.pack);
+  const base = [sources, slugs, idx, scope.referrerSources, pairs.stored, pairs.canonical];
+  const expired = () => opts.isExpired?.() === true;
+  const countParams: unknown[] = [...base, recordTypes];
+  const countCte = referrersCteBatched(scope, countParams);
+  const counts = await engine.executeRaw<{ i: number; canonical_type: string | null; n: number }>(
+    `${countCte}
+     SELECT i, NULL::text AS canonical_type, count(*)::int AS n FROM typed GROUP BY i
+     UNION ALL
+     SELECT i, canonical_type, count(*)::int AS n FROM typed WHERE canonical_type = ANY($7::text[]) GROUP BY i, canonical_type`,
+    countParams);
+  if (expired()) throw new ReferencesDeadlineError();
+  const perTarget = opts.perTarget ?? RECORD_ROWS_PER_TARGET;
+  const candidateParams: unknown[] = [...base, recordTypes, perTarget];
+  const candidates = recordTypes.length ? await engine.executeRaw<RecordCandidate>(
+    `${referrersCteBatched(scope, candidateParams)}
+     SELECT x.i, x.id, x.slug, x.source_id, x.canonical_type, ${dateText('x.d')} AS d
+       FROM (SELECT DISTINCT i FROM tgt) q CROSS JOIN LATERAL (
+         SELECT * FROM typed t WHERE t.i = q.i AND t.canonical_type = ANY($7::text[])
+          ORDER BY t.d DESC NULLS LAST, t.source_id, t.slug LIMIT $8
+       ) x
+      ORDER BY x.i, x.d DESC NULLS LAST, x.source_id, x.slug`, candidateParams) : [];
+  if (expired()) throw new ReferencesDeadlineError();
+  let left = opts.perCall ?? RECORD_ROWS_PER_CALL;
+  const kept: RecordCandidate[] = [];
+  const callCut = new Set<number>();
+  for (let i = 0; i < unique.length; i++) {
+    const mine = candidates.filter(c => Number(c.i) === i);
+    const rows = mine.slice(0, Math.max(0, left));
+    if (rows.length < mine.length) callCut.add(i);
+    left -= rows.length;
+    kept.push(...rows);
+  }
+  const hydrated = await hydrateRecords(engine, kept, scope);
+  if (expired()) throw new ReferencesDeadlineError();
+  const results = unique.map((_, i): TargetReferences => {
+    const total = counts.find(c => Number(c.i) === i && c.canonical_type === null)?.n ?? 0;
+    if (!recordTypes.length) return { referenced_by_count: Number(total) };
+    const typeTotals = counts.filter(c => Number(c.i) === i && c.canonical_type !== null);
+    const mine = kept.map((k, j) => ({ k, row: hydrated[j]! })).filter(x => Number(x.k.i) === i);
+    const groups = typeTotals.map((c): RecordGroupRaw & { newest: string } => {
+      const shown = mine.filter(x => x.k.canonical_type === c.canonical_type);
+      const last = shown[shown.length - 1]?.k;
+      const capped = shown.length >= Number(c.n) ? undefined : callCut.has(i) ? 'per_call' as const : 'per_page' as const;
+      return { canonical_type: c.canonical_type!, total: Number(c.n), rows: shown.map(x => x.row),
+        cursor: last ? encodeCursor({ date: last.d, source_id: last.source_id, slug: last.slug }) : null,
+        ...(capped ? { capped } : {}), newest: shown[0]?.k.d ?? '' };
+    }).sort((a, b) => b.newest.localeCompare(a.newest) || recordTypes.indexOf(a.canonical_type) - recordTypes.indexOf(b.canonical_type))
+      .map(({ newest: _n, ...g }) => g);
+    return { referenced_by_count: Number(total), records: groups };
+  });
+  return targets.map(t => results[index.get(keyOf(t))!]!);
+}
+
+async function hydrateRecords(engine: BrainEngine, rows: RecordCandidate[],
+  scope: Pick<ReferrerScope, 'referrerSources' | 'excludePrivate' | 'includeQuarantined' | 'aclSubjectIds' | 'eligibility'>): Promise<RecordRow[]> {
+  if (!rows.length) return [];
+  const ids = [...new Set(rows.map(r => Number(r.id)))];
+  const [pages, meta] = await Promise.all([
+    engine.executeRaw<{ id: number; title: string | null; date_source: string }>(
+      `SELECT id, title, CASE WHEN effective_date IS NULL THEN 'updated_at' ELSE COALESCE(effective_date_source, 'effective_date') END AS date_source
+         FROM pages WHERE id = ANY($1::int[]) AND ${rederiveHiddenSql('pages', 'pages')}`, [ids]),
+    readRecordMetadata(engine, ids, scope),
+  ]);
+  const byId = new Map(pages.map(p => [Number(p.id), p]));
+  return rows.map(r => {
+    const page = byId.get(Number(r.id));
+    return { slug: r.slug, title: page?.title ?? r.slug, date: r.d, date_source: page?.date_source ?? 'updated_at', ...(meta.get(Number(r.id)) ?? {}) };
+  });
+}
+
+/** The records/count phase ran past its deadline; callers show the unavailable marker. */
+export class ReferencesDeadlineError extends Error {
+  constructor() { super('references deadline'); this.name = 'ReferencesDeadlineError'; }
+}

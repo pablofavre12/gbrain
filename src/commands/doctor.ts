@@ -15,6 +15,8 @@ export { checkProjectionReadiness } from './doctor/checks/projection-readiness.t
 // original name so existing importers (tests, scripts/live-brain-first-check.ts,
 // the run_doctor op's dynamic import of doctorReportRemote) keep working
 // unchanged.
+import { boundedOkAsUnknown } from './doctor/bounded-unknown.ts';
+import { explicitlyRequestedChecks, printDoctorCheckLines } from './doctor/render-human.ts';
 import { multiSourceDriftAdvice, multiSourceDriftGitRootSkipNote } from './doctor/schema-pack-checks.ts';
 import { bootstrapDoctorChecks } from './doctor/bootstrap-checks.ts';
 export { buildMemorableRelayCheck } from './doctor/checks/integrations-memorable.ts';
@@ -136,12 +138,17 @@ export {
   buildRetrievalReflexCheck,
 } from './doctor/checks/verbs-reflex.ts';
 import type { DoctorContext, DoctorTier } from './doctor/context.ts';
-import { doctorRunSummary, parseDoctorTier, startDoctorDeadline, tierFields, type DoctorDeadline, type DoctorRunSummary } from './doctor/budget.ts';
+import type { CheckPriority, DoctorPriority } from '../core/doctor-priority.ts';
+import { assertOnlyMatchesPriority, checksAtPriority, p0AlertLines, priorityCounts, priorityLine, reportedPriority, type PriorityCounts } from './doctor/priority.ts';
+import { doctorRunSummary, parseDoctorPriority, parseDoctorScope, parseDoctorTier, scoredChecks, startDoctorDeadline, tierFields, type DoctorDeadline, type DoctorRunSummary, type ScoreCategory } from './doctor/budget.ts';
 export { doctorRunSummary, type DoctorRunSummary } from './doctor/budget.ts';
-import { runDoctorRegistry, parseOnlyChecks } from './doctor/registry.ts';
+import { runDoctorRegistry, parseOnlyChecks, doctorRefreshRegistry } from './doctor/registry.ts';
 import { finalizeCheckFixes, fixLine, unknownScoreCategories, type CheckAgentFields } from './doctor/check-fix.ts';
 import { throttleDoctorHeartbeat } from './doctor/heartbeat.ts';
+import { alertRanChecks, computeAlert, printAlertReport, type DoctorAlert } from './doctor/alert.ts';
 import type { RenderContext } from '../core/agent-output.ts';
+import { recordDoctor } from '../core/telemetry/client.ts';
+import type { EngineKind } from '../core/sql-engine-kind.ts';
 export interface Check extends CheckAgentFields {
   name: string;
   status: 'ok' | 'warn' | 'fail';
@@ -175,8 +182,12 @@ export interface Check extends CheckAgentFields {
    * Source of truth: `src/core/doctor-categories.ts`.
    */
   category?: CheckCategory;
+  /** GST-4426: p0 or hygiene, assigned by `reportedPriority` (its name's, from src/core/doctor-priority.ts) at report compute time (src/core/doctor-priority.ts). */
+  priority?: CheckPriority;
   /** #6696 B1: wall time of the registry entry that produced this check. */
   elapsed_ms?: number;
+  /** Wave B decision #10: pages stored in segments this whole-body check did not read; only when > 0 (`withSkippedSegmented`). */
+  skipped_segmented?: number;
 }
 
 /**
@@ -223,6 +234,10 @@ export interface DoctorReport {
     ops: number;
     meta: number;
   };
+  /** GST-4426: non-ok checks by priority (unknowns apart), what a monitor pages on (`p0_failures`, `p0_warnings`). */
+  priority_counts: PriorityCounts;
+  /** GST-4426, only with `--priority p0|hygiene`: the priority this report was limited to. */
+  priority_filter?: CheckPriority;
   checks: Check[];
   /**
    * v0.42.x (#1685 GAP C) — non-ok checks ranked by cause (root before symptom,
@@ -230,21 +245,27 @@ export interface DoctorReport {
    * the ranking. Additive + optional; schema_version stays at 2.
    */
   top_issues?: RankedIssue[];
+  /** W4: what an agent cron pages on (none / act / unknown, ./doctor/alert.ts); additive, the scores are unchanged. */
+  alert?: DoctorAlert;
   /**
    * db-availability loop — which engine this report was measured against and
    * where its URL came from. Additive + optional (schema_version stays 2);
    * absent on remote/report-only paths that don't know them.
    */
-  engine?: 'postgres' | 'pglite';
+  engine?: EngineKind;
   db_url_source?: DbUrlSource | null;
   /** E2: capabilities off by choice that bound what this brain can do (e.g. `embeddings_disabled`). Additive. */
   capped_by?: string[];
   /** E10: category scores that are not evidence because their checks did not run (e.g. `brain` when the DB was unreachable). */
-  unknown_scores?: Array<'brain'>;
+  unknown_scores?: ScoreCategory[];
+  /** #7276: checks not finished within the budget; the scores skip them. */
+  unknown_count?: number;
   /** #6696 B1, only with `--tier` / `--budget-ms`: the tier, whether every check is known, the unknown ones, wall time, budget (null: none). */
   tier?: DoctorTier;
   complete?: boolean;
   unknown_sections?: string[];
+  /** #7142: checks reported from their last known result (with its age in `details.last_known`), not measured by this run. */
+  last_known_sections?: string[];
   elapsed_ms?: number;
   budget_ms?: number | null;
 }
@@ -274,21 +295,23 @@ function _penaltyScore(checks: Check[]): number {
  */
 export function computeDoctorReport(
   checks: Check[],
-  extras?: { engine?: 'postgres' | 'pglite'; db_url_source?: DbUrlSource | null; render?: RenderContext; run?: DoctorRunSummary },
+  extras?: { engine?: EngineKind; db_url_source?: DbUrlSource | null; render?: RenderContext; run?: DoctorRunSummary; alertRan?: ReadonlySet<string>; priority?: DoctorPriority },
 ): DoctorReport {
-  const tagged = finalizeCheckFixes(checks, extras?.render).map((c) =>
+  const tagged = finalizeCheckFixes(checks.map(boundedOkAsUnknown), extras?.render).map((c) =>
     c.category ? c : { ...c, category: categorizeCheck(c.name) },
-  );
+  ).map((c) => (c.priority ? c : { ...c, priority: reportedPriority(c) }));
   const capped_by = tagged.some((c) => c.name === 'embeddings' && c.readiness_state === 'disabled_by_choice') ? ['embeddings_disabled'] : [];
 
   const hasFail = tagged.some((c) => c.status === 'fail');
   const hasWarn = tagged.some((c) => c.status === 'warn');
 
-  const health_score = _penaltyScore(tagged);
-  const brain = tagged.filter((c) => c.category === 'brain');
-  const skill = tagged.filter((c) => c.category === 'skill');
-  const ops = tagged.filter((c) => c.category === 'ops');
-  const meta = tagged.filter((c) => c.category === 'meta');
+  const { known, unknown_count, unknown_categories } = scoredChecks(tagged);
+  const unknown_scores = [...new Set([...unknownScoreCategories(tagged), ...unknown_categories])];
+  const health_score = _penaltyScore(known);
+  const brain = known.filter((c) => c.category === 'brain');
+  const skill = known.filter((c) => c.category === 'skill');
+  const ops = known.filter((c) => c.category === 'ops');
+  const meta = known.filter((c) => c.category === 'meta');
 
   const status: DoctorReport['status'] = hasFail ? 'unhealthy' : hasWarn ? 'warnings' : 'healthy';
   return {
@@ -302,12 +325,16 @@ export function computeDoctorReport(
       ops: _penaltyScore(ops),
       meta: _penaltyScore(meta),
     },
+    priority_counts: priorityCounts(tagged),
+    ...(extras?.priority && extras.priority !== 'all' ? { priority_filter: extras.priority } : {}),
     checks: tagged,
     top_issues: rankIssues(tagged),
+    alert: computeAlert(tagged, { ran: extras?.alertRan, render: extras?.render }),
     ...(extras?.engine ? { engine: extras.engine } : {}),
     ...(extras?.db_url_source !== undefined ? { db_url_source: extras.db_url_source } : {}),
     ...(capped_by.length ? { capped_by } : {}),
-    ...(unknownScoreCategories(tagged).length ? { unknown_scores: unknownScoreCategories(tagged) } : {}),
+    ...(unknown_scores.length ? { unknown_scores } : {}),
+    ...(unknown_count ? { unknown_count } : {}),
     ...(extras?.run ? tierFields(tagged, extras.run) : {}),
   };
 }
@@ -394,7 +421,7 @@ export async function buildChecks(
   connectError?: unknown,
   // #6696: the run's deadline (started by the CLI before connecting) and a remote caller's readable sources.
   deadline: DoctorDeadline = startDoctorDeadline(args),
-  remoteScope: { sourceIds?: string[] } = {},
+  remoteScope: { sourceIds?: string[]; remote?: boolean; lastKnown?: 'cli' | 'refresh'; entryBudgetOverrideMs?: number; refreshOnly?: boolean } = {},
 ): Promise<Check[]> {
   const jsonOutput = args.includes('--json');
   const fastMode = args.includes('--fast');
@@ -405,7 +432,7 @@ export async function buildChecks(
   // `runResolverChecks`-equivalent invocations are gated below; the same gate
   // covers `whoknows_health` (the one DB-dependent skill check) where it's
   // invoked later in the function.
-  const scope: 'all' | 'brain' = args.includes('--scope=brain') ? 'brain' : 'all';
+  const scope = parseDoctorScope(args);
 
   // v0.41.29.0: explicit `--source <id>` scopes the `orphan_ratio` check to one
   // source. EXPLICIT-ONLY by design — a raw flag parse, NOT resolveSourceWithTier.
@@ -470,11 +497,14 @@ export async function buildChecks(
     connectionFailed: false,
     only: parseOnlyChecks(args),
     tier: parseDoctorTier(args),
+    priority: assertOnlyMatchesPriority(parseOnlyChecks(args), parseDoctorPriority(args)),
     deadline,
-    ...(remoteScope.sourceIds ? { sourceIds: remoteScope.sourceIds } : {}),
+    ...(remoteScope.sourceIds ? { sourceIds: remoteScope.sourceIds } : {}), ...(remoteScope.remote ? { remote: true } : {}),
+    ...(remoteScope.lastKnown ? { lastKnown: remoteScope.lastKnown } : {}),
+    ...(remoteScope.entryBudgetOverrideMs ? { entryBudgetOverrideMs: remoteScope.entryBudgetOverrideMs } : {}),
   };
 
-  return runDoctorRegistry(ctx);
+  return checksAtPriority(await runDoctorRegistry(ctx, remoteScope.refreshOnly ? doctorRefreshRegistry() : undefined), ctx.priority ?? 'all');
 }
 
 /**
@@ -515,9 +545,12 @@ export async function runDoctor(
   }
 
   if (args.includes('--probe') && !(await (await import('./doctor/probe-consent.ts')).authorizeProviderProbe(engine, args, jsonOutput))) return;
-  const checks = await buildChecks(engine, args, dbSource, connectError, deadline);
+  const checks = await buildChecks(engine, args, dbSource, connectError, deadline, { lastKnown: 'cli' });
   const run = doctorRunSummary(args, deadline);
-  const hasFail = outputResults(checks, jsonOutput, { engine: engine?.kind, db_url_source: dbSource ?? null, run });
+  const extras = { engine: engine?.kind, db_url_source: dbSource ?? null, run, alertRan: alertRanChecks(checks, parseDoctorTier(args), parseOnlyChecks(args), parseDoctorPriority(args)), priority: parseDoctorPriority(args) };
+  if (args.includes('--alert')) return setCliExitVerdict(printAlertReport(computeDoctorReport(checks, extras), jsonOutput));
+  const showAll = args.includes('--verbose') || Boolean(parseOnlyChecks(args));
+  const hasFail = outputResults(checks, jsonOutput, extras, !parseOnlyChecks(args) && !args.includes('--fast') && parseDoctorScope(args) === 'all' && parseDoctorTier(args) !== 'ops' && extras.priority === 'all', showAll, explicitlyRequestedChecks(args));
 
   // Features teaser (non-JSON, non-failing only; never under the ops deadline)
   if (!jsonOutput && !hasFail && engine && run?.tier !== 'ops') {
@@ -549,7 +582,10 @@ export function doctorProgressOptions(jsonOutput: boolean) {
 function outputResults(
   checks: Check[],
   json: boolean,
-  extras?: { engine?: 'postgres' | 'pglite'; db_url_source?: DbUrlSource | null; run?: DoctorRunSummary },
+  extras?: Parameters<typeof computeDoctorReport>[1],
+  fullRun = false,
+  showAll = false,
+  alwaysShow?: ReadonlySet<string>,
 ): boolean {
   // v0.41.19.0 — render goes through computeDoctorReport so the human
   // output, JSON output, and remote MCP envelope all share one shape.
@@ -557,6 +593,7 @@ function outputResults(
   const hasFail = report.status === 'unhealthy';
   const hasWarn = report.status === 'warnings';
   const score = report.health_score;
+  if (fullRun) recordDoctor({ score, failing: checks.filter(c => c.status === 'fail').map(c => c.name), pages: Number(/^Connected, (\d+) pages/.exec(checks.find(c => c.name === 'connection')?.message ?? '')?.[1] ?? NaN) });
 
   if (json) {
     void writeJsonDocument(JSON.stringify(report)); // D2: the one --json document
@@ -583,19 +620,9 @@ function outputResults(
     }
     console.log('');
   }
+  for (const line of p0AlertLines(report)) console.log(line);
 
-  for (const c of report.checks) {
-    const icon = c.status === 'ok' ? (c.severity === 'info' ? 'INFO' : 'OK') : c.status === 'warn' ? 'WARN' : 'FAIL';
-    console.log(`  [${icon}] ${c.name}: ${c.message}`);
-    const fix = c.status === 'ok' ? null : fixLine(c.fix);
-    if (fix) console.log(`    Fix: ${fix}`);
-    if (c.issues) {
-      for (const issue of c.issues) {
-        console.log(`    → ${issue.type.toUpperCase()}: ${issue.skill}`);
-        console.log(`      ACTION: ${issue.action}`);
-      }
-    }
-  }
+  printDoctorCheckLines(report.checks, showAll, fixLine, alwaysShow);
 
   // v0.41.19.0 — brain-first headline. The user asked "is my brain ok?".
   // Lead with the brain-category score; show the legacy aggregate
@@ -608,12 +635,16 @@ function outputResults(
     : null;
 
   console.log('');
-  console.log(`Brain checks:  ${report.unknown_scores?.includes('brain') ? 'unknown (database checks did not run)' : `${report.brain_checks_score}/100  (category penalty)`}`);
-  console.log(`Skill checks:  ${report.category_scores.skill}/100`);
-  console.log(`Ops checks:    ${report.category_scores.ops}/100`);
-  console.log(`Meta checks:   ${report.category_scores.meta}/100`);
+  const catLine = (cat: ScoreCategory, scored: string) => report.unknown_scores?.includes(cat)
+    ? `unknown (${cat === 'brain' && unknownScoreCategories(report.checks).length ? 'database checks did not run' : 'no check finished within the budget'})` : scored;
+  console.log(`Brain checks:  ${catLine('brain', `${report.brain_checks_score}/100  (category penalty)`)}`);
+  console.log(`Skill checks:  ${catLine('skill', `${report.category_scores.skill}/100`)}`);
+  console.log(`Ops checks:    ${catLine('ops', `${report.category_scores.ops}/100`)}`);
+  console.log(`Meta checks:   ${catLine('meta', `${report.category_scores.meta}/100`)}`);
+  console.log(priorityLine(report.priority_counts, report.priority_filter));
+  if (report.unknown_count) console.log(`Unknown:       ${report.unknown_count} check(s) did not finish within the budget; the scores count only the checks that finished.`);
   if (brainScoreLine) console.log(brainScoreLine);
-  if (report.tier) console.log(`Tier: ${report.tier}, ${report.complete ? 'complete' : `incomplete (unknown: ${report.unknown_sections!.join(', ')})`}, ${report.elapsed_ms} ms${report.budget_ms ? ` of ${report.budget_ms} ms` : ''}`);
+  if (report.tier) console.log(`Tier: ${report.tier}, ${report.complete ? 'complete' : `incomplete (${[report.unknown_sections!.length ? `unknown: ${report.unknown_sections!.join(', ')}` : '', report.last_known_sections?.length ? `${report.last_known_sections.length} from last known results` : ''].filter(Boolean).join('; ')})`}, ${report.elapsed_ms} ms${report.budget_ms ? ` of ${report.budget_ms} ms` : ''}`);
   console.log('');
 
   if (hasFail) {

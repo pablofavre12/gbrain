@@ -59,23 +59,27 @@ the OAuth request when issuing my owner login link."*
 ### Local stdio (zero setup)
 
 ```bash
-gbrain serve --surface full   # full operation catalog (what registrations pin; also the bare-serve default)
+gbrain serve --surface starter --advertise verbs   # Claude Code default (Codex gets --surface core); bare serve defaults to full with a stderr warning
 ```
 
-Works with Claude Code, Cursor, Windsurf, and any MCP client that supports stdio.
-On Claude Code, `gbrain setup claude-code` writes and verifies this registration
-for you ([setup guide](../guides/setup.md)). No server, no tunnel, no token needed. Works on both PGLite and Postgres engines.
-`--surface full` serves every operation. For a client that cannot hold the full
-catalog, `--surface verbs` exposes exactly the seven-verb memory protocol
-(`recall`, `remember`, `entity`, `synthesize`, `forget`, `context_pack`,
-`delta` — [MEMORY_VERBS v1](../protocol/MEMORY_VERBS_v1.md)) and `--surface
-starter` sits between (40 ops: the verbs plus the daily-driver set).
+Works with Claude Code, Codex, Cursor, and any stdio MCP client on PGLite or Postgres
+([setup guide](../guides/setup.md)). Four surfaces stack monotonically: `verbs` (7 memory
+verbs — [MEMORY_VERBS v1](../protocol/MEMORY_VERBS_v1.md)), `core` (25 pure memory tools,
+<5K tokens, Codex default), `starter` (daily-driver set; `--advertise verbs` lists the
+verbs plus `correct` and `request_tools`), and `full` (every op). Bare `gbrain serve`
+defaults to `full` and prints a stderr warning pointing at `--surface core`.
+
+On a Postgres brain, `gbrain serve --cli-socket` (off by default; or
+`gbrain config set serve.cli_socket true`) also lets this serve answer the
+same user's CLI `search`, `query`, `get` and op-backed `recall` over a
+private Unix socket, so agents that shell out to the CLI skip a cold database
+connection per call ([warm CLI socket](../guides/cli-socket.md)).
 
 `--surface` is the callable ceiling. To keep every operation callable while
 listing fewer tools to the agent, set `mcp.advertised_surface`:
 
 ```bash
-gbrain config set mcp.advertised_surface verbs   # list the 7 verbs; everything else stays callable
+gbrain config set mcp.advertised_surface verbs   # list the 7 verbs, correct and request_tools; everything else stays callable
 ```
 
 Unset is the recommended default. In a held-out agent benchmark, listing only
@@ -89,8 +93,14 @@ instructions tell the agent how many more tools are callable. On stdio,
 `request_tools` with `tools: [names]` returns their schemas and adds them to
 that session's list (the server sends `tools/list_changed`). On the OAuth HTTP
 server, a client that set its own surface (`request_tools` with `surface`, or
-`gbrain auth rescope-client`) has that surface listed in full. Unset
-advertises the whole callable set.
+`gbrain auth rescope-client`) has that surface listed in full, and a client an
+install default set up (`gbrain auth clients` shows `full (set by install)`)
+lists the memory verbs, `correct` and `request_tools` whatever the server's `--advertise`
+or `mcp.advertised_surface` says; `gbrain auth rescope-client <client_id>
+--surface full` lists everything for it. Unset advertises the whole callable
+set. When `request_tools` with `surface` changes a client's surface, the OAuth
+HTTP server sends `tools/list_changed` on that call's own response stream, and the
+next `tools/list` shows the new surface.
 
 #### Stdio source binding
 
@@ -622,10 +632,11 @@ gbrain auth test \
 
 GBrain's operation catalog (100+ operations in `src/core/operations.ts`) is
 available subject to the selected surface, scope and operation-specific limits.
-Operations flagged `localOnly: true` are rejected over HTTP regardless of scope
-(see [Scopes and localOnly](#4-scopes-and-localonly) above). Code-inspection
-operations and stored contradiction reports also have temporary local-only
-restrictions, even when listed in the catalog. The [MCP surface runbook](../operations/mcp-surface-runbook.md)
+Operations flagged `localOnly: true` are omitted from remote HTTP MCP catalogs
+and rejected over HTTP regardless of scope (see
+[Scopes and localOnly](#4-scopes-and-localonly) above), including the
+temporarily restricted code-inspection operations. Stored contradiction reports
+also carry operation-specific remote-read limits. The [MCP surface runbook](../operations/mcp-surface-runbook.md)
 explains these limits and the separate chunk-rebuild requirement. Rebuild
 indexes from a local installation on the brain host; a thin client cannot
 rebuild the host's indexes.
@@ -638,6 +649,13 @@ canonical agent contract — no transport can weaken the contract. Restart
 `gbrain serve` after setting it (the response is built once per process);
 `GBRAIN_MCP_INSTRUCTIONS` in the serve process's environment overrides the
 configured value for that process, and a blank variable falls back to it.
+Because the identity comes last, a client that caps server instructions can
+cut it off: Claude Code shows the first 4,096 characters by default (2,048
+before v2.1.296), and the contract alone can be longer than that. Where the
+identity matters, raise the client's limit with
+`CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` (for example `8192`; Claude Code
+uses the same number for tool descriptions it loads through tool search,
+16,384 by default).
 **Say to your agent:** *"Tell connected agents which brain this is"* — your
 agent runs `gbrain config set mcp.instructions "<identity>"`.
 
@@ -750,6 +768,20 @@ Operator checklist:
 Optional defense-in-depth: a dedicated Postgres role (or RLS) limited to the
 allowed `source_id`s, so even a leaked connection string can't read everything.
 
+### Writer coordination lock in containers
+
+A managed checkout's writers share one native lock file outside the checkout.
+It lives in `$GBRAIN_HOME/.gbrain/persistence/locks` unless `GBRAIN_HOME` is the
+checkout or lies inside it; then it goes under `GBRAIN_COORDINATION_HOME` (else
+`~/.gbrain/persistence`). For the lock to survive container recreation, mount the
+directory that holds it together with the checkout and its parent: mount
+`GBRAIN_HOME`, or, when `GBRAIN_HOME` is inside the checkout, set
+`GBRAIN_COORDINATION_HOME` to a mounted absolute path outside the checkout in the
+container's environment (a `.env` file in the working directory cannot set it).
+`gbrain sources writer status --json` shows the resolved path and the rule that
+chose it under `onboarding.sources[].coordination_lock`; the full rule is in
+[topologies](../architecture/topologies.md#coordination-lock).
+
 ### Run gbrain under a real init (tini / `--init`)
 
 If `gbrain serve` is your container's entrypoint, it runs as PID 1 and
@@ -813,6 +845,18 @@ the accepted URL. A bearer token bound to another resource gets
 serves gets `invalid_grant` on refresh. Point the client at the accepted URL
 or fix `--public-url`, then reconnect. ChatGPT specifics
 are in [CHATGPT.md](CHATGPT.md#troubleshooting).
+
+**A client lost its sign-in after a refresh, or every session of a client was signed out at once**
+Each refresh rotates the refresh token. For 60 seconds after a rotation, the
+same client sending the token it just gave up gets the pair that replaced it
+again, so two tabs, parallel clients or a retry after a lost response keep
+the sign-in. Any other reuse of an old refresh token (after those 60 seconds,
+from a different client, or a token older than the one just replaced) is
+treated as a stolen token: every access and refresh token of that sign-in is
+deleted, and the client must reconnect and get owner approval again. Other
+sign-ins of the same client are not touched. A client that waits longer than
+60 seconds before retrying a refresh whose answer it never got still has to
+reconnect.
 
 **A claude.ai connector can search but not save**
 The `/mcp` challenge hints `read write`, and each token is capped to the

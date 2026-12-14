@@ -148,8 +148,10 @@ export const HANDLER_COVERAGE: Record<string, { covered: ContractCase } | { exem
   'lint': { exempt: 'filesystem lint for checkout sources' },
   'lint-fix': { exempt: 'filesystem lint fix for checkout sources' },
   'orphans': { exempt: 'read-only orphan report' },
+  'doctor-refresh': { exempt: 'read-only doctor checks; records last known results in op_checkpoints (#7142)' },
   'patterns': { exempt: 'dream patterns phase over synthesis output, not connector pages' },
   'purge': { exempt: 'operator purge of deleted pages; covered by purge tests' },
+  'purge-approved': { exempt: 'the purge handler run for an approved restricted purge; covered by policy-carried-notes purge tests' },
   'recompute_emotional_weight': { exempt: 'writes pages.emotional_weight, a physical projection column outside the guard' },
   'reindex': { exempt: 'search reindex; projection tables only' },
   'repair-jsonb': { exempt: 'one-shot JSONB repair migration helper' },
@@ -239,6 +241,9 @@ export async function setupContractBrain(engine: BrainEngine): Promise<ContractB
     // Facts extraction is on only for the facts-lane cases, so no other case's
     // publications queue facts-absorb work into a later case.
     await engine.setConfig('facts.extraction_enabled', 'false');
+    // The conversation archive reads the machine's own agent sessions (~/.codex, ~/.claude); on a
+    // developer machine it imported them as pages outside the case source and failed atom_dispatch.
+    await engine.setConfig('transcripts.archive.enabled', 'off');
     await engine.setConfig('models.chat', CHAT_MODEL);
     const embedding = { model: await engine.getConfig('embedding_model') ?? 'openai:text-embedding-3-large',
       dimensions: Number(await engine.getConfig('embedding_dimensions') ?? 1536) };
@@ -533,7 +538,7 @@ async function extractLoops(state: CaseState) {
 
 async function activeFacts(state: CaseState) {
   return state.brain.engine.executeRaw<{ id: number; fact: string; expired_at: string | null }>(
-    'SELECT id,fact,expired_at::text FROM facts WHERE source_id=$1 ORDER BY id', [state.sourceId]);
+    'SELECT id,fact,expired_at::text FROM facts WHERE source_id=$1 AND expired_at IS NULL ORDER BY id', [state.sourceId]);
 }
 
 async function outcomeRows(state: CaseState) {
@@ -932,9 +937,13 @@ const cases: Record<ContractCase, (state: CaseState) => Promise<void>> = {
     const { engine } = state.brain;
     const count = async () => (await engine.executeRaw<{ n: number }>(
       'SELECT count(*)::int AS n FROM timeline_entries t JOIN pages p ON p.id=t.page_id WHERE p.source_id=$1 AND p.slug=$2', [state.sourceId, state.emailSlug]))[0].n;
-    // The connector import projected the row; drop it outside the protocol (as
-    // the fixture does for source setup) to model a page whose timeline was
-    // never projected, which is the work `extract timeline --source db` exists for.
+    // GBRA-221: the timeline-shaped line in the inbound body stays text, so the row comes from the brain's
+    // own timeline door. Then drop it outside the protocol (as the fixture does for source setup) to model a
+    // page whose timeline was never projected, which is the work `extract timeline --source db` exists for.
+    expect(await count()).toBe(0);
+    await operationsByName.add_timeline_entry.handler(state.ctx, { slug: state.emailSlug, date: '2026-09-28',
+      summary: 'Quarterly plan draft requested', request_id: randomUUID() });
+    await disposePersistenceConsumer(engine);
     expect(await count()).toBe(1);
     await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
     await engine.executeRaw('DELETE FROM timeline_entries WHERE page_id=(SELECT id FROM pages WHERE source_id=$1 AND slug=$2)', [state.sourceId, state.emailSlug]);
@@ -946,7 +955,7 @@ const cases: Record<ContractCase, (state: CaseState) => Promise<void>> = {
     let exit: number | string | undefined;
     try {
       await runExtract(engine, ['timeline', '--source', 'db', '--source-id', state.sourceId]);
-    } finally { exit = process.exitCode; process.exitCode = exitBefore; }
+    } finally { exit = process.exitCode; process.exitCode = exitBefore ?? 0; }
     const findings = await detectorFindings(state);
     if (findings.length) throw new Error(`${findings.join('; ')} (exit ${String(exit ?? 0)}, timeline rows ${await count()})`);
     expect(await count()).toBe(1);
@@ -1099,7 +1108,7 @@ async function runCase(brain: ContractBrain, id: ContractCase): Promise<void> {
 export async function exerciseConnectorJobContract(brain: ContractBrain, id: ContractCase): Promise<void> {
   await withEnv({ ...brain.env, GBRAIN_SCHEMA_PACK: ATOM_CASES.has(id) ? 'gbrain-base-v2' : undefined }, async () => {
     const listed = EXPECTED_FAILURES[id];
-    const expected = listed && (!listed.engines || listed.engines.includes(brain.engine.kind)) ? listed : undefined;
+    const expected = listed && (!listed.engines || (listed.engines as readonly string[]).includes(brain.engine.kind)) ? listed : undefined;
     const error = await runCase(brain, id).then(() => null, (e: unknown) => e instanceof Error ? e : new Error(String(e)));
     if (error) debug(`${id} failure`, `${error.message}\n${(error as Error & { output?: string }).output ?? ''}`);
     if (!expected) { if (error) throw error; return; }

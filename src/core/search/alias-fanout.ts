@@ -99,19 +99,29 @@ export async function resolveQueryEntities(engine: BrainEngine, query: string, s
     }
   }
   const norms = [...new Set(grams.map(g => g.norm))];
-  const aliasHits = await engine.resolveAliases(norms, scope).catch(() => new Map<string, Array<{ slug: string; source_id: string }>>());
   const sources = scope.sourceIds?.length ? scope.sourceIds : [scope.sourceId ?? 'default'];
-  const policy = await readMentionPolicy(engine);
-  const types = [...new Set((await Promise.all(sources.map(async s => linkableTypesFor(await loadSourcePack(engine, s), policy)))).flat())];
-  const { privatePagesFilterFragment } = await import('./private-visibility.ts');
-  const titleRows = await engine.executeRaw<{ slug: string; source_id: string; t: string }>(
-    `SELECT slug, source_id, lower(title) AS t FROM pages
-      WHERE lower(title) = ANY($1::text[]) AND source_id = ANY($2::text[]) AND type = ANY($3::text[]) AND deleted_at IS NULL
-      ${scope.excludePrivate ? `AND ${privatePagesFilterFragment('pages')}` : ''}
-      AND ($4::text[] IS NULL OR ${pageAclFilter('pages', '$4')})`, [norms, sources, types, scope.aclSubjectIds ?? null]).catch(() => []);
-  const caseRows = await engine.executeRaw<{ slug: string; alias_norm: string; alias_text: string | null }>(
-    `SELECT slug, alias_norm, alias_text FROM page_aliases WHERE alias_norm = ANY($1::text[]) AND case_sensitive AND source_id = ANY($2::text[])`,
-    [norms, sources]).catch(() => []);
+  // The alias, title and case-sensitive reads depend on nothing but the n-grams (the title read also on the
+  // linkable types, which the request's config snapshot answers), so they run at once: on a pooled Postgres
+  // one round trip of wall time instead of three in series (#6721). A policy or pack failure still throws.
+  const titleRead = (async () => {
+    const policy = await readMentionPolicy(engine);
+    const types = [...new Set((await Promise.all(sources.map(async s => linkableTypesFor(await loadSourcePack(engine, s), policy)))).flat())];
+    // Fork ACL: findPagesByTitles has no page ACL, so the title hits are re-read under the caller's subjects (fail-closed).
+    return engine.findPagesByTitles(norms, sources, types, { excludePrivate: scope.excludePrivate })
+      .then(rows => aclReadableTitleRows(engine, rows, scope.aclSubjectIds)).catch(() => []);
+  })();
+  // The title read's rejection must never go unhandled: when another leg of the
+  // Promise.all below throws before the array is built (a caller without a
+  // member engine method), titleRead would be the only rejected promise nobody
+  // awaits. The no-op catch only marks it handled; Promise.all still propagates
+  // its real failures (a policy or pack failure still throws).
+  // silent-read-ok: an unhandled-rejection guard only; the Promise.all below awaits this read and propagates every real failure.
+  titleRead.catch(() => {});
+  const [aliasHits, titleRows, caseRows] = await Promise.all([
+    engine.resolveAliases(norms, scope).catch(() => new Map<string, Array<{ slug: string; source_id: string }>>()),
+    titleRead,
+    engine.resolveCaseSensitiveAliases(norms, sources).catch(() => []),
+  ]);
   const covered = new Set<number>();
   for (const g of grams) {
     if ([...Array(g.to - g.from + 1).keys()].some(k => covered.has(g.from + k))) continue;
@@ -136,9 +146,20 @@ export async function resolveQueryEntities(engine: BrainEngine, query: string, s
   return found;
 }
 
+/** Fork ACL: the title hits the caller's ACL subjects can read; undefined subjects = trusted local read, rows as given. */
+async function aclReadableTitleRows<T extends { slug: string; source_id: string }>(engine: BrainEngine, rows: T[], aclSubjectIds: string[] | undefined): Promise<T[]> {
+  if (aclSubjectIds === undefined || !rows.length) return rows;
+  const readable = await engine.executeRaw<{ slug: string; source_id: string }>(
+    `SELECT p.slug, p.source_id FROM pages p
+      WHERE (p.source_id, p.slug) IN (SELECT * FROM unnest($1::text[], $2::text[])) AND p.deleted_at IS NULL
+        AND ${pageAclFilter('p', '$3')}`,
+    [rows.map(r => r.source_id), rows.map(r => r.slug), aclSubjectIds]);
+  const keys = new Set(readable.map(r => `${r.source_id}\0${r.slug}`));
+  return rows.filter(r => keys.has(`${r.source_id}\0${r.slug}`));
+}
+
 async function titleOf(engine: BrainEngine, ref: { slug: string; source_id: string }): Promise<string | null> {
-  const [row] = await engine.executeRaw<{ title: string | null }>('SELECT title FROM pages WHERE source_id = $1 AND slug = $2', [ref.source_id, ref.slug]).catch(() => []);
-  return row?.title ?? null;
+  return engine.readPageTitle(ref.source_id, ref.slug).catch(() => null);
 }
 
 /** The names to fan out over: every alias of `pages` and their identity siblings, ordered by origin then length. */
@@ -151,9 +172,7 @@ async function namesOf(engine: BrainEngine, pages: Array<{ slug: string; source_
     for (const s of sib.pages) all.set(`${p.source_id}\0${s.slug}`, { slug: s.slug, source_id: p.source_id, title: s.title });
   }
   const refs = [...all.values()];
-  const rows = await engine.executeRaw<{ slug: string; source_id: string; alias_norm: string; alias_text: string | null; origin: string | null }>(
-    `SELECT slug, source_id, alias_norm, alias_text, origin FROM page_aliases
-      WHERE source_id = ANY($1::text[]) AND slug = ANY($2::text[])`, [[...new Set(refs.map(r => r.source_id))], refs.map(r => r.slug)]).catch(() => []);
+  const rows = await engine.readPageAliasRows([...new Set(refs.map(r => r.source_id))], refs.map(r => r.slug)).catch(() => []);
   const names = new Map<string, { alias: string; page: string; origin: string; rank: number }>();
   const add = (alias: string, page: string, origin: string) => {
     const norm = normalizeAlias(alias);
@@ -192,20 +211,25 @@ export async function aliasFanoutMax(engine: BrainEngine): Promise<number> {
 /**
  * Splice rows found under the entity's other names into `results`. `fallback`
  * supplies (name, alias) pairs the top rows declare, used when no entity
- * resolves. Fail-soft: any error returns `results` unchanged.
+ * resolves. `resolving` is `resolveQueryEntity` for the same query and scope,
+ * when the caller started it before the search. Fail-soft: any error returns
+ * `results` unchanged.
  */
 export async function withAliasFanOut(engine: BrainEngine, results: SearchResult[], queryText: string, scope: Scope, searchOpts: SearchOpts,
-  fallback: () => Array<{ name: string; alias: string; slug: string }>): Promise<{ results: SearchResult[]; fanout?: FanoutMeta; entity?: ResolvedEntity }> {
+  fallback: () => Array<{ name: string; alias: string; slug: string }>, resolving?: Promise<ResolvedEntity | null>): Promise<{ results: SearchResult[]; fanout?: FanoutMeta; entity?: ResolvedEntity }> {
   try {
     const max = await aliasFanoutMax(engine);
-    if (max === 0) return { results, ...(await resolveEntityQuiet(engine, queryText, scope)) };
+    if (max === 0) {
+      const entity = await (resolving ?? resolveQueryEntity(engine, queryText, scope)).catch(() => null);
+      return { results, ...(entity ? { entity } : {}) };
+    }
     const words = (text: string) => normalizeAlias(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
     const queryWords = words(queryText);
     const inQuery = (name: string) => {
       const w = words(name);
       return w.length > 0 && queryWords.some((_, i) => w.every((t, k) => queryWords[i + k] === t));
     };
-    const resolved = await resolveQueryEntity(engine, queryText, scope);
+    const resolved = await (resolving ?? resolveQueryEntity(engine, queryText, scope));
     let names: Array<{ alias: string; page: string }>;
     let usedTokens: [number, number] | null = null;
     if (resolved) {
@@ -246,9 +270,4 @@ export async function withAliasFanOut(engine: BrainEngine, results: SearchResult
   } catch {
     return { results };
   }
-}
-
-async function resolveEntityQuiet(engine: BrainEngine, query: string, scope: Scope): Promise<{ entity?: ResolvedEntity }> {
-  const entity = await resolveQueryEntity(engine, query, scope).catch(() => null);
-  return entity ? { entity } : {};
 }

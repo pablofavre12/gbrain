@@ -13,37 +13,54 @@ const load_brain_membership = () => import('./ops/brain-membership.ts') as Promi
 const load_calibration = () => import('./ops/calibration.ts') as Promise<Record<string, unknown>>;
 const load_chronicle = () => import('./ops/chronicle.ts') as Promise<Record<string, unknown>>;
 const load_chunks = () => import('./ops/chunks.ts') as Promise<Record<string, unknown>>;
+const load_claims = () => import('./ops/claims.ts') as Promise<Record<string, unknown>>;
 const load_code_intel = () => import('./ops/code-intel.ts') as Promise<Record<string, unknown>>;
 const load_connectors = () => import('./ops/connectors.ts') as Promise<Record<string, unknown>>;
+const load_correct = () => import('./ops/correct.ts') as Promise<Record<string, unknown>>;
 const load_embedding_migration = () => import('./ops/embedding-migration.ts') as Promise<Record<string, unknown>>;
 const load_entity_identity = () => import('./ops/entity-identity.ts') as Promise<Record<string, unknown>>;
 const load_extraction = () => import('./ops/extraction.ts') as Promise<Record<string, unknown>>;
 const load_facts = () => import('./ops/facts.ts') as Promise<Record<string, unknown>>;
 const load_feedback = () => import('./ops/feedback.ts') as Promise<Record<string, unknown>>;
 const load_files = () => import('./ops/files.ts') as Promise<Record<string, unknown>>;
-const load_governed_writes = () => import('./ops/governed-writes.ts') as Promise<Record<string, unknown>>;
+const load_find_pages = () => import('./ops/find-pages.ts') as Promise<Record<string, unknown>>;
+const load_graph_rank = () => import('./ops/graph-rank.ts') as Promise<Record<string, unknown>>;
+const load_household = () => import('./ops/household.ts') as Promise<Record<string, unknown>>;
 const load_image = () => import('./ops/image.ts') as Promise<Record<string, unknown>>;
 const load_ingest_log = () => import('./ops/ingest-log.ts') as Promise<Record<string, unknown>>;
 const load_insights = () => import('./ops/insights.ts') as Promise<Record<string, unknown>>;
 const load_jobs = () => import('./ops/jobs.ts') as Promise<Record<string, unknown>>;
+const load_known_names = () => import('./ops/known-names.ts') as Promise<Record<string, unknown>>;
+const load_learned = () => import('./ops/learned.ts') as Promise<Record<string, unknown>>;
+const load_ledger = () => import('./ops/ledger.ts') as Promise<Record<string, unknown>>;
 const load_links = () => import('./ops/links.ts') as Promise<Record<string, unknown>>;
 const load_loops = () => import('./ops/loops.ts') as Promise<Record<string, unknown>>;
+const load_memory_settings = () => import('./ops/memory-settings.ts') as Promise<Record<string, unknown>>;
 const load_notices = () => import('./ops/notices.ts') as Promise<Record<string, unknown>>;
+const load_onboarding = () => import('./ops/onboarding.ts') as Promise<Record<string, unknown>>;
 const load_orphans = () => import('./ops/orphans.ts') as Promise<Record<string, unknown>>;
+const load_page_append = () => import('./ops/page-append.ts') as Promise<Record<string, unknown>>;
 const load_page_batch = () => import('./ops/page-batch.ts') as Promise<Record<string, unknown>>;
 const load_page_edit = () => import('./ops/page-edit.ts') as Promise<Record<string, unknown>>;
+const load_page_upload = () => import('./ops/page-upload.ts') as Promise<Record<string, unknown>>;
 const load_pages = () => import('./ops/pages.ts') as Promise<Record<string, unknown>>;
 const load_persistence = () => import('./ops/persistence.ts') as Promise<Record<string, unknown>>;
+const load_policy = () => import('./ops/policy.ts') as Promise<Record<string, unknown>>;
+const load_propose = () => import('./ops/propose.ts') as Promise<Record<string, unknown>>;
 const load_purge = () => import('./ops/purge.ts') as Promise<Record<string, unknown>>;
+const load_qm_memory = () => import('./ops/qm-memory.ts') as Promise<Record<string, unknown>>;
 const load_questions = () => import('./ops/questions.ts') as Promise<Record<string, unknown>>;
 const load_raw_data = () => import('./ops/raw-data.ts') as Promise<Record<string, unknown>>;
 const load_request_tools = () => import('./ops/request-tools.ts') as Promise<Record<string, unknown>>;
 const load_salience = () => import('./ops/salience.ts') as Promise<Record<string, unknown>>;
 const load_schema_packs = () => import('./ops/schema-packs.ts') as Promise<Record<string, unknown>>;
+const load_search_exact = () => import('./ops/search-exact.ts') as Promise<Record<string, unknown>>;
 const load_search = () => import('./ops/search.ts') as Promise<Record<string, unknown>>;
+const load_secrets = () => import('./ops/secrets.ts') as Promise<Record<string, unknown>>;
 const load_skillopt = () => import('./ops/skillopt.ts') as Promise<Record<string, unknown>>;
 const load_skills_catalog = () => import('./ops/skills-catalog.ts') as Promise<Record<string, unknown>>;
 const load_sources = () => import('./ops/sources.ts') as Promise<Record<string, unknown>>;
+const load_storage_manifest = () => import('./ops/storage-manifest.ts') as Promise<Record<string, unknown>>;
 const load_sync_status = () => import('./ops/sync-status.ts') as Promise<Record<string, unknown>>;
 const load_tags = () => import('./ops/tags.ts') as Promise<Record<string, unknown>>;
 const load_takes = () => import('./ops/takes.ts') as Promise<Record<string, unknown>>;
@@ -51,6 +68,9 @@ const load_timeline = () => import('./ops/timeline.ts') as Promise<Record<string
 const load_transcripts = () => import('./ops/transcripts.ts') as Promise<Record<string, unknown>>;
 const load_trust = () => import('./ops/trust.ts') as Promise<Record<string, unknown>>;
 const load_usage = () => import('./ops/usage.ts') as Promise<Record<string, unknown>>;
+const load_views = () => import('./ops/views.ts') as Promise<Record<string, unknown>>;
+const load_wakeshift = () => import('./ops/wakeshift.ts') as Promise<Record<string, unknown>>;
+const load_whois = () => import('./ops/whois.ts') as Promise<Record<string, unknown>>;
 const load_verbs = () => import('./verbs.ts') as Promise<Record<string, unknown>>;
 
 export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<string, unknown>>, string]> = {
@@ -66,11 +86,15 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "purge_deleted_pages": [load_pages, "pagesOperations"],
   "capture": [load_pages, "pagesOperations"],
   "fetch": [load_pages, "pagesOperations"],
-  "propose_page_write": [load_governed_writes, "governedWriteOperations"],
-  "confirm_page_write": [load_governed_writes, "governedWriteOperations"],
-  "cancel_page_write": [load_governed_writes, "governedWriteOperations"],
+  "find_pages": [load_find_pages, "findPagesOperations"],
   "edit_page": [load_page_edit, "pageEditOperations"],
+  "append_page": [load_page_append, "pageAppendOperations"],
   "put_pages": [load_page_batch, "pageBatchOperations"],
+  "begin_page_upload": [load_page_upload, "pageUploadOperations"],
+  "upload_page_part": [load_page_upload, "pageUploadOperations"],
+  "get_page_upload": [load_page_upload, "pageUploadOperations"],
+  "commit_page_upload": [load_page_upload, "pageUploadOperations"],
+  "abort_page_upload": [load_page_upload, "pageUploadOperations"],
   "get_write_request": [load_persistence, "persistenceOperations"],
   "list_write_requests": [load_persistence, "persistenceOperations"],
   "list_write_conflicts": [load_persistence, "persistenceOperations"],
@@ -82,6 +106,7 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "search_modes": [load_search, "searchOperations"],
   "search_tune": [load_search, "searchOperations"],
   "cache_stats": [load_search, "searchOperations"],
+  "search_exact": [load_search_exact, "searchExactOperations"],
   "rate_answer": [load_feedback, "feedbackOperations"],
   "search_by_image": [load_image, "imageOperations"],
   "add_tag": [load_tags, "tagsOperations"],
@@ -94,10 +119,10 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "list_link_sources": [load_links, "linksOperations"],
   "traverse_graph": [load_links, "linksOperations"],
   "wanted_pages": [load_links, "linksOperations"],
-  "apply_timeline_baseline": [load_timeline, "timelineOperations"],
-  "apply_timeline_from_contradictions": [load_timeline, "timelineOperations"],
   "add_timeline_entry": [load_timeline, "timelineOperations"],
   "get_timeline": [load_timeline, "timelineOperations"],
+  "find_conflicts": [load_views, "viewsOperations"],
+  "entity_timeline": [load_views, "viewsOperations"],
   "get_stats": [load_admin, "adminOperations"],
   "get_health": [load_admin, "adminOperations"],
   "run_doctor": [load_admin, "adminOperations"],
@@ -108,6 +133,7 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "quarantine_list": [load_admin, "adminOperations"],
   "get_write_attribution": [load_attribution, "attributionOperations"],
   "confirm_memory": [load_trust, "trustOperations"],
+  "promote_guest_note": [load_trust, "trustOperations"],
   "list_skills": [load_skills_catalog, "skillsCatalogOperations"],
   "get_skill": [load_skills_catalog, "skillsCatalogOperations"],
   "list_brain_skillpack": [load_skills_catalog, "skillsCatalogOperations"],
@@ -130,14 +156,36 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "get_raw_data": [load_raw_data, "rawDataOperations"],
   "resolve_slugs": [load_chunks, "chunksOperations"],
   "get_chunks": [load_chunks, "chunksOperations"],
+  "whois": [load_whois, "whoisOperations"],
+  "known_names": [load_known_names, "knownNamesOperations"],
   "log_ingest": [load_ingest_log, "ingestLogOperations"],
   "get_ingest_log": [load_ingest_log, "ingestLogOperations"],
   "get_usage": [load_usage, "usageOperations"],
   "file_list": [load_files, "filesOperations"],
   "file_upload": [load_files, "filesOperations"],
   "file_url": [load_files, "filesOperations"],
+  "file_register": [load_files, "filesOperations"],
+  "file_verify": [load_files, "filesOperations"],
+  "storage_find": [load_storage_manifest, "storageManifestOperations"],
+  "storage_get": [load_storage_manifest, "storageManifestOperations"],
+  "storage_list": [load_storage_manifest, "storageManifestOperations"],
+  "storage_register": [load_storage_manifest, "storageManifestOperations"],
+  "storage_update": [load_storage_manifest, "storageManifestOperations"],
+  "reveal_secret": [load_secrets, "secretsOperations"],
+  "check_claims": [load_claims, "claimsOperations"],
+  "correct": [load_correct, "correctOperations"],
+  "policy_check": [load_policy, "policyOperations"],
+  "agent_policy": [load_policy, "policyOperations"],
+  "policy_snapshot": [load_policy, "policyOperations"],
+  "capabilities": [load_policy, "policyOperations"],
+  "log_action": [load_ledger, "ledgerOperations"],
+  "ledger": [load_ledger, "ledgerOperations"],
+  "get_action": [load_ledger, "ledgerOperations"],
+  "ledger_entries": [load_ledger, "ledgerOperations"],
+  "policy_reserve": [load_ledger, "ledgerOperations"],
   "submit_job": [load_jobs, "jobsOperations"],
   "get_job": [load_jobs, "jobsOperations"],
+  "wait_job": [load_jobs, "jobsOperations"],
   "list_jobs": [load_jobs, "jobsOperations"],
   "cancel_job": [load_jobs, "jobsOperations"],
   "retry_job": [load_jobs, "jobsOperations"],
@@ -149,7 +197,14 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "submit_agent": [load_jobs, "jobsOperations"],
   "get_agent_job": [load_jobs, "jobsOperations"],
   "get_job_stats": [load_jobs, "jobsOperations"],
+  "watch_job": [load_wakeshift, "wakeshiftOperations"],
+  "watch_write_request": [load_wakeshift, "wakeshiftOperations"],
+  "watch_cron": [load_wakeshift, "wakeshiftOperations"],
+  "accept_wakeshift_terms": [load_wakeshift, "wakeshiftOperations"],
+  "list_watches": [load_wakeshift, "wakeshiftOperations"],
+  "unwatch": [load_wakeshift, "wakeshiftOperations"],
   "find_orphans": [load_orphans, "orphansOperations"],
+  "rank_entities": [load_graph_rank, "graphRankOperations"],
   "get_calibration_profile": [load_calibration, "calibrationOperations"],
   "takes_list": [load_takes, "takesOperations"],
   "takes_search": [load_takes, "takesOperations"],
@@ -168,6 +223,7 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "sources_remove": [load_sources, "sourcesOperations"],
   "sources_status": [load_sources, "sourcesOperations"],
   "sources_inspect": [load_sources, "sourcesOperations"],
+  "sources_resolve_path": [load_sources, "sourcesOperations"],
   "request_tools": [load_request_tools, "requestToolsOperations"],
   "get_recent_salience": [load_salience, "salienceOperations"],
   "find_anomalies": [load_salience, "salienceOperations"],
@@ -199,6 +255,12 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "purge_fact": [load_purge, "purgeOperations"],
   "list_page_purges": [load_purge, "purgeOperations"],
   "unpurge_page": [load_purge, "purgeOperations"],
+  "memory_recall": [load_qm_memory, "qmMemoryOperations"],
+  "memory_write": [load_qm_memory, "qmMemoryOperations"],
+  "memory_propose": [load_qm_memory, "qmMemoryOperations"],
+  "get_memory_settings": [load_memory_settings, "memorySettingsOperations"],
+  "set_memory_writeback": [load_memory_settings, "memorySettingsOperations"],
+  "memory_conversation_mode": [load_memory_settings, "memorySettingsOperations"],
   "find_contradictions": [load_insights, "find_contradictions"],
   "find_experts": [load_insights, "find_experts"],
   "find_trajectory": [load_insights, "find_trajectory"],
@@ -225,10 +287,22 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "loops_close": [load_loops, "loopsOperations"],
   "loops_mute": [load_loops, "loopsOperations"],
   "loops_unmute": [load_loops, "loopsOperations"],
+  "household_due": [load_household, "householdOperations"],
+  "household_add": [load_household, "householdOperations"],
+  "household_mark": [load_household, "householdOperations"],
+  "household_replace": [load_household, "householdOperations"],
+  "at_risk": [load_household, "householdOperations"],
   "questions_pin": [load_questions, "questionsOperations"],
   "questions_list": [load_questions, "questionsOperations"],
   "questions_status": [load_questions, "questionsOperations"],
   "questions_refresh": [load_questions, "questionsOperations"],
   "questions_unpin": [load_questions, "questionsOperations"],
   "mute_notice": [load_notices, "noticesOperations"],
+  "learned": [load_learned, "learnedOperations"],
+  "learned_keep": [load_learned, "learnedOperations"],
+  "learned_undo": [load_learned, "learnedOperations"],
+  "onboarding_status": [load_onboarding, "onboardingOperations"],
+  "onboarding_off": [load_onboarding, "onboardingOperations"],
+  "propose_jobs": [load_propose, "proposeOperations"],
+  "propose_decide": [load_propose, "proposeOperations"],
 };

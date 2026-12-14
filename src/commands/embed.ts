@@ -1,8 +1,10 @@
+import { sqlEngineKind } from '../core/sql-engine-kind.ts';
+import { type EmbedBackfillPlan } from '../core/embed-consent.ts';
 import { jsonRequested } from '../core/cli-force-exit.ts';
 import { prepareProseChunks } from '../core/markdown-chunks.ts';
 import type { FenceChunkOverlay } from '../core/eligibility/fence-overlay.ts';
 import { prepareEmbeddingProjections, countArchivedEmbeddingWork, reportBlockedProjections } from '../core/embedding-readiness.ts';
-import { embedStaleFacts, type EmbedFactsResult } from '../core/embed-facts.ts';
+import { embedStaleFacts, refusedFactsLine, type EmbedFactsResult } from '../core/embed-facts.ts';
 import { embedTakesForStaleDrain, type EmbedTakesResult } from '../core/embed-takes.ts';
 import { parseFactEmbedArgs } from './embed-facts-delegate.ts';
 import { readProjectionSnapshot, installPageProjection, installPageEmbeddings, PageProjectionConflictError, retryProjectionConflict } from '../core/page-state/projections.ts';
@@ -16,7 +18,8 @@ import { carryChunkMetadata, probeEmbedder, resolveProvenanceStamp, stampIfPageP
 import type { StaleImageSweepResult } from '../core/embed-stale-images.ts';
 import { resolveMaxChunkTokens } from '../core/embedding-input-limit.ts';
 import { healOversizedPageChunks, healedChunksToStaleRows } from '../core/embed-oversize-heal.ts';
-import { healAndReportOverLength, statusFromCause } from '../core/embed-overlength-heal.ts';
+import { acquirePageEmbeddingLease, stillPendingChunks } from '../core/page-embedding-lease.ts';
+import { healAndReportOverLength, isSingleInputOverLengthError, statusFromCause } from '../core/embed-overlength-heal.ts';
 import {
   createEmbedStallWatchdog,
   resolveEmbedStallAbortSeconds,
@@ -25,15 +28,17 @@ import {
 import { createProgress, type ProgressReporter } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
 import { StaleChunkProgress } from '../core/embed-stale-progress.ts';
-import { assertEmbeddingEnabled } from '../core/embedding-dim-check.ts';
+import { assertBrainRowEmbeddingEnabled } from '../core/embedding-dim-check.ts';
 import { writeCliError } from '../cli/cli-error.ts';
-import { countRestampOnlyChunks, invalidateStaleSignatureEmbeddingsGuarded } from '../core/embedding-invalidation.ts';
+import { countRestampOnlyChunks, hasSignatureDrift, invalidateStaleSignatureEmbeddingsGuarded } from '../core/embedding-invalidation.ts';
+import { contentDriftSweepLine, runContentDriftSweep, type ContentDriftSweepStatus } from '../core/content-drift-sweep.ts';
 import { loadConfig, type GBrainConfig } from '../core/config.ts';
 import { slog, serr } from '../core/console-prefix.ts';
 import { embedBudgetStopVerdict, noteEmbedBudgetStop } from '../core/embed-budget-stop.ts';
-import { embedCostCap, embedCostStopVerdict, noteEmbedCostStop } from '../core/embed-cost-cap.ts';
+import { embedCostCap, embedCostStopVerdict, isCostCapAbort, noteEmbedCostStop } from '../core/embed-cost-cap.ts';
 import type { Authorization } from '../core/consent.ts';
-import { filterOutEmbedSkipped } from '../core/embed-skip.ts';
+import { BudgetExhausted, loadPricingOverrides } from '../core/budget/budget-tracker.ts';
+import { filterOutEmbedSkipped, isEmbedSkipped } from '../core/embed-skip.ts';
 import { runSlidingPool } from '../core/worker-pool.ts';
 import { isAborted, anySignal, AbortError } from '../core/abort-check.ts';
 import { type DbPacer, createDbPacer, createNoopPacer, observed } from '../core/db-pacer.ts';
@@ -46,10 +51,14 @@ import {
 import { tryAcquireDbLock, type DbLockHandle } from '../core/db-lock.ts';
 import { embedBackfillLockId } from '../core/embed-backfill-lock.ts';
 import { AITransientError } from '../core/ai/errors.ts';
+import { isAIInvocationPolicyError } from '../core/ai/invocation-guard.ts';
 import { resolveEmbedConcurrency } from '../core/embed-concurrency.ts';
 export { resolveEmbedConcurrency, _resetEmbedConcurrencyClampWarningForTest } from '../core/embed-concurrency.ts';
 import { isEmbeddingZeroNormError } from '../core/ai/embedding-guard.ts';
 import { wrapChunkTextsForStoredMode } from '../core/embedding-context.ts';
+import { meterPageBatch, spendGrant } from '../core/page-embedding-budget.ts';
+import { heldApprovalUsd, heldEmbedArgv } from '../core/held-embedding.ts';
+import { countSegmentedEmbedRows, embedSegmentedPage, readSealedSegmentedEmbedPage, readSegmentedEmbedPage, type SegmentedEmbedPage } from '../core/page-body/segmented-embedding.ts';
 import {
   restampIfDemotedToTitleTier,
   embedBatchWithBackoff,
@@ -67,12 +76,12 @@ import {
 export {
   restampIfDemotedToTitleTier,
   MAX_RATE_LIMIT_RETRIES,
-  RATE_LIMIT_FALLBACK_MS,
+  RATE_LIMIT_FALLBACK_MS, RATE_LIMIT_MAX_BACKOFF_MS,
   RATE_LIMIT_PAD_MS,
   RATE_LIMIT_JITTER,
   detect429FromCause,
   detectGatewayErrorFromCause,
-  parseRetryDelayMs,
+  extractRetryAfterHeader, parseRetryAfterHeaderMs, parseRetryDelayMs,
   RATE_LIMIT_ATTEMPT_FLOOR_MS,
   _setRateLimitFloorsForTests,
   rateLimitDelayMs,
@@ -83,7 +92,7 @@ export {
   transientBackoffMs,
   isTransientNetworkEmbedError,
 } from '../core/embed-retry.ts';
-export type { EmbedBatchWithBackoffOpts } from '../core/embed-retry.ts';
+export type { EmbedBatchWithBackoffOpts, ParseRetryDelayOpts } from '../core/embed-retry.ts';
 
 /** #3037: cap failure samples so a corpus-wide outage doesn't bloat --json. */
 const FAILURE_SAMPLE_CAP = 10;
@@ -148,6 +157,8 @@ export interface EmbedOpts {
   slugs?: string[];
   /** Embed a single page. */
   slug?: string;
+  /** The user's `--max-usd N` on a foreground `--slugs`/`--held` run: lifts a large page's hold and raises its per-page cap by N. */
+  approvedPageCapUsd?: number;
   /**
    * v0.31.12: scope to a specific source. When set, only pages from this
    * source are embedded. When omitted, all sources are processed (but
@@ -370,6 +381,8 @@ export interface EmbedResult {
   budget_reason?: string;
   /** #5885: the takes pass of a `stale` drain, when it ran. Its failures are also counted in `failures`. */
   takes?: EmbedTakesResult;
+  /** #7117: the content-drift sweep of a `stale` drain (core/content-drift-sweep.ts): counts, cursor, pass state, error. */
+  content_drift?: ContentDriftSweepStatus;
 }
 
 /**
@@ -431,7 +444,7 @@ async function preflightDimMismatch(engine: BrainEngine, dryRun: boolean): Promi
     requestedDims: resolvedDims,
     requestedModel: resolvedModel,
     source: 'embed',
-    engineKind: engine.kind,
+    engineKind: sqlEngineKind(engine.kind, 'gbrain embed'),
     databasePath,
   });
   throw new EmbeddingDimMismatchError(recipe);
@@ -441,7 +454,7 @@ export async function runEmbedCore(engine: BrainEngine, opts: EmbedOpts): Promis
   // v0.37.10.0 T7 (D9): refuse cleanly when init persisted the deferred-setup
   // sentinel. Skipped in dryRun mode so plan-mode introspection still works.
   if (!opts.dryRun) {
-    assertEmbeddingEnabled(loadConfig());
+    await assertBrainRowEmbeddingEnabled(engine, loadConfig());
   }
 
   // v0.41.6.0 D1: preflight embedding credentials. Skipped in dryRun mode
@@ -478,12 +491,12 @@ export async function runEmbedCore(engine: BrainEngine, opts: EmbedOpts): Promis
     for (const s of opts.slugs) {
       if (isAborted(opts.signal)) break; // #1737: stop the per-slug loop on abort
       try {
-        await embedPage(engine, s, !!opts.dryRun, result, opts.sourceId, opts.signal, opts.quiet);
+        await embedPage(engine, s, !!opts.dryRun, result, opts.sourceId, opts.signal, opts.quiet, opts.approvedPageCapUsd);
       } catch (e: unknown) {
         if (isAborted(opts.signal)) break; // shutdown, not a failure
-        // #3037: a page-level error (not found, DB write) must not exit 0.
-        // Chunk-level embed failures are counted inside embedPage; this
-        // counts the page itself (chunk count unknown at this site).
+        if (isAIInvocationPolicyError(e)) throw e;
+        // #3037: a page-level error (not found, DB write) must not exit 0; chunk
+        // failures are counted inside embedPage, this counts the page itself.
         recordFailure(result, 1, s, e);
         serr(`  Error embedding ${s}: ${e instanceof Error ? e.message : e}`);
       }
@@ -727,7 +740,7 @@ export async function runEmbedCore(engine: BrainEngine, opts: EmbedOpts): Promis
     let drainError: { err: unknown } | undefined;
     const drain = (async () => {
       try {
-        await withChunkStatisticsRefresh(engine, () => !opts.dryRun && result.embedded > 0 && !isAborted(drainSignal), () => embedAll(engine, !!opts.stale, !!opts.dryRun, result, opts.onProgress, opts.sourceId, {
+        await withChunkStatisticsRefresh(engine, () => opts.dryRun || isAborted(drainSignal) ? 0 : result.embedded, () => embedAll(engine, !!opts.stale, !!opts.dryRun, result, opts.onProgress, opts.sourceId, {
           batchSize: opts.batchSize,
           priority: opts.priority,
           catchUp: opts.catchUp,
@@ -813,7 +826,7 @@ export async function runEmbedCore(engine: BrainEngine, opts: EmbedOpts): Promis
     return result;
   }
   if (opts.slug) {
-    await embedPage(engine, opts.slug, !!opts.dryRun, result, opts.sourceId, opts.signal, opts.quiet);
+    await embedPage(engine, opts.slug, !!opts.dryRun, result, opts.sourceId, opts.signal, opts.quiet, opts.approvedPageCapUsd);
     return result;
   }
   throw new Error('No embed target specified. Pass { slug }, { slugs }, { all }, or { stale }.');
@@ -883,10 +896,11 @@ function slugsAfter(args: readonly string[], at: number): string[] {
 
 export async function runEmbed(engine: BrainEngine, args: string[], selectedConfig: GBrainConfig | null = null,
   /** The CLI's consent outcome (src/cli/commands/embed.ts); its cap meters the run (fix wave 13 P1.18). */
-  consent: { authorization: Authorization | null } | null = null): Promise<EmbedResult | EmbedFactsResult | StaleImageSweepResult | undefined> {
+  consent: { authorization: Authorization | null; plan?: EmbedBackfillPlan } | null = null): Promise<EmbedResult | EmbedFactsResult | StaleImageSweepResult | undefined> {
   if (args.includes('--facts')) {
     const result = await embedStaleFacts(engine, parseFactEmbedArgs(args), selectedConfig);
     if (!jsonRequested(args)) console.log(JSON.stringify(result, null, 2));
+    if (result.refused_oversized) serr(refusedFactsLine(result)!);
     return result;
   }
   // Keyless clean refusal — see isKeylessStaleRefusal. Checked BEFORE the
@@ -896,7 +910,8 @@ export async function runEmbed(engine: BrainEngine, args: string[], selectedConf
   const keylessConfig = loadConfig();
   if (isKeylessStaleRefusal(args, keylessConfig?.embedding_disabled)) {
     const enable = (await import('../core/readiness.ts')).embeddingEnablement(keylessConfig!).argv ?? ['gbrain', 'init', '--force', '--embedding-model', '<provider:model>'];
-    process.stderr.write('[embed] Embeddings are disabled on this brain (keyless install). Nothing to backfill; keyword search keeps working. '
+    process.stderr.write('[embed] Embeddings are disabled on this brain (keyless install), so there are no vectors to compute. Keyword search covers every chunked page; '
+      + 'pages an older version skipped for size become keyword-searchable with gbrain reindex --oversized (free). '
       + `Turn on semantic search (pages and facts are kept): ${(await import('../core/agent-output.ts')).shellQuote(enable)}\n`);
     return {
       embedded: 0, skipped: 0, would_embed: 0, total_chunks: 0,
@@ -905,9 +920,13 @@ export async function runEmbed(engine: BrainEngine, args: string[], selectedConf
     };
   }
 
+  if (args.includes('--held')) {
+    const held = await heldEmbedArgv(engine, args, currentEmbeddingSignature(), args.includes('--json') ? serr : slog);
+    return 'argv' in held ? runEmbed(engine, held.argv, selectedConfig, consent) : held;
+  }
   const authorization = consent?.authorization ?? null;
-  const costCap = args.includes('--dry-run') || args.includes('--background') ? null : embedCostCap(authorization?.cap_usd, authorization?.cap_source);
-  if (args.includes('--images')) return (await import('../core/embed-stale-images.ts')).runEmbedStaleImagesCli(engine, args, costCap); // lazy: keeps import-file out of embed's graph
+  const costCap = args.includes('--dry-run') || authorization?.cap_usd == null ? null : embedCostCap(authorization.cap_usd, authorization.cap_source, consent?.plan?.pricingOverrides ?? await loadPricingOverrides(engine));
+  if (args.includes('--images')) return (await import('../core/embed-stale-images.ts')).runEmbedStaleImagesCli(engine, args, costCap, consent?.plan?.imagePlan); // lazy: keeps import-file out of embed's graph
   // v0.36+ T7: --background submits via Minion queue, returns job_id to
   // stdout, exits. Same semantics in TTY and cron (D9).
   if (args.includes('--background')) {
@@ -926,6 +945,7 @@ export async function runEmbed(engine: BrainEngine, args: string[], selectedConf
         return {
           all: cleanArgs.includes('--all'),
           stale: cleanArgs.includes('--stale'),
+          noImages: cleanArgs.includes('--no-images'),
           dryRun: cleanArgs.includes('--dry-run'),
           slugs: slugsI >= 0 ? slugsAfter(cleanArgs, slugsI) : undefined,
           sourceId: srcI >= 0 ? cleanArgs[srcI + 1] : undefined,
@@ -971,14 +991,15 @@ export async function runEmbed(engine: BrainEngine, args: string[], selectedConf
 
   let opts: EmbedOpts;
   if (slugsIdx >= 0) {
-    opts = { slugs: slugsAfter(args, slugsIdx), dryRun, sourceId, batchSize, priority, catchUp };
+    const approvedPageCapUsd = await heldApprovalUsd(engine, args);
+    opts = { slugs: slugsAfter(args, slugsIdx), dryRun, sourceId, batchSize, priority, catchUp, ...(approvedPageCapUsd !== undefined && { approvedPageCapUsd }) };
   } else if (all || stale) {
     // E-2: CLI-only single-flight for stale runs (the minion path locks itself).
     opts = { all, stale, dryRun, sourceId, batchSize, priority, catchUp, ...(pace && { pace }), ...(stale && { singleFlight: true }), ...(includeNullSignature && { includeNullSignature: true }) };
   } else {
-    const slug = args.find(a => !a.startsWith('--'));
+    const slug = (await import('./embed-slug-args.ts')).embedSlugTarget(args);
     if (!slug) {
-      serr('Usage: gbrain embed [<slug>|--all|--stale|--slugs s1 s2 ...] [--dry-run] [--batch-size N] [--priority recent] [--catch-up] [--include-null-signature] [--yes | --max-usd N] | --stale --images (gbrain embed --help: paid runs need the user\'s approval)');
+      serr('Usage: gbrain embed [<slug>|--all|--stale|--slugs s1 s2 ...|--held] [--dry-run] [--batch-size N] [--priority recent] [--catch-up] [--include-null-signature] [--yes | --max-usd N] | --stale --images (gbrain embed --help: paid runs need the user\'s approval)');
       process.exit(1);
     }
     opts = { slug, dryRun, sourceId, batchSize, priority, catchUp };
@@ -997,7 +1018,7 @@ export async function runEmbed(engine: BrainEngine, args: string[], selectedConf
   if (costCap) opts.signal = costCap.signal;
   try {
     // #6529: a multimodal install rebuilds its image pages first, inside the same cap (lazy: keeps import-file out of embed's graph).
-    const images = stale && slugsIdx < 0 ? await (await import('../core/embed-stale-images.ts')).runStaleImageSweepFirst(engine, { sourceId, dryRun, costCap }) : null;
+    const images = stale && !all && slugsIdx < 0 && !args.includes('--no-images') && (!consent?.plan || consent.plan.imagePlan) ? await (await import('../core/embed-stale-images.ts')).runStaleImageSweepFirst(engine, { sourceId, dryRun, costCap, frozenPlan: consent?.plan?.imagePlan }) : null;
     const result = (await import('../core/embed-stale-images.ts')).foldImageSweep(costCap ? await costCap.metered(() => runEmbedCore(engine, opts)) : await runEmbedCore(engine, opts), images);
     if (progressDone !== null) progress.finish();
     const capped = costCap?.hit();
@@ -1053,6 +1074,34 @@ export async function runEmbed(engine: BrainEngine, args: string[], selectedConf
   }
 }
 
+/**
+ * Wave B: embed a segmented page's vector-less live rows (all of them with `all`)
+ * by keyset (`embedSegmentedPage`), never through its body or a whole-page
+ * chunk read. A dry run only counts those rows.
+ */
+async function embedSegmented(engine: BrainEngine, page: SegmentedEmbedPage, result: EmbedResult,
+  opts: { dryRun: boolean; signal?: AbortSignal; signature?: string; approvedCapUsd?: number; all?: boolean }): Promise<void> {
+  if (opts.dryRun) {
+    const counts = await countSegmentedEmbedRows(engine, page.id);
+    result.total_chunks += counts.total;
+    result.would_embed += opts.all ? counts.total : counts.stale;
+    result.pages_processed++;
+    return;
+  }
+  try {
+    const done = await embedSegmentedPage(engine, page, { embedFn: (texts, o) => embedBatchWithBackoff(texts, o),
+      signal: opts.signal, signature: opts.signature, approvedCapUsd: opts.approvedCapUsd, all: opts.all });
+    result.embedded += done.embedded;
+    const stamp = done.complete ? await resolveProvenanceStamp(engine, opts.signature) : undefined;
+    if (stamp) await stampIfPageProvenanceComplete(engine, page.slug, page.source_id, stamp);
+    if (done.stopped === 'page_moved') recordFailure(result, 1, page.slug, EMBED_UNAVAILABLE_MESSAGE);
+  } catch (e: unknown) {
+    if (isAborted(opts.signal) || isAIInvocationPolicyError(e)) throw e;
+    recordFailure(result, 1, page.slug, e);
+  }
+  result.pages_processed++;
+}
+
 async function embedPage(
   engine: BrainEngine,
   slug: string,
@@ -1061,11 +1110,18 @@ async function embedPage(
   sourceId?: string,
   signal?: AbortSignal,
   quiet?: boolean,
+  approvedPageCapUsd?: number,
 ) {
   const opts = sourceId ? { sourceId } : undefined;
   const initial = await engine.readPageSnapshot(slug, opts);
   if (!initial) {
     throw new Error(`Page not found: ${slug}`);
+  }
+  const segmented = await readSealedSegmentedEmbedPage(engine, initial.page, !dryRun);
+  if (segmented) {
+    if (isEmbedSkipped(initial.page.frontmatter)) { if (!quiet) serr(`  ${slug}: skipped (frontmatter.embed_skip set); its chunks stay keyword-searchable`); return; }
+    await embedSegmented(engine, segmented, result, { dryRun, signal, signature: currentEmbeddingSignature() ?? undefined, approvedCapUsd: approvedPageCapUsd });
+    return;
   }
   const origin = await readProjectionSnapshot(engine, slug, initial.page.source_id, { allowUnsealed: true, requireLiveSource: !dryRun });
   if (!origin || origin.snapshot.revision !== initial.revision || origin.snapshot.page.id !== initial.page.id
@@ -1075,6 +1131,7 @@ async function embedPage(
   }
   const snapshot = origin.snapshot;
   const page = snapshot.page;
+  if (isEmbedSkipped(page.frontmatter)) { if (!quiet) serr(`  ${slug}: skipped (frontmatter.embed_skip set); its chunks stay keyword-searchable`); return; }
 
   // Get existing chunks or create new ones.
   // In dryRun, we still chunk the text locally to count what WOULD be
@@ -1124,7 +1181,7 @@ async function embedPage(
   // keying on embedded_at alone silently no-ops ("all chunks already
   // embedded") on a rebuild-darkened page. Older callers that selected chunks
   // without the boolean fall back to embedded_at.
-  const toEmbed = chunks.filter(c => !c.embedded_at || c.embedding_is_null === true);
+  let toEmbed = chunks.filter(c => !c.embedded_at || c.embedding_is_null === true);
   result.total_chunks += chunks.length;
   result.skipped += chunks.length - toEmbed.length;
 
@@ -1156,16 +1213,21 @@ async function embedPage(
     recordFailure(result, toEmbed.length, slug, EMBED_UNAVAILABLE_MESSAGE);
     return;
   }
+  const metered = await meterPageBatch(engine, prepared.snapshot.page, toEmbed,
+    { signature: currentEmbeddingSignature(), announceHeld: true, ...(approvedPageCapUsd !== undefined && { approvedCapUsd: approvedPageCapUsd }) });
+  if (!metered) { result.pages_processed++; return; }
+  toEmbed = metered.chunks;
   let embeddings: (Float32Array | null)[];
   let failed = 0;
   let firstError: unknown;
+  let partial: { completed: number } | undefined;
   try {
-    ({ embeddings, failed, firstError } = await embedPageTexts(
+    ({ embeddings, failed, firstError, partial } = await spendGrant(metered.grant, () => embedPageTexts(
       wrapChunkTextsForStoredMode(prepared.snapshot.page, toEmbed),
       signal ? { abortSignal: signal } : {},
-    ));
+    )));
   } catch (e: unknown) {
-    if (isAborted(signal)) throw e;
+    if (isAborted(signal) || isAIInvocationPolicyError(e)) throw e;
     recordFailure(result, toEmbed.length, slug, e);
     result.pages_processed++;
     serr(`  Error embedding ${slug}: ${e instanceof Error ? e.message : e}`);
@@ -1185,26 +1247,27 @@ async function embedPage(
     token_count: c.token_count || Math.ceil(c.chunk_text.length / 4),
   }));
 
-  const fullyEmbedded = failed === 0 && toEmbed.length === chunks.length;
+  const fullyEmbedded = failed === 0 && !partial && toEmbed.length === chunks.length;
   // Vectors and their completion stamps share the page guard. A later
   // contextual rebuild must not be relabeled by this attempt's restamp.
-  if (!await engine.transaction(async tx => {
-    if (!await installPageEmbeddings(tx, prepared, updated,
-      fullyEmbedded ? currentEmbeddingSignature() ?? undefined : undefined)) return false;
-    if (fullyEmbedded) await restampIfDemotedToTitleTier(tx, prepared.snapshot.page, slug, page.source_id);
-    return true;
-  })) {
+  const install = await engine.transaction(async tx => {
+    const installed = await installPageEmbeddings(tx, prepared, updated,
+      fullyEmbedded ? currentEmbeddingSignature() ?? undefined : undefined);
+    if (fullyEmbedded && installed.complete) await restampIfDemotedToTitleTier(tx, prepared.snapshot.page, slug, page.source_id);
+    return installed;
+  });
+  if (!install.complete && install.installed === 0) {
     recordFailure(result, toEmbed.length, slug, EMBED_UNAVAILABLE_MESSAGE);
     return;
   }
-  result.embedded += toEmbed.length - failed;
+  result.embedded += install.installed;
   if (failed > 0) {
     recordFailure(result, failed, slug, firstError);
-    serr(`  ${slug}: ${failed} chunk(s) failed to embed; embedded the other ${toEmbed.length - failed}`);
+    serr(`  ${slug}: ${failed} chunk(s) failed to embed; embedded the other ${install.installed}`);
     await healAndReportOverLength(engine, slug, page.source_id, firstError, toEmbed.map(c => c.chunk_text), serr);
   }
   result.pages_processed++;
-  if (!quiet) slog(`${slug}: embedded ${toEmbed.length - failed} chunks`);
+  if (!quiet) slog(`${slug}: embedded ${install.installed} chunks`);
 }
 
 /**
@@ -1318,6 +1381,8 @@ async function embedAll(
     // target the correct (source_id, slug) row, not the 'default' source.
     const pageSourceId = page.source_id;
     const pageOpts = pageSourceId ? { sourceId: pageSourceId } : undefined;
+    const segmented = await observed(pacer, () => readSealedSegmentedEmbedPage(engine, page, !dryRun));
+    if (segmented) { await embedSegmented(engine, segmented, result, { dryRun, signal, signature, all: true }); return; }
     const prepared = await observed(pacer, () => readProjectionSnapshot(engine, page.slug, pageSourceId, { requireLiveSource: !dryRun }));
     if (!prepared) {
       if (!dryRun) recordFailure(result, 1, page.slug, EMBED_UNAVAILABLE_MESSAGE);
@@ -1325,7 +1390,7 @@ async function embedAll(
     }
     page = prepared.snapshot.page;
     const chunks = prepared.chunks;
-    const toEmbed = chunks; // staleOnly path handled above via embedAllStale
+    let toEmbed = chunks; // staleOnly path handled above via embedAllStale
 
     result.total_chunks += chunks.length;
     result.skipped += chunks.length - toEmbed.length;
@@ -1345,15 +1410,24 @@ async function embedAll(
       return;
     }
 
+    const metered = await meterPageBatch(engine, page, toEmbed, { signature, announceHeld: true });
+    if (!metered) {
+      processed++;
+      result.pages_processed++;
+      onProgress?.(processed, pages.length, result.embedded);
+      return;
+    }
+    toEmbed = metered.chunks;
+
     try {
       // #3507: reproduce the page's stored wrapping convention (see embedPage).
       // #3037: per-chunk failure isolation — one bad chunk costs one chunk,
       // not the whole page's siblings. The wrapped texts feed the fan-out
       // too, so an isolation retry never strips the contextual prefixes.
-      const { embeddings, failed, firstError } = await embedPageTexts(
+      const { embeddings, failed, firstError, partial } = await spendGrant(metered.grant, () => embedPageTexts(
         wrapChunkTextsForStoredMode(page, toEmbed),
         signal ? { abortSignal: signal } : {},
-      );
+      ));
       // Build a map of new embeddings by chunk_index
       const embeddingMap = new Map<number, Float32Array>();
       for (let j = 0; j < toEmbed.length; j++) {
@@ -1372,21 +1446,24 @@ async function embedAll(
       }));
       // Partial failures retain their old context; a full completion stamps
       // its vectors and title-tier convention in the same guarded transaction.
-      if (!await observed(pacer, () => engine.transaction(async tx => {
-        if (!await installPageEmbeddings(tx, prepared, updated, failed === 0 ? signature : undefined)) return false;
-        if (failed === 0) await restampIfDemotedToTitleTier(tx, prepared.snapshot.page, page.slug, pageSourceId);
-        return true;
-      }))) {
+      const install = await observed(pacer, () => engine.transaction(async tx => {
+        const whole = failed === 0 && !partial && toEmbed.length === chunks.length;
+        const installed = await installPageEmbeddings(tx, prepared, updated, whole ? signature : undefined);
+        if (whole && installed.complete) await restampIfDemotedToTitleTier(tx, prepared.snapshot.page, page.slug, pageSourceId);
+        return installed;
+      }));
+      if (!install.complete && install.installed === 0) {
         recordFailure(result, toEmbed.length, page.slug, EMBED_UNAVAILABLE_MESSAGE);
         return;
       }
-      result.embedded += toEmbed.length - failed;
+      result.embedded += install.installed;
       if (failed > 0) {
         recordFailure(result, failed, page.slug, firstError);
-        serr(`\n  ${page.slug}: ${failed} chunk(s) failed to embed; embedded the other ${toEmbed.length - failed}`);
+        serr(`\n  ${page.slug}: ${failed} chunk(s) failed to embed; embedded the other ${install.installed}`);
         await healAndReportOverLength(engine, page.slug, pageSourceId, firstError, toEmbed.map(c => c.chunk_text), serr);
       }
     } catch (e: unknown) {
+      if (isAIInvocationPolicyError(e)) throw e;
       // #3037: count the darkened page so the run can't exit 0 (abort is a
       // shutdown, not a failure).
       if (!isAborted(signal)) recordFailure(result, toEmbed.length, page.slug, e);
@@ -1414,6 +1491,7 @@ async function embedAll(
     onItem: (page) => embedOnePage(page),
     failureLabel: (page) => page.slug,
     onError: (e, page) => {
+      if (isAIInvocationPolicyError(e)) throw e;
       if (isAborted(signal)) return 'continue';
       recordFailure(result, 1, page.slug, e);
       serr(`\n  Error embedding ${page.slug}: ${e instanceof Error ? e.message : e}`);
@@ -1696,26 +1774,22 @@ async function embedAllStale(
   // stale selector excludes them, so NULLing them here (the migrate
   // embeddings drain path included) would be permanent loss.
   //
-  // #4283: NULLing is conditional on a WORKING embedder. The drift pre-count
+  // #4283: NULLing is conditional on a WORKING embedder. The drift pre-check
   // keeps the probe's one embed call off the no-drift common path; a failed
   // probe (bad key, unreachable provider, wrong-dims model) skips the
   // invalidation so a misresolved config can't strip vectors it can never
   // replace. validateEmbeddingCreds at runEmbedCore entry is a static env
   // check only — the probe is the live proof.
   if (!dryRun && signature) {
-    let signatureDrift = 0;
+    let drifted = false;
     try {
-      const sources = await engine.executeRaw<{ id: string }>('SELECT id FROM sources WHERE NOT archived AND ($1::text IS NULL OR id=$1) ORDER BY id', [sourceId ?? null]);
-      for (const source of sources) {
-        const wide = await engine.countStaleChunks({ sourceId: source.id, signature, ...(includeNullSig && { includeNullSignature: true }) });
-        const nullOnly = await engine.countStaleChunks({ sourceId: source.id });
-        signatureDrift += wide - nullOnly;
-      }
+      // #7148: one page-first EXISTS, never a count over every chunk, so a timeout can no longer read as "no drift".
+      drifted = await hasSignatureDrift(engine, { signature, ...(sourceId && { sourceId }), ...(includeNullSig && { includeNullSignature: true }) });
     } catch {
-      // Pre-count is best-effort; fall through as "no drift" (no NULLing).
+      // Pre-check is best-effort; fall through as "no drift" (no NULLing).
     }
     let invalidated = 0;
-    if (signatureDrift > 0) {
+    if (drifted) {
       const probeOk = await probeEmbedder(
         (texts, fnOpts) => embedBatchWithBackoff(texts, { abortSignal: fnOpts.abortSignal }),
         signature,
@@ -1732,7 +1806,7 @@ async function embedAllStale(
         });
       } else {
         serr(
-          `  [embed] WARNING: ${signatureDrift} chunk(s) drifted from signature ${signature} but the ` +
+          `  [embed] WARNING: embedded chunk(s) drifted from signature ${signature} but the ` +
           `embedder probe failed — SKIPPING invalidation (existing vectors preserved). ` +
           `Check embedding provider config/credentials.`,
         );
@@ -1753,20 +1827,23 @@ async function embedAllStale(
     // brain, so an unaffected run stays quiet.
     if (!includeNullSig) {
       try {
-        const wide = await engine.countStaleChunks({ ...sourceOpt, signature, includeNullSignature: true });
-        const narrow = await engine.countStaleChunks({ ...sourceOpt, signature });
-        // #5527: a NULL-signature page whose vectors already match the current
-        // model, width and text is only missing its stamp, not in another space.
-        const currentSpace = await countRestampOnlyChunks(engine, { signature, sourceId, includeNullSignature: true })
-          - await countRestampOnlyChunks(engine, { signature, sourceId });
-        const leftBehind = wide - narrow - currentSpace;
-        if (leftBehind > 0) {
-          serr(
-            `  [embed] WARNING: ${leftBehind} embedded chunk(s) sit on pages with no recorded ` +
-            `embedding signature and were NOT invalidated — they remain in the previous model's ` +
-            `embedding space. Re-run with --include-null-signature (or use ` +
-            `\`gbrain migrate embeddings\`) to re-embed them.`,
-          );
+        // Only a page with no recorded signature and an embedded chunk can be left behind; without one, skip the counts and the restamp-only md5 scan.
+        if (await hasSignatureDrift(engine, { signature, ...(sourceId && { sourceId }), nullSignatureOnly: true })) {
+          const wide = await engine.countStaleChunks({ ...sourceOpt, signature, includeNullSignature: true });
+          const narrow = await engine.countStaleChunks({ ...sourceOpt, signature });
+          // #5527: a NULL-signature page whose vectors already match the current
+          // model, width and text is only missing its stamp, not in another space.
+          const currentSpace = await countRestampOnlyChunks(engine, { signature, sourceId, includeNullSignature: true })
+            - await countRestampOnlyChunks(engine, { signature, sourceId });
+          const leftBehind = wide - narrow - currentSpace;
+          if (leftBehind > 0) {
+            serr(
+              `  [embed] WARNING: ${leftBehind} embedded chunk(s) sit on pages with no recorded ` +
+              `embedding signature and were NOT invalidated — they remain in the previous model's ` +
+              `embedding space. Re-run with --include-null-signature (or use ` +
+              `\`gbrain migrate embeddings\`) to re-embed them.`,
+            );
+          }
         }
       } catch {
         // The warning probe is best-effort; never break the embed run.
@@ -1780,18 +1857,14 @@ async function embedAllStale(
   // bounded by real content edits (config-independent, unlike signature
   // drift) and those vectors point at stale text either way. NULL hash
   // (pre-v133 rows) is grandfathered.
+  // #7117: bounded batches, a saved cursor and a per-run time budget (core/content-drift-sweep.ts);
+  // a failed batch is reported, never thrown, so the NULL-only loop still runs.
   if (!dryRun) {
-    try {
-      const drifted = staleOpts?.assertOwned ? await engine.transaction(async tx => {
-        await staleOpts?.assertOwned?.(tx);
-        return tx.invalidateContentDriftEmbeddings(sourceId ? { sourceId } : undefined);
-      }) : await engine.invalidateContentDriftEmbeddings(sourceId ? { sourceId } : undefined);
-      if (drifted > 0 && !staleOpts?.quiet) {
-        slog(`[embed] invalidated ${drifted} chunk(s) whose text changed after embedding (content drift)`);
-      }
-    } catch {
-      // Best-effort (pre-v133 schema mid-upgrade); the NULL-only loop still runs.
-    }
+    result.content_drift = await runContentDriftSweep(engine, { ...(sourceId && { sourceId }), signal: externalSignal,
+      assertOwned: staleOpts?.assertOwned, ...(BUDGET_MS !== null && { deadline: overallStartedAt + BUDGET_MS }) });
+    const line = contentDriftSweepLine(result.content_drift, !!staleOpts?.quiet);
+    if (line) serr(`  [embed] ${line}`);
+    if (isAborted(externalSignal)) return;
   }
 
   // Pre-flight: 0 stale chunks → nothing to do, no further DB reads.
@@ -2012,6 +2085,10 @@ async function embedAllStale(
         const keySourceId = stale[0]?.source_id ?? 'default';
         const slug = stale[0].slug;
         try {
+          const segmented = await observed(pacer, () => readSegmentedEmbedPage(engine, { sourceId: keySourceId, slug }));
+          if (segmented) { await embedSegmented(engine, segmented, result, { dryRun: false, signal: effectiveSignal, signature }); processedPageKeys.add(key); return; }
+          await using lease = await acquirePageEmbeddingLease(engine, stale[0].page_id, { signal: effectiveSignal });
+          if (lease.busy) return;
           // SUP-3874: split legacy oversized chunk_text BEFORE the embed call.
           // `--stale` reuses stored rows; without this, one pre-cap chunk
           // (e.g. a long pre-cap notes page on a 512-token model) fails
@@ -2050,12 +2127,14 @@ async function embedAllStale(
           }
           const selected = new Map(stale.map(c => [c.chunk_index, c]));
           const existing = prepared.chunks;
-          stale = existing.filter(c => selected.get(c.chunk_index)?.chunk_text === c.chunk_text)
-            .map(c => ({ ...selected.get(c.chunk_index)!, ...c }));
+          stale = stillPendingChunks(existing, selected);
           if (!stale.length) return;
           const pageRow = prepared.snapshot.page;
-          const { embeddings, failed, firstError } = await embedPageTexts(
-            wrapChunkTextsForStoredMode(pageRow, stale), { abortSignal: effectiveSignal });
+          const metered = await meterPageBatch(engine, pageRow, existing.filter(c => !c.embedded_at), { signature, announceHeld: true });
+          if (!metered) return;
+          if (metered.grant) stale = metered.chunks.map(c => ({ ...(selected.get(c.chunk_index) ?? { source_id: keySourceId, slug, page_id: pageRow.id }), ...c }));
+          const { embeddings, failed, firstError, partial } = await spendGrant(metered.grant, () => embedPageTexts(
+            wrapChunkTextsForStoredMode(pageRow, stale), { abortSignal: effectiveSignal }));
           const staleIdxToEmbedding = new Map<number, Float32Array>();
           for (let j = 0; j < stale.length; j++) {
             const emb = embeddings[j];
@@ -2074,19 +2153,19 @@ async function embedAllStale(
           // The last batch stamps from complete DB provenance (#4825).
           // Keep both stamps with vector installation so later contextual
           // work cannot commit between installation and title-tier demotion.
-          if (!await observed(pacer, () => engine.transaction(async tx => {
+          const install = await observed(pacer, () => engine.transaction(async tx => {
             await staleOpts?.assertOwned?.(tx);
-            if (!await installPageEmbeddings(tx, prepared, merged)) return false;
-            if (stamp && failed === 0) await stampIfPageProvenanceComplete(tx, slug, keySourceId, stamp);
-            if (failed === 0 && stale.length === existing.length) {
-              await restampIfDemotedToTitleTier(tx, prepared.snapshot.page, slug, keySourceId);
-            }
-            return true;
-          }))) return;
-          result.embedded += stale.length - failed;
+            await lease.assertHeld(tx);
+            const installed = await installPageEmbeddings(tx, prepared, merged);
+            if (stamp && failed === 0 && !partial) await stampIfPageProvenanceComplete(tx, slug, keySourceId, stamp);
+            if (failed === 0 && !partial && stale.length === existing.length && installed.complete) await restampIfDemotedToTitleTier(tx, prepared.snapshot.page, slug, keySourceId);
+            return installed;
+          }));
+          if (!install.complete && install.installed === 0) return;
+          result.embedded += install.installed;
           if (failed > 0) {
             recordFailure(result, failed, slug, firstError);
-            serr(`\n  ${slug}: ${failed} chunk(s) failed to embed; embedded the other ${stale.length - failed}`);
+            serr(`\n  ${slug}: ${failed} chunk(s) failed to embed; embedded the other ${install.installed}`);
             await healAndReportOverLength(engine, slug, keySourceId, firstError, stale.map(c => c.chunk_text), serr);
           }
           // #3622: reaching here means at least one chunk persisted (a total
@@ -2096,6 +2175,7 @@ async function embedAllStale(
           // Budget/abort-fired cancellations are expected on the way out; don't
           // spam per-page "Error embedding" lines when we're shutting down.
           if (effectiveSignal.aborted) return;
+          if (isAIInvocationPolicyError(e)) throw e;
           recordFailure(result, stale.length, slug, e);
           serr(`\n  Error embedding ${slug}: ${e instanceof Error ? e.message : e}`);
           noteEmbedQuarantineFailure(key, slug); await healAndReportOverLength(engine, slug, keySourceId, e, stale.map(c => c.chunk_text), serr);
@@ -2117,17 +2197,16 @@ async function embedAllStale(
         }
       }
 
-      // v0.41.15.0: migrated to shared runSlidingPool. The pool checks
-      // its `signal` argument before each claim (mirrors the pre-migration
-      // `!budgetSignal.aborted` gate) AND threads abort into in-flight
-      // onItem via the local-abort composition for D13. embedOneKey
-      // already handles its own per-key errors via try/catch + stderr.
+      // The pool checks `signal` before each claim and threads abort into
+      // in-flight onItem (D13). embedOneKey handles its own per-key errors;
+      // a spend refusal ends the run.
       await runSlidingPool({
         items: keys,
         workers: CONCURRENCY,
         signal: effectiveSignal,
         onItem: (key) => embedOneKey(key),
         failureLabel: (key) => key,
+        onError: (e) => { if (isAIInvocationPolicyError(e)) throw e; return 'continue'; },
       });
 
       // E-4: extend the work budget by any paced-sleep time accrued this batch.
@@ -2185,34 +2264,21 @@ async function embedAllStale(
  *     batch CONTENT isn't the problem, so isolation can't help — during an
  *     outage it would just multiply failing calls per page.
  *   - 401/403 (auth): nothing chunk-specific; every call would fail.
- * When we DO fan out (permanent request-shaped 4xx like 400/413/422), the
- * per-chunk pass happens at most ONCE per page per run and re-spends roughly
- * the same tokens the failed batch would have — bounded, no recursion. A
- * fresh 429 arising DURING the fan-out still gets the normal backoff (each
- * single-chunk call goes through embedBatchWithBackoff).
- *
- * Throws when nothing could be embedded (total failure — same contract as
- * the pre-#3037 single batch call). Returns `null` at the index of each
- * failed chunk otherwise.
+ * Permanent 4xx fan-out runs once per page; throws on total failure, returns `null` per failed chunk otherwise.
  */
 async function embedPageTexts(
   texts: string[],
   opts: EmbedBatchWithBackoffOpts = {},
-): Promise<{ embeddings: (Float32Array | null)[]; failed: number; firstError?: unknown }> {
+): Promise<{ embeddings: (Float32Array | null)[]; failed: number; firstError?: unknown; partial?: import('../core/ai/embed-batch-plan.ts').PartialEmbedProgress }> {
   try {
-    // #4616: the gateway already isolated degenerate items; keep the rest.
-    const { vectors, refused } = await embedBatchKeepingUsable(texts, opts);
-    return { embeddings: vectors, failed: refused?.failures.length ?? 0, firstError: refused };
+    const { vectors, refused, partial } = await embedBatchKeepingUsable(texts, opts);
+    return { embeddings: vectors, failed: refused?.failures.length ?? 0, firstError: refused, ...(partial ? { partial } : {}) };
   } catch (e: unknown) {
-    if (opts.abortSignal?.aborted) throw e; // shutdown, not a chunk problem
-    if (isEmbeddingZeroNormError(e)) throw e; // nothing usable: fanning out would re-send the same inputs
-    if (texts.length <= 1) throw e; // nothing to isolate
-    // #3374 — network-transient exhaustion isn't chunk-specific either:
-    // fanning out during an outage multiplies failing calls per page.
-    if (isEmbedRetriableError(e) || isTransientNetworkEmbedError(e) || e instanceof AITransientError) throw e;
+    if (opts.abortSignal?.aborted || isAIInvocationPolicyError(e) || e instanceof BudgetExhausted) throw e;
+    if (isEmbeddingZeroNormError(e) || texts.length <= 1) throw e;
+    if (!isSingleInputOverLengthError(e) && (isEmbedRetriableError(e) || isTransientNetworkEmbedError(e) || e instanceof AITransientError)) throw e;
     const status = statusFromCause(e);
     if (status === 401 || status === 403) throw e;
-
     const embeddings: (Float32Array | null)[] = [];
     let failed = 0;
     let firstError: unknown;
@@ -2222,13 +2288,20 @@ async function embedPageTexts(
         embeddings.push(single[0] ?? null);
         if (single[0] === undefined) { failed++; firstError ??= e; }
       } catch (chunkErr: unknown) {
-        if (opts.abortSignal?.aborted) throw chunkErr;
+        if (chunkErr instanceof BudgetExhausted || opts.abortSignal?.aborted || isAIInvocationPolicyError(chunkErr)) {
+          const completed = embeddings.filter(Boolean).length;
+          if (completed > 0 && (chunkErr instanceof BudgetExhausted || isCostCapAbort(opts.abortSignal))) {
+            while (embeddings.length < texts.length) embeddings.push(null);
+            return { embeddings, failed, firstError, partial: { vectors: embeddings, completed } };
+          }
+          throw chunkErr;
+        }
         embeddings.push(null);
         failed++;
         firstError ??= chunkErr;
       }
     }
-    if (failed === texts.length) throw firstError ?? e; // total failure: pre-#3037 contract
+    if (failed === texts.length) throw firstError ?? e;
     return { embeddings, failed, firstError };
   }
 }

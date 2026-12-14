@@ -47,7 +47,7 @@ Run these commands **inside the agent's computer**. For Grok Bot:
 
 ```bash
 curl --fail --silent --show-error --location \
-  https://raw.githubusercontent.com/garrytan/gbrain/latest-stable/scripts/setup-in-agent.sh \
+  https://raw.githubusercontent.com/garrytan/gbrain/stable/scripts/setup-in-agent.sh \
   --output /tmp/gbrain-setup.sh
 bash /tmp/gbrain-setup.sh --root /workspace/gbrain --harness grok-bot
 ```
@@ -187,7 +187,9 @@ paths, never changes existing parent permissions, and refuses with
 or verified at the destination (some locations' inherited permissions prevent
 it; a new path inside your user profile works). The destination must be on a
 local filesystem with Windows ACL support, with built-in Windows PowerShell
-permitted. A busy database or a
+permitted. When Windows PowerShell does not start within the protection step's
+15 seconds (a slow first start on a cold machine), it refuses with
+`private_backup_protection_timeout` instead; run the backup again. A busy database or a
 changing file fails the operation instead of publishing a success receipt.
 
 Before the dump, the command removes gbrain's own IPC socket files
@@ -221,10 +223,89 @@ that computer. Choose a protected off-VM destination explicitly, apply its
 encryption and access controls, and verify that the copied archive can restore.
 Do not upload an archive to a public issue or chat.
 
-This recovery format currently accepts managed `.gbrain/brain.pglite` databases,
-PostgreSQL 17 PGLite clusters, and at most 8 GiB of payload. `backup status` and
+This PGLite recovery format currently accepts managed `.gbrain/brain.pglite` databases,
+PostgreSQL 17 PGLite clusters, and at most 8 GiB of payload (a Rust brain's is
+described under [Large brains on the Rust engine](#large-brains-on-the-rust-engine)). `backup status` and
 `backup check` report file coverage; neither creates this snapshot. Markdown
 exports alone cannot recover facts that exist only in the database.
+
+`backup create` checks both limits before it takes the lock or writes anything.
+A data directory that is not `<root>/.gbrain/brain.pglite`, or one reached
+through a symlink (for example a `.gbrain` alias to another volume), refuses
+with `unmanaged_database_path`. A data directory whose estimated archive size
+is over 8 GiB refuses with `backup_too_large`. Doctor's `pglite_data_dir` check
+warns once the estimate passes 6 GiB, so you can plan before the refusal. Both
+refusals point at the runbook below.
+
+### Large or non-standard brains: quiesced physical copy
+
+For a brain over the cap or in a flat or symlinked layout, the supported
+recovery artifact is a physical copy of the stopped data directory. Ask the
+user before step 1: it stops their memory service.
+
+1. **Stop every writer.** Stop `gbrain serve`, autopilot and jobs workers, and
+   any agent session using this brain. Then run `gbrain doctor --json`: doctor
+   opens the brain only when no other gbrain process holds its PGLite lock, so
+   a `pglite_data_dir` warning that names a live PID means a writer is still
+   running.
+2. **Copy.** Resolve the real data directory through any alias
+   (`realpath ~/.gbrain/brain.pglite`) and copy it whole, with `config.json`,
+   into a new isolated home, laid out as `<new-home>/.gbrain/brain.pglite` and
+   `<new-home>/.gbrain/config.json`. Do not copy while anything runs against
+   the brain, and do not start writers again until the copy finishes.
+3. **Point the copy at itself.** Set `database_path` in the copied
+   `config.json` to the copied data directory.
+4. **Verify in isolation.** Run `GBRAIN_HOME=<new-home> gbrain doctor --json`
+   and an entity recall against the copy before relying on it. The copy is the
+   managed layout, so while it is under the cap, `GBRAIN_HOME=<new-home>
+   gbrain backup create --output <new archive>` also archives it.
+
+The restore drill in `test/backup-preflight-6649.serial.test.ts` runs these steps on a
+`.gbrain` alias to another directory: it copies the stopped brain, opens the
+copy in its own home with the data intact, archives the copy and restores that
+archive into a third root. Archives over 8 GiB are not supported yet; this
+runbook (and the Rust one below) is the recovery route until a streaming format ships
+([#6649](https://github.com/garrytan/gbrain/issues/6649)).
+
+### Large brains on the Rust engine
+
+A Rust brain is a directory, `<root>/.gbrain/brain.rust`, that holds two files you copy, `FORMAT` and `records.redb`. Beside
+them a running brain keeps `.gbrain-owner.sock` (and a `.gbrain-owner.lock` next to the directory): the process that owns
+the brain. Never copy those.
+
+`gbrain backup create` works on a Rust brain whose archive fits the same 8 GiB cap. It asks the process that owns the brain
+for one copy at one committed generation (writers keep going), checks the copy against its own digests, and retakes it up to
+three times over a minute while the copy holds unfinished write requests; if they never finish it stops with
+`writers_active` and writes nothing. The source list in the archive is read from that same accepted copy, and each
+source keeps the incarnation it has there; a source row without one refuses the backup with `source_incarnation_missing`. Above the cap, or in a flat or symlinked layout, the command refuses with `backup_too_large` or
+`unmanaged_database_path` and names this runbook. Ask the user before step 1: it stops their memory service.
+
+1. **Stop every writer.** Stop `gbrain serve`, autopilot and jobs workers, and any agent session using this brain. The
+   brain is stopped when `.gbrain-owner.sock` is gone from the directory.
+2. **Copy.** Copy `FORMAT` and `records.redb` and nothing else from `<root>/.gbrain/brain.rust` into
+   `<new-home>/.gbrain/brain.rust`, and `config.json` to `<new-home>/.gbrain/config.json`. Do not start writers again
+   until the copy finishes.
+3. **Point the copy at itself.** Set `database_path` in the copied `config.json` to `<new-home>/.gbrain/brain.rust`.
+4. **Verify the copy (mandatory).** Run `gbrain backup verify-store <new-home>/.gbrain/brain.rust --json`. It reads the copy
+   without opening it the normal way, so nothing in it changes: no format upgrade, no repair, no index build. It reports the
+   brain id, record format, generation, key count and digests per record kind, and the keyword index state (a healthy
+   incomplete index is reported as incomplete, not as damage). A copy that was not closed cleanly, has an unknown format, or
+   has a damaged record file is refused or reported as `mismatch` or `integrity`. It cannot see a changed value inside an
+   intact file, so also compare `sha256sum` of the two `records.redb` files.
+5. **Open it in isolation.** Run `GBRAIN_HOME=<new-home> gbrain doctor --json` and an entity recall against the copy.
+
+Restoring an archive of a Rust brain (`gbrain backup restore ARCHIVE --into <new absent root>`) checks the restored bytes
+against the snapshot before it changes anything, then detaches external sources, rebases managed ones, switches
+automation off, cancels unfinished jobs and prints what to reconnect. It
+refuses, by name and publishing nothing, an archive that holds unfinished write requests, a purge that was committed after
+the snapshot, a live OAuth client or local writer (`archived_authority`; restore revokes nothing), or a record kind this build cannot make safe (access tokens among them). It also refuses when the purge mirror it has to read is unreadable or malformed (`purge_mirror_unreadable`). See
+[`restore_step_unsupported`](troubleshooting.md#restore-step-unsupported). The default `new-brain` mode is the only one. The restored brain gets a
+fresh brain id, and the restore output names the old and the new one. The archive's source list is also checked against
+the sources of the verified restored store: an omitted, swapped or repeated source refuses the restore as `invalid_backup`,
+and nothing is published.
+
+Postgres brains are unchanged: they keep `pg_dump` and `pg_restore` (`gbrain backup create` on one refuses with
+`pglite_required` and names them), and the PGLite path above is as it was.
 
 ## 7. Restore into a new root
 
@@ -272,6 +353,20 @@ managed setup, **do not add `--adopt`**: restore writes the ownership receipt
 that repair needs. For a backup of a pre-existing unmanaged local brain, review
 the restored config and use `--adopt`. For Muse, retain `--harness muse`.
 
+A restored Rust brain is different: `setup-in-agent.sh` reads a PGLite install
+only, so do not run it on a Rust root. Its `restore-receipt.json` says
+`setup_required: false`, and the restore output names the manual steps: run `gbrain`
+with `GBRAIN_HOME=<the new root>` and reattach the agent harness by hand. A launcher
+that recreates a Rust runtime is a follow-up.
+
+If the brain is in place but the final receipt cannot be written (a full disk, say),
+the Rust restore still succeeds: the result has `receipt_finalized: false` and its
+first reconnect line says so, and the receipt may still read `restoring`. The brain
+is complete and was not rolled back (no failed receipt is written), so verify the
+root before use. A purge mirror that cannot be read (a permission or I/O error, not a
+missing file) or is malformed refuses the restore as `purge_mirror_unreadable`, and
+nothing is published.
+
 Read the reconnect inventory, restore excluded credentials using the platform's
 secure entry mechanism, and explicitly reattach external sources. Re-run the
 randomized memory test against the new launcher before updating the native
@@ -314,6 +409,18 @@ bash /workspace/gbrain/bin/gbrain-setup --upgrade
 Upgrade installs the currently stable package and applies its migrations.
 Repair is not an upgrade, and neither operation resets the brain.
 
+A helper written before v0.60.379.0 stages a Bun below 1.4.4 (1.4.3 or older),
+which current releases refuse: setup stops with `runtime_below_floor` before it
+changes anything and prints the command to run instead. It fetches the current
+helper and reruns setup with the same root, harness and flags:
+
+```bash
+curl --fail --silent --show-error --location \
+  https://raw.githubusercontent.com/garrytan/gbrain/stable/scripts/setup-in-agent.sh \
+  --output /tmp/gbrain-setup.sh
+bash /tmp/gbrain-setup.sh --root /workspace/gbrain --harness grok-bot --upgrade
+```
+
 To stop using GBrain, pause its native routine and disable its saved skill.
 Keep the root and a protected backup until you deliberately choose to remove
 the data. No daemon or system-level installation needs uninstalling. If using
@@ -327,11 +434,13 @@ hosted access, also revoke that installation's grant on the host.
 | --- | --- | --- | --- | --- |
 | Setup reports unowned state | Choose an empty root; use `--adopt` only after reviewing a compatible existing local brain | agent, after the user agrees | none | the setup receipt |
 | Runtime executable disappeared | Run the retained helper or fetch it again with the same root | agent | none | the setup receipt |
+| `runtime_below_floor` | The helper is older than the Bun floor; make a verified backup, then run the fetch-and-rerun command the refusal prints | agent, after the user agrees to the upgrade | none | the setup receipt |
 | Config is malformed or initialized memory is missing | Preserve the root; recover config or restore a full backup into a new root | agent, after the user agrees | `destructive` when restoring | the setup receipt |
 | Generated instructions were edited | Preserve your edited file under a different name, then rerun repair and reattach your additions separately | agent | none | the setup receipt |
 | `pglite_busy` | Wait for the active command to finish and retry; stop a long-lived server through its owning process before using finite CLI mode | agent | none | retry the read-only command |
 | Fresh conversation cannot recall the test | Inspect the native skill attachment and exact launcher invocation, then run explicit entity recall | user (reloads the native skill) | none | a `recall` from a fresh conversation |
 | Backup says files changed | Pause the writer and create a new snapshot; do not treat the failed output as a backup | agent | none | the new snapshot's verification output |
+| `unmanaged_database_path` or `backup_too_large` from `backup create` | Ask the user, then follow the [quiesced physical copy](#large-or-non-standard-brains-quiesced-physical-copy) runbook | user stops writers; agent copies and verifies | user agrees to stop writers | `GBRAIN_HOME=<new-home> gbrain doctor --json` |
 | Restore target already exists | Choose another absent root; restore never overwrites existing state | agent | none | the restore output |
 | A package or host URL is blocked | Complete the app's normal approval flow; preserve the error if access is denied | user | none | retry after approval |
 

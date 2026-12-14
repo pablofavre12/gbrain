@@ -14,7 +14,7 @@ export async function runJobsSupervisor({ args, engine, engineOrNull }: JobsComm
   //   gbrain jobs supervisor start [--detach]   → foreground or detached start
   //   gbrain jobs supervisor status             → JSON liveness + queue stats
   //   gbrain jobs supervisor stop               → SIGTERM + drain wait
-  const { MinionSupervisor, DEFAULT_PID_FILE } = await import('../../core/minions/supervisor.ts');
+  const { MinionSupervisor, DEFAULT_PID_FILE, resolveExistingSupervisorPidFile } = await import('../../core/minions/supervisor.ts');
   const { writeSupervisorEvent } = await import('../../core/minions/handlers/supervisor-audit.ts');
 
   const supCmd = args[1];
@@ -23,7 +23,7 @@ export async function runJobsSupervisor({ args, engine, engineOrNull }: JobsComm
   const isStartCmd = supCmd === 'start' || supCmd === undefined || supCmd === '--detach' ||
                       (typeof supCmd === 'string' && supCmd.startsWith('--'));
   const jsonMode = hasFlag(args, '--json');
-  const pidFile = parseFlag(args, '--pid-file') ?? DEFAULT_PID_FILE;
+  const pidFile = parseFlag(args, '--pid-file') ?? (isStatusCmd || isStopCmd ? resolveExistingSupervisorPidFile() : DEFAULT_PID_FILE);
 
   // ----- status subcommand -----
   if (isStatusCmd) {
@@ -180,7 +180,7 @@ async function showSupervisorStatus(
 ): Promise<void> {
   const { readSupervisorEvents, summarizeCrashes } = await import('../../core/minions/handlers/supervisor-audit.ts');
   const { readSupervisorPid } = await import('../../core/minions/supervisor-pid.ts');
-  const { readWorkers } = await import('../../core/minions/worker-registry.ts');
+  const { readWorkers, workerRegistryReadFailure } = await import('../../core/minions/worker-registry.ts');
 
   const pidStatus = readSupervisorPid(pidFile);
   const supervisorPid = pidStatus.pid;
@@ -224,12 +224,19 @@ async function showSupervisorStatus(
   const maxCrashesEvent = events.filter(e => e.event === 'max_crashes_exceeded').pop() ?? null;
 
   // Niceness (issue #1815): measure live workers + the supervisor itself.
-  const workers = readWorkers().map(w => ({
-    pid: w.pid,
-    queue: w.queue,
-    nice_requested: w.nice_requested,
-    nice: w.nice_now,
-  }));
+  // workers is null when the registry is unreadable: liveness unknown, not zero.
+  let workers: Array<{ pid: number; queue: string; nice_requested: number | null; nice: number | null }> | null = null;
+  let workerRegistryError: { errno: string; path: string | null } | null = null;
+  try {
+    workers = readWorkers().map(w => ({
+      pid: w.pid,
+      queue: w.queue,
+      nice_requested: w.nice_requested,
+      nice: w.nice_now,
+    }));
+  } catch (e) {
+    workerRegistryError = workerRegistryReadFailure(e);
+  }
   const supervisorNice = pidfileRunning && supervisorPid !== null
     ? getEffectiveNiceness(supervisorPid)
     : null;
@@ -250,7 +257,7 @@ async function showSupervisorStatus(
     worker_identity: processing?.worker_identity ?? null,
     child_identity: processing?.child_identity ?? null,
     detected_via: detectedViaDbLock ? 'db_lock' : (pidfileRunning ? 'pidfile' : null),
-    supervisor_pid: supervisorPid ?? dbLockHolder?.holder_pid ?? null,
+    supervisor_pid: pidfileRunning ? supervisorPid : (dbLockHolder?.holder_pid ?? supervisorPid ?? null),
     db_lock_holder: dbLockHolder,
     pid_file: pidFile,
     queue: supQueue,
@@ -263,6 +270,7 @@ async function showSupervisorStatus(
     max_crashes_exceeded: !!maxCrashesEvent,
     nice: supervisorNice,
     workers,
+    ...(workerRegistryError ? { worker_registry_unreadable: true, worker_registry_errno: workerRegistryError.errno, worker_registry_path: workerRegistryError.path } : {}),
   };
 
   if (jsonMode) {
@@ -282,7 +290,10 @@ async function showSupervisorStatus(
     console.log(`  Crashes (24h):     ${summary.total} (runtime=${summary.by_cause.runtime_error} oom=${summary.by_cause.oom_or_external_kill} unknown=${summary.by_cause.unknown} legacy=${summary.by_cause.legacy})`);
     console.log(`  Clean exits (24h): ${summary.clean_exits}`);
     if (supervisorNice !== null) console.log(`  Nice (supervisor): ${formatNice(supervisorNice)}`);
-    for (const w of workers) {
+    if (workerRegistryError) {
+      console.log(`  Workers:       unknown (worker registry unreadable: ${workerRegistryError.errno}${workerRegistryError.path ? ` at ${workerRegistryError.path}` : ''})`);
+    }
+    for (const w of workers ?? []) {
       const req = w.nice_requested !== null && w.nice !== null && w.nice_requested !== w.nice
         ? ` (requested ${formatNice(w.nice_requested)})` : '';
       console.log(`  Worker pid ${w.pid} [${w.queue}]: nice ${w.nice !== null ? formatNice(w.nice) : '?'}${req}`);
@@ -309,7 +320,7 @@ const STOP_WAIT_MS = 45_000;
  * (start time mismatch) is reported `stale_pid_file` without signaling it.
  */
 async function stopSupervisor(engine: BrainEngine, args: string[], pidFile: string, jsonMode: boolean): Promise<void> {
-  const { existsSync, readFileSync } = await import('fs');
+  const { classifySupervisorPid } = await import('../../core/minions/supervisor-pid.ts');
   const { hostname } = await import('os');
   const { readSupervisorRun } = await import('../../core/minions/handlers/supervisor-audit.ts');
   const { supervisorLockId } = await import('../../core/minions/supervisor.ts');
@@ -332,28 +343,28 @@ async function stopSupervisor(engine: BrainEngine, args: string[], pidFile: stri
     return typeof recordedStart !== 'string' || current === null || current === recordedStart;
   };
 
-  if (!existsSync(pidFile)) {
-    report({ stopped: false, reason: 'pid_file_missing', pid_file: pidFile }, `No PID file at ${pidFile}; supervisor not running.`, false);
+  const initial = classifySupervisorPid(pidFile);
+  if (initial.state === 'missing') {
+    return report({ stopped: false, reason: 'pid_file_missing', pid_file: pidFile }, `No PID file at ${pidFile}; supervisor not running.`, false);
   }
-  let supervisorPid: number;
-  let recordedStart: string | null;
-  try {
-    const [pidLine, startLine] = readFileSync(pidFile, 'utf8').trim().split('\n');
-    supervisorPid = parseInt(pidLine, 10);
-    if (isNaN(supervisorPid) || supervisorPid <= 0) throw new Error('invalid pid');
-    recordedStart = /^\d+$/.test(startLine?.trim() ?? '') ? startLine!.trim() : null;
-  } catch (err) {
-    return report({ stopped: false, reason: 'pid_file_corrupt', error: String(err) }, `PID file corrupt: ${err}`, false);
+  const supervisorPid = initial.pid;
+  if (initial.state === 'corrupt' || supervisorPid === null) {
+    return report({ stopped: false, reason: 'pid_file_corrupt', error: 'Unreadable or invalid PID file' }, `PID file corrupt: ${pidFile}`, false);
   }
+  const gone = () => report({ stopped: false, reason: 'process_gone', supervisor_pid: supervisorPid },
+    `Supervisor ${supervisorPid} is no longer running.`, true);
+  const stale = () => report({ stopped: false, reason: 'stale_pid_file', supervisor_pid: supervisorPid, pid_file: pidFile },
+    `PID file ${pidFile} no longer identifies supervisor ${supervisorPid}; nothing was signaled.`, true);
+  if (initial.state === 'dead') return gone();
+  if (initial.state === 'stale') return stale();
 
-  const before = readSupervisorRun(supervisorPid, { supervisorStart: recordedStart });
-  const supervisorStart = recordedStart ?? before.started?.supervisor_start;
-  if (isAlive(supervisorPid) && !sameProcess(supervisorPid, supervisorStart)) {
-    report({ stopped: false, reason: 'stale_pid_file', supervisor_pid: supervisorPid, pid_file: pidFile },
-      `PID file ${pidFile} names pid ${supervisorPid}, which now belongs to a different process; the supervisor is not running and nothing was signaled.`, true);
-  }
+  const before = readSupervisorRun(supervisorPid, { supervisorStart: initial.recordedStart });
+  const supervisorStart = initial.recordedStart ?? before.started?.supervisor_start;
   const queue = (typeof before.started?.queue === 'string' ? before.started.queue : undefined) ?? parseFlag(args, '--queue') ?? 'default';
 
+  const verified = classifySupervisorPid(pidFile, { auditSupervisorStart: typeof supervisorStart === 'string' ? supervisorStart : null });
+  if (verified.state === 'dead') return gone();
+  if (verified.state !== 'live' || verified.pid !== supervisorPid || verified.lockToken !== initial.lockToken) return stale();
   try { process.kill(supervisorPid, 'SIGTERM'); }
   catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException)?.code;
@@ -368,10 +379,10 @@ async function stopSupervisor(engine: BrainEngine, args: string[], pidFile: stri
   }
 
   const deadline = Date.now() + STOP_WAIT_MS;
-  while (Date.now() < deadline && isAlive(supervisorPid)) {
+  while (Date.now() < deadline && sameProcess(supervisorPid, supervisorStart)) {
     await new Promise(r => setTimeout(r, 250));
   }
-  if (isAlive(supervisorPid)) {
+  if (sameProcess(supervisorPid, supervisorStart)) {
     report({ stopped: false, supervisor_pid: supervisorPid, reason: 'timeout', waited_ms: STOP_WAIT_MS },
       `Supervisor ${supervisorPid} did not exit within ${STOP_WAIT_MS / 1000}s.`, false);
   }

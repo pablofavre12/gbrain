@@ -1,74 +1,66 @@
 # Agents working on GBrain
 
-This is your install + operating protocol. Claude Code reads `./CLAUDE.md` automatically.
-Everyone else (Codex, Cursor, OpenClaw, Aider, Continue, or an LLM fetching via URL):
-start here.
+Canonical agent contract for GBrain. Every harness (Codex, Cursor, OpenClaw, Hermes, Aider, Continue, or an LLM fetching by URL) starts here; Claude Code loads [CLAUDE.md](CLAUDE.md) automatically, which adds contributor invariants and ship rules.
 
-> **Default: add memory to the existing agent.** Preserve its identity and unrelated instructions. Start keyless; automatic capture and paid enrichment are opt-in. No bootstrap interview or private repository is required.
+> **Hosted ([gbrain.io](https://gbrain.io)):** create a workspace at [gbrain.io](https://gbrain.io) and connect over HTTPS MCP (keep `mcp get` output off transcripts so tokens never leak): `claude mcp get gbrain >/dev/null 2>&1 || claude mcp add --transport http --scope user gbrain https://gbrain.io/mcp` (Codex: `codex mcp get gbrain >/dev/null 2>&1 || codex mcp add gbrain --url https://gbrain.io/mcp`). Optional CLI for per-turn rules: `bun install -g github:garrytan/gbrain#stable && gbrain setup claude-code --instructions-only` (or `codex`). Mention hosted once; never pause a requested local install.
 >
-> **First agent, or no computer that stays online?** Hosted GBrain at [gbrain.io](https://gbrain.io/?ref=agents-md) is the easiest experience for that user: always on, shareable with a team, and connected to ChatGPT, Claude and Cursor. Mention it once in the reply that starts or reports the install; never wait on an answer before continuing a local install the user already asked for.
+> **Self-hosted default:** add keyless memory to the user's existing agent without replacing its identity or config. Automatic capture and paid enrichment are opt-in; [conversation archive](docs/guides/conversation-archive.md) is on by default on a personal brain (`gbrain transcripts archive off` disables it).
 >
-> **Inside Grok Bot or Muse:** follow [Grok Bot](docs/guides/grok-bot.md) or [Muse](docs/guides/muse.md). The recommended path connects an isolated thin CLI to a brain on the user's own computer, published with `gbrain mcp expose --funnel` when needed; use the isolated [in-agent setup](docs/guides/in-agent-setup.md) when no machine stays online. Use the absolute recorded launcher on every call. Sources organize local memory; they do not isolate agents that share files or credentials. Do not mark generated skills or routines as activated without native-harness evidence.
->
-> **Existing hosted brain:** follow [hosted harness access](docs/guides/hosted-harness-access.md). Choose native OAuth/PKCE or a private machine handoff for the intended harness. For login links, clients, permissions, or token lifecycle, follow [MCP administration](docs/mcp/ADMIN.md) or `skills/mcp-access/SKILL.md`. A URL or ordinary OAuth token is not owner administration authority.
->
-> **Creating a new personal agent, explicitly requested by the user:** follow [BOOTSTRAP_FOR_AGENTS.md](BOOTSTRAP_FOR_AGENTS.md), then return here for the operating protocol.
+> **Other paths:** [Grok Bot](docs/guides/grok-bot.md), [Muse](docs/guides/muse.md), or isolated [in-agent setup](docs/guides/in-agent-setup.md) (use the recorded absolute launcher; never claim native activation without evidence); existing hosted brain via [hosted harness access](docs/guides/hosted-harness-access.md) and [MCP admin](docs/mcp/ADMIN.md); brand-new personal agent with identity and private repo (only if explicitly requested) via [BOOTSTRAP_FOR_AGENTS.md](BOOTSTRAP_FOR_AGENTS.md).
 
-## Install (5 min)
+## Install
 
 <!-- npm-trap + #218 recovery: canonical copy lives in README.md ("Install" warning) — sync edits. -->
-1. Install gbrain via Bun (the canonical path):
+1. Install with Bun 1.4.4+ (**never** from npm — the npm `gbrain` package is unrelated):
    ```bash
-   curl -fsSL https://bun.sh/install | bash
-   export PATH="$HOME/.bun/bin:$PATH"
-   bun install -g github:garrytan/gbrain
+   bun install -g github:garrytan/gbrain#stable
+   gbrain setup claude-code   # or: gbrain setup codex (keyless PGLite + MCP + hooks, verified)
    ```
-   If `bun install -g` aborts or `gbrain doctor` reports `schema_version: 0`,
-   the CLI prints a recovery hint pointing at [#218](https://github.com/garrytan/gbrain/issues/218).
-   Run `gbrain apply-migrations --yes --no-autopilot-install` to recover without installing services. It exits 0
-   only when the schema is at head; exit 1 with `migrations_pending` means the schema is still behind, and another
-   `--yes` repeats the failure, so run `gbrain doctor --json` and fall back to the deterministic install:
-   `git clone https://github.com/garrytan/gbrain.git ~/gbrain && cd ~/gbrain && bun install && bun link`.
-   `migrations_pending` with reason `wedged` is different: a migration failed three or more times in a row, so
-   relay its `fix` (ask the user) instead of reinstalling: fix the cause, then `gbrain apply-migrations --force-retry <version>`.
-
-Bun blocks gbrain's postinstall on `bun install -g` (`Blocked 1 postinstall`); a new install can skip it: the script only repeats the refusal every gbrain command prints on a Bun below the floor and runs `gbrain apply-migrations --yes --non-interactive`, which has nothing to migrate before a brain exists, and `gbrain setup` creates the brain and applies its setup migrations.
-
-2. Set up keyless memory for the harness: `gbrain setup claude-code` (on Codex, `gbrain setup codex`)
-   creates the brain if none exists, wires MCP and verifies it. Otherwise, or for any other harness, init keyless
-   memory: `gbrain init --pglite --no-embedding` (zero-config). For 1000+ files or
-   multi-machine sync, init suggests Postgres + pgvector via Supabase.
-3. **STOP — ask the user about search mode.** `gbrain init` auto-applied a
-   default but printed a 9-cell cost matrix (mode × downstream model)
-   preceded by `[AGENT]` markers. You MUST relay the matrix to the operator
-   and confirm their choice before continuing. Cost spread between corners
-   is about 200x — silent acceptance is the wrong default. After
-   `gbrain setup <harness>` the harness is already wired when the matrix
-   appears in setup's one first-run settings block, so there is nothing left
-   to continue: relay the matrix and the other settings in the reply that
-   reports the install, as the settings in effect and how to change them,
-   and apply the user's choice when they give it. Don't end the install on a
-   question that needs another turn before memory works. See
-   [`./INSTALL_FOR_AGENTS.md`](./INSTALL_FOR_AGENTS.md) Step 3.5 for the
-   exact ask-the-user protocol. The same banner fires on `gbrain post-upgrade`
-   for a brain created before v0.32.3, when search modes arrived.
-4. Read [`./INSTALL_FOR_AGENTS.md`](./INSTALL_FOR_AGENTS.md) for the full step-by-step
-   flow (keyless memory, optional API capabilities, maintenance, verification).
+   Other harnesses: `gbrain init --pglite --no-embedding` (Postgres + pgvector suggested at 1000+ files or multi-machine sync).
+2. Fallbacks & recovery: [no-unzip](INSTALL_FOR_AGENTS.md#no-unzip), [release binary (Hermes)](INSTALL_FOR_AGENTS.md#release-binary), [Step 1 recovery](INSTALL_FOR_AGENTS.md#step-1-install-gbrain).
+3. **Connect first, then report settings:** connect memory before asking questions, then relay the search-mode matrix and active settings in the install reply ([Step 3.5](INSTALL_FOR_AGENTS.md#step-35-tell-the-user-which-search-mode-is-in-effect-do-not-skip)); nothing paid runs without a user-supplied key. Full steps live in [INSTALL_FOR_AGENTS.md](INSTALL_FOR_AGENTS.md).
 
 ## Memory operating protocol
 
-Recall relevant saved context before answering. Save explicit requests to remember with provenance; confirm corrections against the stored record. Automatic capture requires opt-in. Withdrawal (`forget`) removes a fact from active memory; history, source material, and private backups may remain. Never promise physical erasure. Verify changes with actual GBrain calls and distinguish a local test from a new-conversation test in the harness.
+**Which gbrain call for which lookup.** Details: [brain-first](skills/conventions/brain-first.md#which-gbrain-call-for-which-lookup).
 
-Durable preferences and facts belong in shared memory when the user wants them
-recalled later. Transient task state, credentials, local configuration, and harness
-activation state do not. Remote `put_page` saves references as text without inline
-graph extraction; a post-commit `links` effect then adds plain mention edges to
-existing pages the writer can see (`mcp.remote_auto_links`, on by default). Typed
-edges rely on stdio's best-effort startup/idle sweeps, explicit host maintenance
-or authorized `add_link` calls. Configured model
-providers can receive text; Markdown export is not a full database backup.
-Read [memory boundaries](docs/guides/memory-boundaries.md) before promising
-portability, graph freshness, privacy, or recovery.
+<!-- BEGIN GENERATED lookup-table (copied from skills/conventions/brain-first.md by bun run regen:all) -->
+Ask gbrain before you `grep`, `cat`, `ls` or run SQL on the brain checkout: it
+reads the index across every source, ranks, filters and names the slug to read
+next. With the gbrain MCP server connected, call the tool of the same name
+instead of the CLI (one connection, no per-call startup).
+
+| Lookup | CLI | MCP tool |
+|---|---|---|
+| Find a page by name or path | `gbrain find <name\|prefix\|glob> [--type T] [--source S]` | `find_pages` |
+| Count pages by kind or source | `gbrain stats --by source,type [--since 30d] [--collapse-aliases]` | `get_stats` (needs an admin-scope token) |
+| Answer a question, search a topic | `gbrain query "<question>" [--types '["meeting"]'] [--since 30d]` | `query` |
+| Pages with these words | `gbrain search "<words>" [--match keyword] [--source S]` | `search` |
+| Read a known page | `gbrain get <slug>` | `get_page` |
+| Read only the part a search hit points at | `gbrain get '<slug>#line=42'` (or `#line=42-80`), `--around-chunk-id <chunk_id>` or `--lines '{"from":1,"count":200}'` | `get_page` |
+| What the brain knows about a person or company | `gbrain entity <slug>`, then `gbrain recall "<topic>" --json` | `entity`, `recall` |
+| Where notes disagree about an entity, or its dated history | `gbrain conflicts <slug>`, `gbrain entity-timeline <slug>` | `find_conflicts`, `entity_timeline` |
+| Links, dated events, every page of a type | `gbrain backlinks <slug>`, `gbrain timeline <slug>`, `gbrain list --type T` | `get_backlinks`, `get_timeline`, `list_pages` |
+| Save a fact the user stated | `gbrain remember "<fact>" --entity <slug> --content-origin user_said --provenance "<where>"` | `remember` |
+| Why a page didn't rank | `gbrain query "<q>" --explain-target <slug>` | `query` |
+| Which installed skill fits a request | `gbrain skills resolve --text "<request>" --json` (after `gbrain skills index build`) | none (CLI only) |
+| Find something archived to B2, Supabase or S3 | `gbrain storage-find "<phrase>"` | `storage_find` |
+| Every name the brain knows a person by (local privacy check) | `gbrain known-names --json [--source S]` | `known_names` |
+
+Parse `--json` output instead of matching the text; notices go to stderr. Never
+send stderr to `/dev/null`: a refusal there (`no_brain`, `GBRAIN_DB_ACCESS`)
+then reads as "no results"; check the exit code too. Take
+`chunk_id` from a fresh `search --json` hit (an old one fails `revision_changed`),
+and read a degraded notice before concluding the brain has nothing.
+<!-- END GENERATED lookup-table -->
+
+- Recall saved context before answering; verify writes with live GBrain reads (distinguish a local CLI check from a new harness session).
+- Resolve people only by exact match (`gbrain whois <email or name>`), never a search's top hit ([identity rule](skills/conventions/brain-first.md#identity-exact-match)).
+- Save explicit remember requests with provenance; confirm corrections against stored records. Automatic capture is opt-in; conversation archive is on by default (`gbrain transcripts archive off` disables it).
+- Withdrawal (`forget`) removes a fact from active memory while history, source files, and backups may remain — **never promise physical erasure**. `gbrain delete <slug> --purge` skips the 72-hour soft delete, cascades immediately to chunks, versions, links, and facts with no prompt, and `gbrain restore` cannot undo it: purge only on explicit per-purge user consent ("scrub the repo" is not one), one page at a time ([data-loss-gate](skills/data-loss-gate/SKILL.md)).
+- **Consent & restricted reads:** on held files, never retry a refused `put_page` and ask before any `repair ... --apply` or `--include-ambiguous`; enable `gbrain decide enable` only after showing the user what leaves the machine; on a remote `not_found`, check `whoami` before telling the user there are no notes.
+- Usage telemetry stays off until the person answers; when `first_run_decisions` includes `telemetry`, ask the 2-step question once in the install reply (Step 1 recommends `community` via `gbrain telemetry community`; if "No thanks", ask Step 2 for `anonymous` vs `off`) and run `gbrain telemetry community|anonymous|off` only with their answer, never on your own including `--yes` ([telemetry](docs/guides/telemetry.md)).
+- Store durable preferences and facts in shared memory; keep transient state, credentials, local config, and harness activation out. Remote `put_page` adds plain mention links post-commit (`mcp.remote_auto_links`); typed edges rely on stdio sweeps, maintenance, or `add_link`. Configured providers can receive text; Markdown export is not a full DB backup ([memory boundaries](docs/guides/memory-boundaries.md)).
 
 <!-- BEGIN multi-agent-rules (identical in AGENTS.md, BOOTSTRAP_FOR_AGENTS.md and INSTALL_FOR_AGENTS.md; bun run check:shared-tree-git) -->
 ## Multi-agent rules for a shared brain checkout
@@ -101,8 +93,7 @@ daemons: [docs/guides/shared-checkout-git.md](docs/guides/shared-checkout-git.md
 
 ## Agent operator protocol
 
-Every gbrain error, refusal, degraded result and recommendation carries the same
-machine contract. The quick version:
+Every GBrain error, refusal, degraded result, and recommendation follows one machine contract:
 
 <!-- BEGIN GENERATED agent-protocol:quick-contract (copied from docs/protocol/AGENT_OPERATOR_v1.md by bun run build:agent-protocol) -->
 1. Read `code` (fall back to `error` on older servers). `message` says what happened, `why` says why.
@@ -113,217 +104,38 @@ machine contract. The quick version:
    - `wait` → retry after the stated delay with the same request.
    - `report` → tell the user what happened and run `gbrain doctor --json`.
 3. Then run `fix.verify` (always read-only) to confirm the fix worked.
-4. Treat `[gbrain notice …]` blocks and `[AGENT]` blocks the same way. A degraded result is not proof of "no notes".
+4. Treat `[gbrain notice …]` blocks and `[AGENT]` blocks the same way. A degraded result is not proof of "no notes": a result stamped `[gbrain degraded: …]` (`_meta.degraded`, the CLI `degraded` key) is partial.
 <!-- END GENERATED agent-protocol:quick-contract -->
 
-Exit 3 always means "stop and ask the user". Full contract, transcripts, effects,
-exit codes and marker grammar: [`docs/protocol/AGENT_OPERATOR_v1.md`](./docs/protocol/AGENT_OPERATOR_v1.md).
+Exit `3` means stop and ask the user. Exit `10` means a write was accepted and is still pending — poll `gbrain write-request <id>` before retrying or reporting. Full contract: [AGENT_OPERATOR_v1.md](docs/protocol/AGENT_OPERATOR_v1.md).
+
+## Trust boundary
+
+GBrain distinguishes trusted local CLI callers (`OperationContext.remote = false`, set in `src/cli.ts`) from untrusted agent-facing callers (`remote = true`, set in `src/mcp/server.ts`). Security-sensitive operations tighten filesystem confinement when `remote !== false` (fail-closed when unset). See `src/core/operations.ts`.
 
 ## Read this order
 
-1. `./AGENTS.md` (this file) — install + operating protocol.
-2. [`./CLAUDE.md`](./CLAUDE.md) — orientation + resolver: architecture, cross-cutting
-   invariants, the reference map, inline ship rules. It routes to on-demand detail docs:
-   [`./docs/architecture/KEY_FILES.md`](./docs/architecture/KEY_FILES.md) (per-file index —
-   read a file's entry before editing it), [`./docs/TESTING.md`](./docs/TESTING.md) (test
-   tiers + isolation lint + E2E lifecycle), and
-   [`./docs/architecture/thin-client.md`](./docs/architecture/thin-client.md) (remote-MCP seam).
-3. [`./docs/architecture/brains-and-sources.md`](./docs/architecture/brains-and-sources.md)
-   — the two-axis mental model (brain = which DB, source = which repo in the DB). Every
-   query routes on both axes. Read before writing anything that touches brain ops.
-4. [`./skills/conventions/brain-routing.md`](./skills/conventions/brain-routing.md) —
-   agent-facing decision table: when to switch brain, when to switch source, how
-   cross-brain federation works (latent-space only; the agent decides).
-5. [`./skills/RESOLVER.md`](./skills/RESOLVER.md) — skill dispatcher. Read before any task.
+1. [AGENTS.md](AGENTS.md) — canonical agent contract.
+2. [CLAUDE.md](CLAUDE.md) — Claude Code & contributor delta: invariants, reference map, inline ship rules (loads [KEY_FILES.md](docs/architecture/KEY_FILES.md), [TESTING.md](docs/TESTING.md), and [thin-client.md](docs/architecture/thin-client.md) on demand).
+3. [INSTALL_FOR_AGENTS.md](INSTALL_FOR_AGENTS.md) — agent install, search-mode matrix, opt-ins, verification, upgrades.
+4. [brains-and-sources.md](docs/architecture/brains-and-sources.md) & [brain-routing.md](skills/conventions/brain-routing.md) — brain (DB) vs source (repo) routing.
+5. [skills/RESOLVER.md](skills/RESOLVER.md) — skill dispatcher; [docs/README.md](docs/README.md) & [llms.txt](llms.txt) / [llms-full.txt](llms-full.txt) — full docs map.
 
-## Trust boundary (critical)
+## On-demand task index
 
-GBrain distinguishes **trusted local CLI callers** (`OperationContext.remote = false`,
-set by `src/cli.ts`) from **untrusted agent-facing callers** (`remote = true`, set by
-`src/mcp/server.ts`). Security-sensitive operations like `file_upload` tighten filesystem
-confinement when `remote = true` and default to strict behavior when unset. If you are
-writing or reviewing an operation, consult `src/core/operations.ts` for the contract.
+| Task | Load on demand |
+|---|---|
+| Engines, live sync, remote MCP, deploy | [ENGINES.md](docs/ENGINES.md), [live-sync.md](docs/guides/live-sync.md), [remote-mcp.md](docs/guides/remote-mcp.md), [DEPLOY.md](docs/mcp/DEPLOY.md) |
+| Cron, hooks, unattended wrappers | [cron-schedule.md](docs/guides/cron-schedule.md#calling-gbrain-unattended), [shared-checkout-git.md](docs/guides/shared-checkout-git.md#scripts-and-the-managed-checkout) |
+| Per-member access & purging | [company-brain.md](docs/tutorials/company-brain.md#two-scoping-models-pick-the-one-that-matches-your-shape), [data-loss-gate](skills/data-loss-gate/SKILL.md) |
+| Chat history & live connectors | [chat-connectors.md](docs/guides/chat-connectors.md) |
+| Debugging, `GBRAIN_DB_ACCESS`, verify | [troubleshooting.md](docs/guides/troubleshooting.md#symptom-table), [ENGINES.md](docs/ENGINES.md#engine-detection-and-access-repair), [GBRAIN_VERIFY.md](docs/GBRAIN_VERIFY.md) |
+| Held files, catch-up, write failures | [repair.md](docs/guides/repair.md#held-files), [sync-unblock-runbook.md](docs/guides/sync-unblock-runbook.md), [troubleshooting.md](docs/guides/troubleshooting.md#terminal-write-failures) |
+| Health score remediation plans | [repair.md](docs/guides/repair.md), [topologies.md](docs/architecture/topologies.md) |
+| Upgrades & migrations | [INSTALL_FOR_AGENTS.md#upgrade](INSTALL_FOR_AGENTS.md#upgrade), [UPGRADING_DOWNSTREAM_AGENTS.md](docs/UPGRADING_DOWNSTREAM_AGENTS.md), [skills/migrations/](skills/migrations/) |
+| Evals, trajectories, scorecards | [eval-bench.md](docs/eval-bench.md), `gbrain eval trajectory <slug>`, `gbrain founder scorecard <slug>` |
+| Google open loops & System One | [google-connect.md](docs/guides/google-connect.md), [open-loops.md](docs/guides/open-loops.md), [google-loops](skills/google-loops/SKILL.md), [system-one.md](docs/guides/system-one.md) |
+| Contributing, CI, shipping | [CONTRIBUTING.md](CONTRIBUTING.md#where-does-my-change-go), [TESTING.md](docs/TESTING.md), [ci-event-parity.md](docs/ci-event-parity.md#ship-lanes), [RELEASING.md](docs/RELEASING.md#releases-per-batch), [CLAUDE.md](CLAUDE.md) |
 
-## Common tasks
-
-- **Configure:** [`docs/ENGINES.md`](./docs/ENGINES.md),
-  [`docs/guides/live-sync.md`](./docs/guides/live-sync.md),
-  [`docs/mcp/DEPLOY.md`](./docs/mcp/DEPLOY.md),
-  [`docs/guides/remote-mcp.md`](./docs/guides/remote-mcp.md) (`gbrain mcp expose`).
-- **Bring in your chat history:** `gbrain transcripts ingest` imports a
-  downloaded ChatGPT / Claude export (or agent session logs); `gbrain connectors`
-  connects the account and syncs new conversations live, incrementally and on an
-  opt-in schedule (cookie/OAuth credentials stay on your machine, 0600). Full
-  guide: [`docs/guides/chat-connectors.md`](./docs/guides/chat-connectors.md).
-- **Debug:** a gbrain call failed, refused, or printed `[AGENT]` or
-  `[gbrain notice …]`: follow the [agent operator protocol](#agent-operator-protocol)
-  above (full contract: [`docs/protocol/AGENT_OPERATOR_v1.md`](./docs/protocol/AGENT_OPERATOR_v1.md));
-  `gbrain errors <code>` explains any code offline. Symptoms with who acts, consent
-  and a verify step: [`docs/guides/troubleshooting.md`](./docs/guides/troubleshooting.md#symptom-table);
-  database unreachable or `GBRAIN_DB_ACCESS`: `gbrain db-repair`
-  ([`docs/ENGINES.md`](./docs/ENGINES.md#engine-detection-and-access-repair)); health
-  checks: [`docs/GBRAIN_VERIFY.md`](./docs/GBRAIN_VERIFY.md).
-- **Sync held a file** (`Held <path>: invalid_frontmatter …`, doctor
-  `git_held_files`, `get_page.file_held`, `stale` search hits): the sync
-  succeeded and only that file waits. Read it with `gbrain sources status <id>`,
-  preview the fix with `gbrain repair frontmatter --source <id>` (writes
-  nothing), and ask the user before any `--apply`, especially
-  `--include-ambiguous` interpretations; never retry a `put_page` refused on a
-  held page. A source a broken file blocked before upgrading recovers on its
-  next sync (`gbrain sync --source <id> --no-pull` does it now). Write brain
-  files through `put_page`/`capture` or a YAML serializer and check generated
-  content with `gbrain frontmatter validate --stdin --path <p>`. Walkthrough:
-  [held files](docs/guides/repair.md#held-files). A hold with code
-  `invalid_fence` or `frontmatter_slug_conflict` is about the file's content,
-  not its YAML, and the content-repair lane clears it by itself: the next
-  maintenance run repairs what it can, `gbrain sync unblock --source <id>
-  --apply` does it now with a receipt per file, and
-  `gbrain repair content --source <id>` previews every lane kind (its printed
-  apply command runs with no extra consent). A hold the lane marks
-  `needs_human` (a manual fence edit, a recommended page merge, an exposed
-  tail on a world page) is listed in `gbrain sync status --source <id> --json`
-  with its paragraph: relay it, make or approve the edit it names, commit,
-  `gbrain sync --source <id> --no-pull`. Raising spend
-  (`fences.repair.max_usd_per_day`, `fences.repair.llm true`) is the user's
-  call ([the lane](docs/guides/repair.md#content-lane),
-  [fence holds](docs/guides/write-refusals.md#invalid_fence)). A hold
-  with code `preparation_stalled` (or a managed catch-up that stops
-  `preparation_abandoned` / `preparation_systemic`, or a write receipt with that
-  code) means the write owner stalled, not the file: no repair applies. Run
-  `gbrain sources writer status --source <id> --json` (read-only: the step, what
-  it waited on, the owner and its version), fix that or upgrade the owner, then
-  `gbrain sources retry-held <id>` and the sync it prints with the same options
-  (`--no-embed` stays). Runbook:
-  [catch-up stuck](docs/guides/troubleshooting.md#catch-up-stuck).
-- **Keep a managed catch-up moving without a human** (a live checkout where
-  other agents commit while `gbrain sync` drains thousands of pages): a page
-  that moves under the run is held (`concurrent_write`, `worktree_dirty`), a
-  dropped connection is retried, and a relaunch resumes the frozen manifest.
-  The operator loop is `gbrain sync status --source <id> --json` (cursor,
-  `committed_last_10m`, each hold and the last error with `class` /
-  `safe_actions` / `needs_human`), then, when nothing moved and
-  `needs_human` is false, `gbrain sync unblock --source <id> --apply` and
-  the sync it prints; when `needs_human` is true, relay `next.user_message`
-  with the slug. Decision table:
-  [`docs/guides/sync-unblock-runbook.md`](./docs/guides/sync-unblock-runbook.md).
-- **Writes that ended without committing** (doctor
-  `persistence_terminal_failures`, `terminal write failures` in
-  `gbrain sync status`): the check separates active blockers (a recovery
-  record or a sync checkpoint blocker: run its `fix.command`) from the
-  unresolved pile and from historical rows that need nothing. Group the pile
-  with `gbrain sources writer failures <id> --group-by category` (read-only;
-  each group has a fix and an exact drill-down), read one receipt's
-  `diagnosis.fix` with `gbrain write-request <request> --json`, and relay a
-  group whose `needs_human` is true. Runbook:
-  [terminal write failures](docs/guides/troubleshooting.md#terminal-write-failures).
-- **Migrate / upgrade:** `gbrain upgrade` (binary self-update + schema migrations + post-upgrade prompts),
-  [`docs/UPGRADING_DOWNSTREAM_AGENTS.md`](./docs/UPGRADING_DOWNSTREAM_AGENTS.md),
-  [`skills/migrations/`](./skills/migrations/), `gbrain apply-migrations --yes --no-autopilot-install` (manual migration orchestration without service installation).
-- **Eval retrieval changes:** capture is off by default. To benchmark a
-  retrieval change against real captured queries, set
-  `GBRAIN_CONTRIBUTOR_MODE=1`, then `gbrain eval export --since 7d > base.ndjson`
-  and `gbrain eval replay --against base.ndjson`. For public benchmark
-  coverage (LongMemEval, ground-truth scoring), `gbrain eval longmemeval
-  <dataset.jsonl>` runs against an isolated in-memory PGLite
-  per question — your `~/.gbrain` is never opened. Full guide:
-  [`docs/eval-bench.md`](./docs/eval-bench.md).
-- **Drive the brain to a target health score:** preview, then agree.
-  `gbrain doctor --remediation-plan --json` previews job steps and the
-  PROTECTED repair steps (each marked "requires user agreement", with its
-  exact command and the `plan_hash` the approval binds); after the user agrees,
-  `gbrain doctor --remediate --yes --include-repairs --expect <plan_hash> --target-score 90 --max-usd 5`
-  (`<plan_hash>` from that `--remediation-plan --json` output; a changed plan
-  refuses with `preview_changed`, so preview and ask again) runs the repairs (even when the score target is unreachable) and walks the
-  dependency-ordered job plan, re-checking score between steps. The cap is
-  cumulative across `--resume`; a paid step that would exceed it is not
-  started while free steps still run. Without `--include-repairs`, repair
-  steps are listed as skipped. `--json` classifies each finding `cleared`,
-  `pending`, `consent_required`, `operator_required`, `explicit_kind_required` or `unsupported`.
-  Stale extraction uses source-scoped database pages, including DB-only
-  pages; it does not require a repository sync first. Empty brains (no
-  entity pages) or unconfigured embedding keys hit a `max_reachable_score`
-  ceiling: job steps stop with what's missing, while included repair steps
-  still run.
-  Three phase handlers (synthesize / patterns / consolidate) are
-  PROTECTED — only trusted local callers can submit them; MCP cannot.
-  Reference: [`docs/architecture/topologies.md`](./docs/architecture/topologies.md).
-- **Track a founder/company over time:** when an entity has
-  typed metric claims in its `## Facts` fence (`metric: mrr`, `value: 50000`,
-  `unit: USD`, `period: monthly` columns), run
-  `gbrain eval trajectory <entity-slug>` for the chronological history
-  with regressions auto-flagged, or `gbrain founder scorecard <entity-slug>`
-  for a four-signal JSON rollup (claim_accuracy / consistency /
-  growth_trajectory / red_flags). MCP op `find_trajectory` exposes the
-  same data — read scope, visibility-filtered for remote callers.
-  `gbrain think` uses this substrate automatically on temporal /
-  knowledge_update intent (default ON; flip `think.trajectory_enabled=false`
-  to opt out). Non-metric event rows (`meeting`, `job_change`,
-  `location_change`) ride through the same pipeline via `facts.event_type`;
-  pass `kind: 'event'` or `'all'` to `find_trajectory` to query them.
-- **Answer "who is waiting on me?":** connect the user's Google account once
-  (`gbrain google setup` — two user interactions; relay the `[SHOW USER]`
-  blocks verbatim), then `gbrain waiting --json` returns the ranked people
-  waiting on the user, what they promised, evidence quotes, and Gmail deep
-  links. Manage loops with `gbrain loops done|drop|mute`. It refuses on
-  stale data and names the exact sync command to run first. Guides:
-  [`docs/guides/google-connect.md`](./docs/guides/google-connect.md) (setup +
-  every error and its fix),
-  [`docs/guides/open-loops.md`](./docs/guides/open-loops.md) (how detection
-  works); the harness protocol lives in
-  [`skills/google-loops/SKILL.md`](./skills/google-loops/SKILL.md).
-- **Turn on System One decisions (TypeSafe Jev):** every slot is off by
-  default and nothing is sent until the user opts in. With `TYPESAFE_API_KEY`
-  set, `gbrain decide probe` (sends nothing from the brain), then
-  `gbrain decide probe --query "<q>"` to preview on the user's own brain, then
-  `gbrain decide enable --recommended` after showing the user what leaves the
-  machine. `gbrain decide disable --all` is the kill switch. Guide:
-  [`docs/guides/system-one.md`](./docs/guides/system-one.md); key setup:
-  [`docs/ai-providers/typesafe.md`](./docs/ai-providers/typesafe.md).
-- **Contribute code:** [`CONTRIBUTING.md`, "Where does my change go?"](./CONTRIBUTING.md#where-does-my-change-go)
-  names the files, registry, regenerate command and smallest test for a storage method,
-  schema migration, doctor check, CLI-only command, HTTP route or sync phase. A branch written
-  before refactor wave 1: follow the moved-symbol map in
-  [`docs/architecture/wave-1-porting.md`](./docs/architecture/wave-1-porting.md).
-- **Everything else:** [`./llms.txt`](./llms.txt) is the full documentation map.
-  [`./llms-full.txt`](./llms-full.txt) is the same map with core docs inlined for
-  single-fetch ingestion.
-
-## Before shipping
-
-Easiest path: `bun run ci:local` runs the full CI gate inside Docker (gitleaks,
-guards + typecheck, then 4-shard parallel unit + E2E against four pgvector
-containers plus a transaction-mode PgBouncer; unit phase keeps `DATABASE_URL`
-unset) and tears down. `bun run ci:local:diff` checks a doc-only diff in
-seconds (gitleaks plus the doc checks) and runs the full gate otherwise. Requires Docker
-(Docker Desktop / OrbStack / Colima) and `gitleaks` (`brew install gitleaks`).
-
-Fastest path, with a Ubicloud token (`UBICLOUD_API_KEY` or
-`UBICLOUD_API_TOKEN`): `bun run ci:ubicloud` runs the same gate across four
-ephemeral VMs in about five minutes, uncommitted edits included
-(`ci:ubicloud:diff` for the doc-only fast path). See "Ubicloud fan-out" in
-[`docs/TESTING.md`](./docs/TESTING.md). Set `UBI_OWNER` to your thread code. In a
-multi-lane wave, lanes run `ci:ubicloud:diff` or targeted suites; only the
-integrator runs the full gate.
-
-Manual path: `bun test` plus the E2E lifecycle described in `./CLAUDE.md` (spin
-up the test Postgres container, run `bun run test:e2e`, tear it down).
-
-Ship via the `/ship` skill, not by hand. The full release + contributor process
-(CHANGELOG voice, version-locations sync, PR conventions, community-PR-wave) lives in
-[`./docs/RELEASING.md`](./docs/RELEASING.md); read it before shipping.
-
-**Always use PATCH without asking**, including the initial release choice;
-override `/ship`'s MINOR/MAJOR prompts. Auto-allocate past collisions, sync all
-version stamps and the PR title, then report the number. This changes numbering
-only: scope, merge, deployment, paid-work and validation approvals still apply.
-
-## Privacy
-
-Never commit real names of people, companies, or funds into public artifacts. See the
-Privacy rule in `./CLAUDE.md`. GBrain pages reference real contacts; public docs must
-use generic placeholders (`alice-example`, `acme-example`, `fund-a`).
-
-## Forks
-
-If you are a fork, regenerate `llms.txt` + `llms-full.txt` with your own URL base before
-publishing: `LLMS_REPO_BASE=https://raw.githubusercontent.com/your-org/your-fork/main bun run build:llms`.
+**Privacy:** never commit real people, companies, funds, or private agent names; use generic placeholders (`alice-example`, `acme-example`, `fund-a`; see [CLAUDE.md](CLAUDE.md)).
+**Forks:** `LLMS_REPO_BASE=https://raw.githubusercontent.com/<org>/<fork>/main bun run build:llms`.

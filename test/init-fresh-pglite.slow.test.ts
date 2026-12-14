@@ -43,6 +43,7 @@ async function runCli(args: string[], opts: { env?: NodeJS.ProcessEnv; gbrainHom
         HOME: process.env.HOME,
         // GBRAIN_HOME isolates state per test.
         GBRAIN_HOME: opts.gbrainHome,
+        GBRAIN_TEST_BLOCK_LIVE_TELEMETRY: '1',
         ...opts.env,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -299,8 +300,8 @@ describe('v0.37 T12 — D9 --no-embedding deferred-setup mode', () => {
       expect(out.match(/\[first_run_decisions\]/g)).toHaveLength(1);
       expect(bundle).toContain('(id: writeback)');
       expect(bundle).toContain('(run: gbrain config set memory.auto_writeback salient)');
-      expect(bundle).toContain('default: salient');
-      expect(out.match(/Reply 'defaults'/g)).toHaveLength(1);
+      expect(bundle).toContain('default: off');
+      expect(out.match(/Nothing needs an answer now/g)).toHaveLength(1);
       // The old separate writeback banner/[AGENT] ask and the skills pointer are gone.
       expect(out).not.toContain('Ambient memory writeback is available');
       expect(out + r.stderr).not.toContain('Ask me to run');
@@ -309,7 +310,8 @@ describe('v0.37 T12 — D9 --no-embedding deferred-setup mode', () => {
       expect(out).not.toContain('claude mcp add gbrain -- gbrain serve');
       expect(out).not.toContain('dark mode');
       expect(out).not.toContain('people/me');
-      expect(out).toContain('gbrain remember "gbrain install check" --provenance install-check');
+      // GST-4182 A5c: the memory check runs on a throwaway brain, so the quickstart no longer has the user save a test fact.
+      expect(out).not.toContain('gbrain remember "gbrain install check"');
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

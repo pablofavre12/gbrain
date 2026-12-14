@@ -8,8 +8,10 @@ import { loadAuthorizedPageWriteTarget } from './fork-page-policy.ts';
  */
 
 import type { Operation } from './contract.ts';
-import { readPolicyOpts, resolveWriteSource } from './context.ts';
+import { readPolicyOpts, requireWritablePage, resolveWriteSource } from './context.ts';
 import { enforceClientSlugFence } from './context.ts';
+import { refuseGuestSourceWrite } from '../guests/admission.ts';
+import { requestPrincipalForContext } from '../persistence/page-mutations.ts';
 
 // --- Raw Data ---
 
@@ -32,8 +34,12 @@ const put_raw_data: Operation = {
     if (ctx.dryRun) return { dry_run: true, action: 'put_raw_data', slug: p.slug, source: p.source, write_source: sourceId };
     // v0.31.8 (D7 + D21): thread ctx.sourceId.
     const sourceOpts = { sourceId };
+    const writeCtx = { ...ctx, sourceId };
+    // GBRA-218: a remote caller's missing and member-hidden targets get the same page_not_found (no existence oracle).
+    if (ctx.remote !== false) await requireWritablePage(writeCtx, p.slug as string, 'put_raw_data', 'page');
+    await refuseGuestSourceWrite(ctx.engine, sourceId, () => requestPrincipalForContext(writeCtx), 'put_raw_data');
     await loadAuthorizedPageWriteTarget(ctx, p.slug as string, sourceId);
-    const managed = await coordinatedDatabaseWrite({ ...ctx, sourceId }, 'put_raw_data', p.slug as string, [p.slug as string],
+    const managed = await coordinatedDatabaseWrite(writeCtx, 'put_raw_data', p.slug as string, [p.slug as string],
       tx => tx.putRawData(p.slug as string, p.source as string, p.data as object, sourceOpts));
     if (!managed) await ctx.engine.putRawData(p.slug as string, p.source as string, p.data as object, sourceOpts);
     return { status: 'ok' };

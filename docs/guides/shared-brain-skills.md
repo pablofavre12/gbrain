@@ -56,7 +56,12 @@ canonical-owner binding.
 The source must have no Git sync commit, external repository, connector, or
 company-ingestion policy. Existing external roots and incomplete or mismatched
 receipts retain the ordinary never-synced/stale checks; managed persistence alone
-does not exempt a source. No `last_sync_at` timestamp is fabricated. The separate
+does not exempt a source. No `last_sync_at` timestamp is fabricated. A dedicated
+skills source is the other exemption: a source holding an adopted skill pack
+(live heads on its current incarnation) whose content is a read-only catalog, with
+no Git commit recorded and, when doctor may read the checkout, no `.git` under
+its root, counts as `read_only_pack_count` in `sync_freshness`. A git-backed pack
+is still judged stale. The separate
 `canonical_content_writes` check reports queued publication and required recovery
 for these roots. Both checks classify ownership from database records; remote
 doctor does not inspect or execute commands against stored filesystem paths.
@@ -122,6 +127,40 @@ an explicit false disabled, maps true to previously approved SKILL.md prose
 only, and leaves unknown consent pending. References, assets, and scripts need
 separate owner approval; even their metadata is not an implicit disclosure.
 Private skills stay excluded from remote publication.
+
+A shared file under `skills/conventions/` has one copy for every skill that
+holds it, so changing it in one skill republishes it in the others. A
+publication that would give that file a wider audience, or another file class,
+in a skill that already holds it refuses `local_conflict` and writes nothing.
+This includes `import_skill_proposal` on the brain host. Keep the file's current
+audience and class, or fork it under the publishing skill's own directory.
+A remote editor's refusal names only the shared file, never the other skills
+that hold it.
+
+The same refusal applies when a skill that readers cannot see is the only one
+holding the file. A readers file in a skill with a narrower SKILL.md audience,
+or in a private skill, is not public, so publishing it through a public skill
+refuses. This includes a rewrite of a shared file that gives the hidden file to
+another, public skill, and an adoption batch that lists the hidden skill
+unchanged. Narrow the file's audience to match, or fork it. A new file that no
+skill held before publishes.
+
+That refusal's reason is `shared_file_hidden_holder`. A publication also
+refuses when a skill that holds the file narrows its own SKILL.md audience in
+it, and another skill in the same publication would show the file to the
+callers the holder stops showing it to. That refusal's reason is
+`shared_file_holder_narrowed`. Keep the holder's audience, or fork the file.
+Both reasons stay under the code `local_conflict`. A queued publication that is
+refused keeps its reason in the waiter's answer and in a replay.
+
+Paths are compared the way a case-insensitive checkout (macOS, Windows) stores
+them. A publication that adds a path differing only by letter case from a path
+another skill publishes, such as `skills/conventions/guide.md` next to
+`skills/conventions/Guide.md`, or a file inside a directory whose name folds to
+another skill's file, refuses `local_conflict` and writes nothing. Use the
+exact spelling the other skill publishes to share the file, or pick another
+name. A remote editor's refusal names only the path it proposed. A pack that
+already holds such a pair keeps publishing its other changes.
 
 Beyond the fresh-setup default, the owner approves a versioned policy through
 `set_skill_policy`, not through an editor's content update. For example, the
@@ -270,6 +309,14 @@ running harness unloaded or used those instructions.
 
 ## Update a shared skill
 
+`put_skill`, `delete_skill` and `import_skill_proposal` submit real writes.
+They refuse `dry_run: true` and the CLI `--dry-run` flag. Older releases can
+publish or delete despite those options. Inspect the current revision with
+`get_skill` before deciding to delete. To check a staged folder without publishing,
+use `gbrain skills check <folder> --target local --json`. For a team proposal,
+use [the share preview](skill-development.md#team-skill-sharing). Neither
+check verifies that the canonical publisher will accept the write.
+
 An authorized editor calls `put_skill` with a unique `request_id`, the current
 `expected_revision` (JSON null for creation), source/incarnation, pack/name,
 and the **complete** declared file set. `delete_skill` uses the same identity,
@@ -380,6 +427,30 @@ does not expose them to every source. Do not count `pending_host_work` or
 per-source `action_required` as completion even if the migration ledger says
 the mechanical checkpoint completed.
 
+While a source's inventory, ownership (writer), projection or policy stage, or
+a brain-level pending action, is still open, `gbrain apply-migrations --list` shows 0.53.0 as
+`applied_pending_host_work` (not `applied`), `--list --json` adds an
+`applied_pending_host_work` array whose `fix.argv` is the read-only
+inventory, and `gbrain doctor` warns on `minions_migration` with
+`details.code: migration_host_work_pending`:
+
+```bash
+gbrain apply-migrations --migration 0.53.0 --dry-run --json   # each source's next step; changes nothing
+gbrain apply-migrations --yes                                  # after the work: the re-check records it done
+```
+
+The `members` stage alone (no installation enrolled yet, as on every new
+brain) is not host work, and neither is a source that opted out with
+`gbrain sources shared-skills <id> off`; a brain that declines the migration
+(below) never reports it. A source with no content root that holds no page,
+such as the conversation archive's source before its first archived day, has
+nothing to export either: the migration records its inventory stage as
+`no_pages`. Once that source holds a page or gains a root, doctor warns again
+until that work is done: the database-only export for a source with no root,
+or a `gbrain apply-migrations --yes` run for one that gained a root.
+`gbrain doctor --only minions_migration` reads the brain like the full run, so
+the two agree.
+
 The host report's `member_installations` inventories known members per source,
 with `joined`, `refresh_pending`, `delivery_reported`, `source_changed`, or
 `left` and a `next_action`. `delivery_reported` means client-reported artifact
@@ -396,12 +467,13 @@ gbrain config set shared_skills.migration.enabled false
 ```
 
 The key is brain-level database config, so it applies to every machine that
-uses that database. From then on `gbrain apply-migrations` (including the
-`bun install` postinstall, `gbrain upgrade` and `gbrain post-upgrade`) skips
+uses that database. From then on `gbrain apply-migrations` (including
+`gbrain upgrade` and `gbrain post-upgrade`) skips
 v0.53.0 entirely: no inventory, no `shared_skills.migration.v1*` config
 writes, and the applied-migration re-check does not run. `gbrain
 apply-migrations --list` and `--dry-run` show it as `declined` with the key,
-`gbrain doctor` reports `minions_migration` ok with `declined: ['0.53.0']`,
+`gbrain doctor` reports `minions_migration` ok with `declined: ['0.53.0']`
+(`gbrain doctor --fast` cannot read the key and never lists v0.53.0 as not run),
 and `get_health.migrations.declined` lists it. An explicit `gbrain
 apply-migrations --migration 0.53.0` refuses with `migration_declined` (exit
 3) and the command that turns it back on instead of overriding the owner's
@@ -515,6 +587,22 @@ before parking existed) resumes with
 `gbrain apply-migrations --migration 0.53.0 --yes`; the oversized source parks
 and the migration completes.
 
+A 0.53.0 migration wedged on a source conflict is reported by `gbrain doctor`,
+`gbrain apply-migrations --dry-run` and `post-upgrade`, each naming the sources
+in conflict, the code and the next step; ordinary commands say nothing about it
+once a newer migration has completed. Run
+`gbrain apply-migrations --migration 0.53.0 --dry-run --json` (it changes
+nothing) to see each source's state, then settle each conflict with the user.
+For `shared_skills_unmanifested` (skills in the source's `skills/` folder that no
+`skillpack.json` declares), declare the ones to share in a `skillpack.json` at
+the source's root, or keep the source out with
+`gbrain sources shared-skills <id> off`. Doctor stops warning once the preview
+has inspected every source and finds none in conflict; a source whose policy it
+could not read (a dropped database connection, for example) keeps the warning.
+Don't clear the wedge with `--force-retry` for this:
+the next `--yes` run would also publish each source's pending shared-skills
+content.
+
 ## Troubleshoot, leave, and recover
 
 Inspect this installation's local receipt without credentials or a live host:
@@ -536,7 +624,7 @@ rather than assuming it shares a `connect` installation's receipt path.
 | `writer_not_quiesced` | Stop and exclude old filesystem writers and direct-file skill servers; claim exact roots and activate the shared writer protocol on the host. A confirmation flag cannot stop those processes for you. |
 | `catalog_unavailable` / `stale_unavailable` | Keep installed files and cursor state; retry the current authorized view. Do not treat failure as an empty catalog or activate a stale cached skill. |
 | `full_resync_required` | Discard the pagination cursor and enumerate again under current authority. |
-| `requirements_changed` / `approval_required` | Have the owner review the changed disclosure, tools, source, or follow policy. Do not self-grant permissions. |
+| `requirements_changed` / `approval_required` | When the source's policy only moved its epoch and asks for no new tool, file class or audience, run `gbrain bootstrap harness --refresh-skills` (an approved `join_brain` on an active enrollment renews it). For a new tool, a new source or a recreated source, have the owner review the changed disclosure, tools, source, or follow policy. Do not self-grant permissions. |
 | `revision_conflict` / `local_conflict` | Preserve both edits and inspect current revisions/ownership receipts before retrying. |
 | `restart_required` | Restart the harness and record actual new-conversation evidence. Files alone do not clear this check. |
 | `left_with_retained_files` | Preserve the reported edits, disable native cached instructions through the harness controls, and restart. |
@@ -565,7 +653,12 @@ token is minted or revoked. `--status` prints each entry's receipt epoch, and
 `shared_skills_epoch_superseded`) when the receipt epoch differs from the
 brain's membership row. A refresh whose recorded policy is wider than the
 active membership answers `follow_approval_required`: leave and re-run
-`gbrain bootstrap harness` after owner approval. A rotation leave whose own
+`gbrain bootstrap harness` after owner approval. A refresh after a source's
+skill policy moved its epoch renews the enrollment's pin and moves the
+enrollment epoch on, so its skills deliver again; a policy that now asks for
+a tool, file class or audience the enrollment never approved, a recreated
+source, or an enrollment made before this release (its pin records no classes
+or audiences) stays `requirements_changed` until the owner approves a new enrollment. A rotation leave whose own
 epoch was superseded completes locally (`remote_membership_reason:
 superseded`) so the previous token can be revoked.
 
@@ -579,7 +672,11 @@ erasure of source material, history, or backups.
 
 Managed removal disables local following and attempts owned-file cleanup even
 when offline or already revoked. `remote_membership_pending: true` means the
-host has not acknowledged leave; retry remote cleanup when possible. Do not
+host has not acknowledged leave; retry remote cleanup when possible. A
+bootstrap-managed enrollment whose credential is already revoked cannot leave
+remotely; `gbrain bootstrap harness` finishes its local cleanup and records it
+as left with reason `credential_revoked`, because a revoked principal's
+membership is inert ([cleanup pending](bootstrap.md#cleanup-pending)). Do not
 claim a server-side departure from successful local deletion, or delete edited
 files to make the status look complete.
 

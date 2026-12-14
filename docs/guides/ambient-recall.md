@@ -60,9 +60,13 @@ A pack is injected into an agent context window that may be logged or synced to 
 cloud model, so **every arm is world-visibility by default.** To pull private
 facts in, pass `include_private` — and it is honored ONLY for trusted-local
 callers (`remote === false`, i.e. the CLI/hook path). A remote MCP caller never
-widens, even if it asks (fail-closed). When it does widen, all arms widen
-together, so a pack is never a mix of private facts beside world-stripped
-synopses.
+widens, even if it asks (fail-closed). The one exception is the brain owner's
+remote credentials (`gbrain access owner set <member>`): their hot facts in
+`context_pack` and `delta` include private facts, except a fact taken from a
+page the owner cannot read, while entity cards, pages and threads stay
+world-only (see [access designations](access-designations.md)). When a pack
+does widen through `include_private`, all arms widen together, so a pack is
+never a mix of private facts beside world-stripped synopses.
 
 ## Budgets
 
@@ -166,5 +170,19 @@ with `cursor`. Each response also carries `start_cursor`-equivalent detail in
 gbrain context-pack --entities "acme-example,alice-example" --budget-tokens 4000
 ```
 
-Returns entity cards + open threads + hot facts, budget-packed, world-only. Inject
-the `text` field into the model's context before the first user message.
+Returns entity cards + open threads + hot facts, budget-packed, world-only.
+Inject the `text` field into the **system prompt** (for example
+`claude --append-system-prompt`) or hook context (`SessionStart`) — **not**
+prepended to the first user message. User turns in the session transcript are
+read by the corpus sweep, so recall text placed inside the first `[user]` turn
+gets re-extracted as user-stated facts and crowds out the originals.
+
+If a harness has no system-prompt channel and must prepend the pull to the first
+user turn, wrap the injected block in `<gbrain_recall>...</gbrain_recall>` so
+`corpusTextForExtraction` strips it before fact extraction:
+
+```text
+<gbrain_recall>
+...context_pack text...
+</gbrain_recall>
+```

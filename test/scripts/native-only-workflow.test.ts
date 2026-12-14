@@ -12,34 +12,50 @@ const workflow = load(readFileSync(join(import.meta.dir, '../../.github/workflow
   concurrency: { group: string; 'cancel-in-progress': boolean }; jobs: Record<string, Job>;
 };
 type Diagnostic = { race_hunt?: boolean; stress_files?: string; stress_base?: string };
-function context(event: string, flag?: boolean, diagnostic: Diagnostic = {}) {
+// test.yml `changes` outputs a pull request's diff selectors; the default
+// selects every native target and the persistence lanes.
+type Changes = { 'native-scope'?: string; convergence?: string; reuse?: string };
+function context(event: string, flag?: boolean, diagnostic: Diagnostic = {}, changes: Changes = {}) {
   // Dispatch inputs carry their declared defaults; other events have no inputs.
   const inputs = event === 'workflow_dispatch' ? { native_only: flag, race_hunt: false, stress_files: '', stress_base: '', stress_head: '', ...diagnostic } : {};
   return { format: (f: string, ...a: unknown[]) => f.replace(/\{(\d+)\}/g, (_, i) => String(a[Number(i)])), github: { workflow: 'Test', event_name: event, ref: 'refs/heads/example', run_id: '77', event: { pull_request: event === 'pull_request' ? { number: 123 } : {} } },
-    inputs, always: () => true };
+    inputs, always: () => true, cancelled: () => false,
+    needs: { changes: { result: 'success', outputs: { 'native-scope': 'full', convergence: 'run', ...changes } }, 'dynamic-ci': { outputs: {} },
+      'macos-scope': { result: event === 'workflow_dispatch' ? 'success' : 'skipped', outputs: { macos: event === 'workflow_dispatch' ? 'run' : '' } } } };
 }
-function evaluate(expression: string, event: string, flag?: boolean, diagnostic?: Diagnostic): unknown {
-  return runInNewContext(expression.replace(/^\$\{\{\s*|\s*\}\}$/g, ''), context(event, flag, diagnostic), { timeout: 100 });
+function evaluate(expression: string, event: string, flag?: boolean, diagnostic?: Diagnostic, changes?: Changes): unknown {
+  const js = expression.replace(/^\$\{\{\s*|\s*\}\}$/g, '').replace(/needs\.dynamic-ci\./g, "needs['dynamic-ci'].").replace(/needs\.macos-scope\./g, "needs['macos-scope'].")
+    .replace(/outputs\.(\w+(?:-\w+)+)/g, (_, key) => `outputs['${key}']`);
+  return runInNewContext(js, context(event, flag, diagnostic, changes), { timeout: 100 });
 }
 function template(value: string, event: string, flag?: boolean, diagnostic?: Diagnostic): string {
   return value.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => String(evaluate(expression.trim(), event, flag, diagnostic)));
 }
+// Jobs a pull request (the cheap tier) never runs (docs/ci-event-parity.md#full-ci-on-pull-requests).
+const FULL_ONLY = new Set(['serial-tests', 'slow-brainbench-e2e', 'brainbench', 'slow-entity-resolve-perf', 'test', 'admin-browser',
+  'shared-skills-compatibility', 'coverage-report', 'test-status', 'full-suite']);
 
 describe('native-only CI remains separate from full validation', () => {
   test('only an explicit manual boolean skips full jobs; default and PR/push gates stay required', () => {
     expect(workflow.on.workflow_dispatch.inputs.native_only).toMatchObject({ type: 'boolean', default: false });
     expect(workflow.jobs['native-locks'].uses).toBe('./.github/workflows/native-locks.yml');
     expect(workflow.jobs.changes.if).toBeUndefined();
-    expect(workflow.jobs['native-locks'].needs).toEqual(['changes']);
-    const ownModes = new Set(['native-locks', 'changes', 'stress-changed-tests', 'race-hunt']);
+    expect(workflow.jobs['native-locks'].needs).toEqual(['changes', 'dynamic-ci', 'macos-scope']);
+    // macos-scope decides the darwin cells of every dispatch that runs native-locks, native_only included.
+    for (const flag of [undefined, false, true]) expect(Boolean(evaluate(workflow.jobs['macos-scope'].if!, 'workflow_dispatch', flag)), `macos-scope/${flag}`).toBe(true);
+    for (const event of ['push', 'pull_request']) expect(Boolean(evaluate(workflow.jobs['macos-scope'].if!, event)), `macos-scope/${event}`).toBe(false);
+    const ownModes = new Set(['native-locks', 'changes', 'macos-scope', 'stress-changed-tests', 'race-hunt', 'save-shard-weights']);
     for (const [name, job] of Object.entries(workflow.jobs)) {
       if (ownModes.has(name)) continue;
       expect(job.if).toBeDefined();
-      const nativeStatus = name === 'native-only-status';
       for (const event of ['push', 'pull_request', 'workflow_dispatch']) {
         for (const flag of [undefined, false, true]) {
           const nativeOnly = event === 'workflow_dispatch' && flag === true;
-          expect(Boolean(evaluate(job.if!, event, flag)), `${name}/${event}/${flag}`).toBe(nativeStatus ? nativeOnly : !nativeOnly);
+          const expected = name === 'native-only-status' ? nativeOnly
+            : name === 'cheap-tier' || name === 'dynamic-ci' || name === 'enumeration-census-tests' ? event === 'pull_request'
+            : name === 'reused-full-suite' ? false
+            : !nativeOnly && !(event === 'pull_request' && FULL_ONLY.has(name));
+          expect(Boolean(evaluate(job.if!, event, flag)), `${name}/${event}/${flag}`).toBe(expected);
         }
       }
     }
@@ -48,6 +64,23 @@ describe('native-only CI remains separate from full validation', () => {
     expect(Boolean(evaluate(workflow.jobs['native-locks'].if!, 'workflow_dispatch', true))).toBe(true);
     expect(workflow.jobs['test-status'].needs).toContain('native-locks');
     expect(workflow.jobs['test-status'].needs).toContain('persistence-validation');
+    // save-shard-weights is advisory and runs only on non-reused master push/schedule (never PR, workflow_dispatch, or non-master push).
+    for (const event of ['push', 'pull_request', 'workflow_dispatch']) {
+      for (const flag of [undefined, false, true]) {
+        expect(Boolean(evaluate(workflow.jobs['save-shard-weights'].if!, event, flag)), `save-shard-weights/${event}/${flag}`).toBe(false);
+      }
+    }
+    const evalOnMaster = (event: string, changes: Changes = {}) => {
+      const ctx = context(event, undefined, {}, changes);
+      ctx.github.ref = 'refs/heads/master';
+      const js = workflow.jobs['save-shard-weights'].if!.replace(/^\$\{\{\s*|\s*\}\}$/g, '').replace(/outputs\.(\w+(?:-\w+)+)/g, (_, k) => `outputs['${k}']`);
+      return Boolean(runInNewContext(js, ctx, { timeout: 100 }));
+    };
+    expect(evalOnMaster('push')).toBe(true);
+    expect(evalOnMaster('schedule')).toBe(true);
+    expect(evalOnMaster('push', { reuse: 'true' })).toBe(false);
+    expect(evalOnMaster('pull_request')).toBe(false);
+    expect(evalOnMaster('workflow_dispatch')).toBe(false);
   });
 
   test('a diagnostic dispatch (race_hunt or stress inputs) runs only its lane and never emits test-status', () => {

@@ -6,7 +6,8 @@
  *   - every `search` reports `keyword_total` / `keyword_truncated`: distinct
  *     pages matching the strict keyword query under the call's filters and
  *     visibility (engine.countKeywordPages, never the OR-of-terms retry or a
- *     capped pool), counted in parallel with the search under a deadline and
+ *     capped pool), counted in parallel with the search under a deadline (a
+ *     CJK count once the search settles, #10613) and
  *     capped at 10,000 ("10000+"); a count that misses its deadline is the
  *     `keyword_count_unavailable` degraded stage, never a number;
  *   - `match: "keyword"` enumerates exactly that set at page grain in
@@ -22,44 +23,340 @@
  * `mode` are refused with a fix that names `match: "keyword"`.
  */
 import { createHash } from 'node:crypto';
+import type { Action } from '../agent-output.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { DegradedStageEntry, SearchOpts, SearchResult } from '../types.ts';
 import { opError, type OperationContext } from '../ops/contract.ts';
 import { invalidParam } from '../ops/op-fix.ts';
 import { expandEngineTypeFilters } from '../schema-pack/query-types.ts';
 import { KEYWORD_COUNT_CAP, type KeywordPageAfter } from './keyword-statement.ts';
+import { countUnavailableReason, countWords } from './keyword-count-text.ts';
+import { parseFrontmatterWhere, type FrontmatterValue } from './frontmatter-where.ts';
+import { ALL_SOURCES, isValidSourceId } from '../source-id.ts';
+import { isTrustTier, type TrustTier } from '../trust/tier.ts';
+import { hasCJK } from '../cjk.ts';
+import { loadConfigWithEngine } from '../config.ts';
+import { resolveCjkKeywordDeadlineMs } from './cjk-keyword-deadline.ts';
+import { resolveSearchDateBounds } from './date-bounds.ts';
+import { requestSignal, withRequestSignal } from '../request-signal.ts';
 
 export type SearchMatch = 'hybrid' | 'keyword';
 
 export const SEARCH_OFFSET_CAP = 10_000;
-/** The count's deadline: it runs beside the search and never holds the response longer. */
+/**
+ * The count's deadline floor. The count runs beside the search and is given
+ * up at whichever is later: this floor, or the search finishing plus
+ * KEYWORD_COUNT_GRACE_MS (#6632), so a slow search no longer drops a count
+ * that would have landed before the response. The statement itself runs
+ * under the operator bound `search.keyword_statement_timeout_ms`.
+ */
 export const KEYWORD_COUNT_TIMEOUT_MS = 2_000;
+/** How long the response waits for the count after the search is done (when that is past the floor). */
+export const KEYWORD_COUNT_GRACE_MS = 250;
 
-/** Params a keyword `next` carries over unchanged. */
-const CARRIED_PARAMS = ['limit', 'types', 'source_id', 'snippet_chars', 'return_unit', 'return_window', 'token_budget', 'fields'] as const;
+/** Params a keyword `next` carries over unchanged (active values only). */
+const CARRIED_PARAMS = ['limit', 'types', 'source_id', 'source_ids', 'where', 'min_trust', 'snippet_chars', 'return_unit', 'return_window', 'token_budget', 'fields', 'include_meta'] as const;
+type CarriedParam = typeof CARRIED_PARAMS[number];
 
-interface KeywordCursor extends KeywordPageAfter { shown: number }
+/** `names`: the entity names a first page ORed into the query, so later pages still mark rows found only under another name. */
+interface KeywordCursor extends KeywordPageAfter { shown: number; names?: string[] }
 
 export interface SearchPaging { match: SearchMatch; offset: number; cursor: KeywordCursor | null }
 
-/** Binds a cursor to the query and filters it was issued for. */
-function fingerprint(p: Record<string, unknown>): string {
+const INVALID_FILTER = Symbol('invalid_filter');
+type TaggedFrontmatterValue = ['b', boolean] | ['n', number] | ['s', string];
+type CanonicalWhere = Array<[string, TaggedFrontmatterValue[]]>;
+
+interface CanonicalSearchFilters {
+  valid: boolean;
+  hasExtended: boolean;
+  types: string[] | null;
+  sourceId: string | null;
+  sourceIds: string[] | null;
+  where: CanonicalWhere | null;
+  minTrust: TrustTier | null;
+}
+
+const compareCodeUnits = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+function isBlankEmpty(raw: unknown): boolean {
+  return (Array.isArray(raw) && raw.length === 0) || (typeof raw === 'string' && raw.trim() === '');
+}
+
+function isEmptyPlainObject(raw: unknown): boolean {
+  return raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length === 0;
+}
+
+function carriedParamValue(key: CarriedParam, raw: unknown): unknown {
+  if (raw === undefined || raw === null) return undefined;
+  if (key === 'types' && isBlankEmpty(raw)) return undefined;
+  if (key === 'source_ids') {
+    const ids = canonicalSourceIds(raw);
+    return ids !== null && ids !== INVALID_FILTER ? ids : undefined;
+  }
+  if (key === 'where' && isEmptyPlainObject(raw)) return undefined;
+  if (key === 'min_trust' && raw === '') return undefined;
+  return raw;
+}
+
+function canonicalTypes(raw: unknown): string[] | null | typeof INVALID_FILTER {
+  if (raw === undefined || raw === null || isBlankEmpty(raw)) return null;
+  const arr = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : null;
+  if (arr === null || arr.some(t => typeof t !== 'string')) return INVALID_FILTER;
+  const out = [...new Set((arr as string[]).map(t => t.trim()).filter(Boolean))].sort(compareCodeUnits);
+  return out.length > 0 ? out : INVALID_FILTER;
+}
+
+function canonicalSourceId(raw: unknown): string | null | typeof INVALID_FILTER {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'string' && (raw === ALL_SOURCES || isValidSourceId(raw))) return raw;
+  return INVALID_FILTER;
+}
+
+function canonicalSourceIds(raw: unknown): string[] | null | typeof INVALID_FILTER {
+  if (raw === undefined || raw === null || isBlankEmpty(raw)) return null;
+  if (!Array.isArray(raw)) return INVALID_FILTER;
+  const ids = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== 'string') return INVALID_FILTER;
+    const id = entry.trim();
+    if (id === ALL_SOURCES || !isValidSourceId(id)) return INVALID_FILTER;
+    ids.add(id);
+  }
+  return [...ids].sort(compareCodeUnits);
+}
+
+function tagFrontmatterValue(v: FrontmatterValue): TaggedFrontmatterValue {
+  if (typeof v === 'boolean') return ['b', v];
+  if (typeof v === 'number') return ['n', Object.is(v, -0) ? 0 : v];
+  return ['s', v];
+}
+
+function compareTaggedValue(a: TaggedFrontmatterValue, b: TaggedFrontmatterValue): number {
+  if (a[0] !== b[0]) return compareCodeUnits(a[0], b[0]);
+  if (a[0] === 'b') return Number(a[1]) - Number(b[1] as boolean);
+  if (a[0] === 'n') return a[1] - (b[1] as number);
+  return compareCodeUnits(a[1], b[1] as string);
+}
+
+function canonicalWhere(raw: unknown): CanonicalWhere | null | typeof INVALID_FILTER {
+  if (raw === undefined || raw === null) return null;
+  try {
+    const parsed = parseFrontmatterWhere(raw);
+    if (!parsed) return null;
+    return Object.keys(parsed)
+      .sort(compareCodeUnits)
+      .map(key => [key, parsed[key]!.map(tagFrontmatterValue).sort(compareTaggedValue)] as [string, TaggedFrontmatterValue[]]);
+  } catch {
+    return INVALID_FILTER;
+  }
+}
+
+function canonicalMinTrust(raw: unknown): TrustTier | null | typeof INVALID_FILTER {
+  if (raw === undefined || raw === null || raw === '') return null;
+  return isTrustTier(raw) ? raw : INVALID_FILTER;
+}
+
+function canonicalSearchFilters(p: Record<string, unknown>): CanonicalSearchFilters {
+  const types = canonicalTypes(p.types);
+  const sourceId = canonicalSourceId(p.source_id);
+  const sourceIds = canonicalSourceIds(p.source_ids);
+  const where = canonicalWhere(p.where);
+  const minTrust = canonicalMinTrust(p.min_trust);
+  const valid = types !== INVALID_FILTER && sourceId !== INVALID_FILTER && sourceIds !== INVALID_FILTER && where !== INVALID_FILTER && minTrust !== INVALID_FILTER;
+  return {
+    valid,
+    hasExtended: (sourceIds !== null && sourceIds !== INVALID_FILTER) || (where !== null && where !== INVALID_FILTER) || (minTrust !== null && minTrust !== INVALID_FILTER),
+    types: types === INVALID_FILTER ? null : types,
+    sourceId: sourceId === INVALID_FILTER ? null : sourceId,
+    sourceIds: sourceIds === INVALID_FILTER ? null : sourceIds,
+    where: where === INVALID_FILTER ? null : where,
+    minTrust: minTrust === INVALID_FILTER ? null : minTrust,
+  };
+}
+
+function hasRawExtendedFilter(p: Record<string, unknown>): boolean {
+  return carriedParamValue('source_ids', p.source_ids) !== undefined
+    || carriedParamValue('where', p.where) !== undefined
+    || carriedParamValue('min_trust', p.min_trust) !== undefined;
+}
+
+/** Exact legacy v1 fingerprint, including raw empty `types` (`[]` / `""`) carried by older servers. */
+function rawLegacyFingerprint(p: Record<string, unknown>): string {
   return createHash('sha256').update(JSON.stringify([p.query, p.types ?? null, p.source_id ?? null])).digest('base64url').slice(0, 12);
 }
 
-function encodeCursor(after: KeywordPageAfter, shown: number, p: Record<string, unknown>): string {
-  return Buffer.from(JSON.stringify({ v: 1, s: after.score, p: after.page_id, n: shown, f: fingerprint(p) })).toString('base64url');
+/** Zero-filter v1 fingerprint: matches rawLegacyFingerprint unless `types` is blank-empty, which `next` omits. */
+function legacyFingerprint(p: Record<string, unknown>): string {
+  const types = isBlankEmpty(p.types) ? null : (p.types ?? null);
+  return createHash('sha256').update(JSON.stringify([p.query, types, p.source_id ?? null])).digest('base64url').slice(0, 12);
 }
 
-function decodeCursor(raw: string, p: Record<string, unknown>): KeywordCursor | 'mismatch' | null {
-  try {
-    const c = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { v?: unknown; s?: unknown; p?: unknown; n?: unknown; f?: unknown };
-    if (c.v !== 1 || typeof c.s !== 'number' || !Number.isFinite(c.s) || !Number.isInteger(c.p) || !Number.isInteger(c.n) || (c.n as number) < 0) return null;
-    if (c.f !== fingerprint(p)) return 'mismatch';
-    return { score: c.s, page_id: c.p as number, shown: c.n as number };
-  } catch {
-    return null;
+/** v2 canonical fingerprint: binds query, types, source_id, source_ids, where, and min_trust. */
+function extendedFingerprint(query: unknown, canon: CanonicalSearchFilters): string {
+  return createHash('sha256')
+    .update(JSON.stringify([2, query, canon.types, canon.sourceId, canon.sourceIds, canon.where, canon.minTrust]))
+    .digest('base64url')
+    .slice(0, 16);
+}
+
+function encodeCursor(after: KeywordPageAfter, shown: number, p: Record<string, unknown>, names: string[] | null): string {
+  const canon = canonicalSearchFilters(p);
+  if (!canon.valid) {
+    throw opError('invalid_params', 'search: cannot build a keyword paging cursor for invalid filter parameters.',
+      'Fix the invalid filter parameters and retry from page 1.');
   }
+  const extra = names ? { m: names } : {};
+  const payload = canon.hasExtended
+    ? { v: 2, s: after.score, p: after.page_id, n: shown, f: extendedFingerprint(p.query, canon), ...extra }
+    : { v: 1, s: after.score, p: after.page_id, n: shown, f: legacyFingerprint(p), b: 1, ...extra };
+  return Buffer.from(JSON.stringify(payload)).toString('base64url');
+}
+
+type DecodedCursor = KeywordCursor | 'stale' | 'mismatch' | 'invalid';
+
+function decodeCursor(raw: string, p: Record<string, unknown>): DecodedCursor {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return 'invalid';
+    const c = parsed as { v?: unknown; s?: unknown; p?: unknown; n?: unknown; f?: unknown; b?: unknown; m?: unknown };
+    if (typeof c.s !== 'number' || !Number.isFinite(c.s) || typeof c.p !== 'number' || !Number.isInteger(c.p) || typeof c.n !== 'number' || !Number.isInteger(c.n) || c.n < 0) return 'invalid';
+    if (c.v !== 1 && c.v !== 2) return typeof c.v === 'number' && Number.isInteger(c.v) && c.v >= 1 ? 'stale' : 'invalid';
+    if (typeof c.f !== 'string' || c.f.length === 0) return 'stale';
+    const canon = canonicalSearchFilters(p);
+    if (c.v === 1) {
+      if (c.b !== undefined && c.b !== 1) return 'stale';
+      if (c.b === undefined) {
+        if (canon.hasExtended || hasRawExtendedFilter(p)) return 'stale';
+        if (!canon.valid || (c.f !== legacyFingerprint(p) && c.f !== rawLegacyFingerprint(p))) return 'mismatch';
+      } else {
+        if (!canon.valid || canon.hasExtended || c.f !== legacyFingerprint(p)) return 'mismatch';
+      }
+    } else {
+      if (!canon.valid || !canon.hasExtended || c.f !== extendedFingerprint(p.query, canon)) return 'mismatch';
+    }
+    const names = Array.isArray(c.m) && c.m.length > 1 && c.m.length <= 16 && c.m.every(n => typeof n === 'string') ? c.m as string[] : undefined;
+    return { score: c.s, page_id: c.p, shown: c.n, ...(names ? { names } : {}) };
+  } catch {
+    return 'invalid';
+  }
+}
+
+/** Keys and patterns `redactForTransport(..., 'http')` strips or rewrites (src/core/agent-output.ts). */
+const HTTP_DROP_KEYS = new Set(['pid', 'lock_owner', 'path', 'data_dir', 'database_path', 'asset']);
+const HTTP_REDACT_PATTERNS = [
+  /(?:^|(?<=[\s'"`(=]))(?:\/(?:home|Users|root|tmp|var|private|opt|srv|mnt|etc)\/[^\s'"`)]*|[A-Za-z]:\\[^\s'"`)]*|~\/[^\s'"`)]*)/,
+  /(?<![A-Za-z0-9])(PID|pid)\s*[:=]?\s*\d+/,
+  /\b[A-Z][A-Z0-9]*_(?:API_KEY|TOKEN|SECRET)\b/,
+];
+
+function wouldMutateUnderHttpRedaction(value: unknown): boolean {
+  if (typeof value === 'string') return HTTP_REDACT_PATTERNS.some(re => re.test(value));
+  if (Array.isArray(value)) return value.some(wouldMutateUnderHttpRedaction);
+  if (value && typeof value === 'object') {
+    return Object.entries(value as Record<string, unknown>).some(([k, v]) => HTTP_DROP_KEYS.has(k) || wouldMutateUnderHttpRedaction(v));
+  }
+  return false;
+}
+
+/** True only for a local `--as <member>` preview whose CLI flag `pinRouting` cannot preserve (src/cli/as-preview.ts). */
+function isLocalMemberPreview(ctx: OperationContext): boolean {
+  return ctx.remote === false && ctx.applyRemoteReadPolicy === true && Boolean(ctx.accessIdentity?.length);
+}
+
+function buildRestartSearchFix(ctx: OperationContext, p: Record<string, unknown>): Action | undefined {
+  if (isLocalMemberPreview(ctx)) return undefined;
+  if (typeof p.query !== 'string' || p.query === '') return undefined;
+  const canon = canonicalSearchFilters(p);
+  if (!canon.valid) return undefined;
+  const mcpArgs: Record<string, unknown> = { query: p.query, match: 'keyword' };
+  const argv: string[] = ['gbrain', 'search', '--match', 'keyword'];
+  if (canon.types !== null) {
+    mcpArgs.types = Array.isArray(p.types) ? p.types : canon.types;
+    const rawTypes = mcpArgs.types as string[];
+    const cliTypes = rawTypes.some(t => t.includes(',') || t.trimStart().startsWith('[')) ? JSON.stringify(rawTypes) : rawTypes.join(',');
+    argv.push('--types', cliTypes);
+  }
+  const localFederated = ctx.remote === false && canon.sourceId === null && canon.sourceIds === null
+    ? canonicalSourceIds(ctx.localFederatedSourceIds)
+    : null;
+  const localFederatedIds = localFederated !== null && localFederated !== INVALID_FILTER && localFederated.length > 1
+    ? localFederated
+    : null;
+  if (canon.sourceId !== null) {
+    mcpArgs.source_id = canon.sourceId;
+    argv.push('--source-id', canon.sourceId);
+  } else if (canon.sourceIds !== null || localFederatedIds !== null || ctx.remote !== false) {
+    argv.push('--source-id', ALL_SOURCES);
+  }
+  if (canon.sourceIds !== null) {
+    mcpArgs.source_ids = canon.sourceIds;
+    argv.push('--source-ids', canon.sourceIds.join(','));
+  } else if (localFederatedIds !== null) {
+    argv.push('--source-ids', localFederatedIds.join(','));
+  }
+  if (canon.where !== null) {
+    mcpArgs.where = p.where;
+    argv.push('--where', JSON.stringify(p.where));
+  }
+  if (canon.minTrust !== null) {
+    mcpArgs.min_trust = canon.minTrust;
+    argv.push('--min-trust', canon.minTrust);
+  }
+  for (const key of ['limit', 'snippet_chars', 'return_window', 'token_budget'] as const) {
+    const v = p[key];
+    const min = key === 'limit' ? 1 : 0;
+    if (typeof v === 'number' && Number.isFinite(v) && v >= min) {
+      mcpArgs[key] = v;
+      argv.push(`--${key.replace(/_/g, '-')}`, String(v));
+    }
+  }
+  for (const key of ['return_unit', 'fields'] as const) {
+    const v = p[key];
+    if (typeof v === 'string' && v !== '' && !v.startsWith('--')) {
+      mcpArgs[key] = v;
+      argv.push(`--${key.replace(/_/g, '-')}`, v);
+    }
+  }
+  if (typeof p.include_meta === 'boolean') {
+    mcpArgs.include_meta = p.include_meta;
+    argv.push(p.include_meta ? '--include-meta' : '--no-include-meta');
+  }
+  argv.push('--', p.query);
+  if (ctx.remote !== false && (wouldMutateUnderHttpRedaction(mcpArgs) || wouldMutateUnderHttpRedaction(argv) || wouldMutateUnderHttpRedaction(argv.join(' ')))) {
+    return undefined;
+  }
+  return {
+    mcp: { tool: 'search', arguments: mcpArgs },
+    argv,
+    consent: [],
+    actor: 'agent',
+    requires_exclusive: false,
+    why: 'Restarts the keyword listing from page 1 with the current query and filters.',
+  };
+}
+
+function cursorError(ctx: OperationContext, p: Record<string, unknown>, reason: 'stale' | 'mismatch' | 'invalid'): never {
+  const memberPreview = isLocalMemberPreview(ctx);
+  const fix = buildRestartSearchFix(ctx, p);
+  const opts = fix ? { fix } : undefined;
+  const memberClause = memberPreview ? ' with the same --as member and filters' : '';
+  if (reason === 'stale') {
+    throw opError('invalid_params',
+      'search: cursor uses an older or unsupported format that does not bind the current filters.',
+      `Restart once from your original filtered page-1 search call${memberClause} (match: "keyword", without cursor or offset), then follow the new next object instead of reusing an older next that dropped filters.`,
+      opts);
+  }
+  if (reason === 'mismatch') {
+    throw opError('invalid_params',
+      'search: this cursor belongs to a different query or filter set.',
+      `Pass the previous response's next object unchanged${memberPreview ? ' with the same --as member' : ''} to keep paging, or restart from your original filtered page-1 search call${memberClause} (match: "keyword", without cursor or offset) to search with the new filters.`,
+      opts);
+  }
+  throw opError('invalid_params',
+    'search: cursor is not one this tool returned.',
+    `Restart from your original filtered page-1 search call${memberClause} (match: "keyword", without cursor or offset), then pass each response's next object unchanged.`,
+    opts);
 }
 
 /** Validates `match`, `cursor`, `offset` and a remote `mode` before any search runs. */
@@ -88,11 +385,8 @@ export function parseSearchPaging(ctx: OperationContext, p: Record<string, unkno
         why: 'Continues the keyword listing from the cursor.' } });
   }
   if (offset > 0) throw invalidParam(ctx, 'search', 'offset', 'search: pass cursor or offset, not both.', { example: 0 });
-  const cursor = typeof p.cursor === 'string' ? decodeCursor(p.cursor, p) : null;
-  if (cursor === null) throw invalidParam(ctx, 'search', 'cursor', 'search: cursor is not one this tool returned.', { example: 'the next object from the previous response' });
-  if (cursor === 'mismatch') {
-    throw invalidParam(ctx, 'search', 'cursor', 'search: this cursor belongs to a different query, types or source_id.', { example: 'the next object from the previous response' });
-  }
+  const cursor = typeof p.cursor === 'string' ? decodeCursor(p.cursor, p) : 'invalid';
+  if (cursor === 'stale' || cursor === 'mismatch' || cursor === 'invalid') cursorError(ctx, p, cursor);
   return { match, offset, cursor };
 }
 
@@ -101,17 +395,45 @@ export type KeywordCount = { total: number; capped: boolean } | { unavailable: '
 const isTimeout = (e: unknown) => /statement timeout|canceling statement/i.test(e instanceof Error ? e.message : String(e))
   || (e as { code?: unknown } | null)?.code === '57014';
 
-/** The strict keyword count under a deadline; a late or failed count is unavailable, never a number. */
-export async function countKeywordMatches(engine: BrainEngine, query: string, opts: SearchOpts, timeoutMs = KEYWORD_COUNT_TIMEOUT_MS): Promise<KeywordCount> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<KeywordCount>(resolve => { timer = setTimeout(() => resolve({ unavailable: 'timeout' }), timeoutMs); });
-  const count = engine.countKeywordPages(query, { ...opts, timeoutMs })
+/** A non-timeout count failure is a bug, not load: its SQLSTATE is logged once per process. */
+let countErrorLogged = false;
+
+/**
+ * The strict keyword count under a deadline; a late or failed count is
+ * unavailable, never a number. The deadline is `floorMs`, or `searchDone`
+ * settling plus KEYWORD_COUNT_GRACE_MS when that is later.
+ */
+export async function countKeywordMatches(engine: BrainEngine, query: string, opts: SearchOpts & { timeoutMs?: number }, floorMs = KEYWORD_COUNT_TIMEOUT_MS, searchDone?: Promise<unknown>): Promise<KeywordCount> {
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  let settled = false;
+  const sleep = (ms: number) => new Promise<void>(resolve => {
+    if (settled) return;
+    timers.push(setTimeout(resolve, ms));
+  });
+  const cancel = new AbortController();
+  const parentSignal = requestSignal();
+  const countSignal = parentSignal ? AbortSignal.any([parentSignal, cancel.signal]) : cancel.signal;
+  const searchGrace = searchDone ? searchDone.then(() => {}, () => {}).then(() => sleep(KEYWORD_COUNT_GRACE_MS)) : undefined;
+  const deadline = Promise.all([sleep(floorMs), searchGrace]).then((): KeywordCount => {
+    if (!settled) cancel.abort(new Error('keyword count deadline'));
+    return { unavailable: 'timeout' };
+  });
+  const count = withRequestSignal(countSignal, () => engine.countKeywordPages(query, opts))
     .then((n): KeywordCount => ({ total: Math.min(n, KEYWORD_COUNT_CAP), capped: n > KEYWORD_COUNT_CAP }))
-    .catch((e): KeywordCount => ({ unavailable: isTimeout(e) ? 'timeout' : 'error' }));
+    .catch((e): KeywordCount => {
+      if (countSignal.aborted || isTimeout(e)) return { unavailable: 'timeout' };
+      if (!countErrorLogged) {
+        countErrorLogged = true;
+        const code = (e as { code?: unknown } | null)?.code;
+        console.warn(`[search] Keyword match count failed (SQLSTATE ${typeof code === 'string' ? code : 'unknown'}); search reports keyword_count_unavailable instead of a total. This is a bug: report it with the SQLSTATE.`);
+      }
+      return { unavailable: 'error' };
+    });
   try {
     return await Promise.race([count, deadline]);
   } finally {
-    clearTimeout(timer);
+    settled = true;
+    for (const t of timers) clearTimeout(t);
   }
 }
 
@@ -119,13 +441,38 @@ export async function countKeywordMatches(engine: BrainEngine, query: string, op
  * The hybrid path's count, started before the search so both run at once.
  * Types expand the way hybridSearch expands them; a filter that expands to
  * nothing matches nothing.
+ *
+ * #10613: a CJK count is the same unindexed LIKE scan as the bounded CJK
+ * keyword arm, so beside the search it made the arm miss its deadline. It
+ * starts once the search settles instead, under the same deadline, and its
+ * statement is bounded by the wait left, so it never outlives the response.
  */
-export function startKeywordCount(engine: BrainEngine, query: string, types: string[] | undefined, opts: SearchOpts): Promise<KeywordCount> {
+export function startKeywordCount(engine: BrainEngine, query: string, types: string[] | undefined, opts: SearchOpts, searchDone?: Promise<unknown>): Promise<KeywordCount> {
+  const started = performance.now();
   return (async (): Promise<KeywordCount> => {
     const expanded = types ? (await expandEngineTypeFilters(engine, { types, ...opts })).types : undefined;
     if (expanded?.length === 0) return { total: 0, capped: false };
-    return countKeywordMatches(engine, query, { ...opts, ...(expanded ? { types: expanded } : {}) });
+    const countOpts = { ...opts, ...(expanded ? { types: expanded } : {}) };
+    if (!searchDone || !hasCJK(query)) return countKeywordMatches(engine, query, countOpts, KEYWORD_COUNT_TIMEOUT_MS, searchDone);
+    await searchDone.then(() => {}, () => {});
+    const waitMs = Math.max(KEYWORD_COUNT_TIMEOUT_MS - (performance.now() - started), KEYWORD_COUNT_GRACE_MS);
+    return countKeywordMatches(engine, query, { ...countOpts, timeoutMs: waitMs }, waitMs);
   })().catch((): KeywordCount => ({ unavailable: 'error' }));
+}
+
+/** #9412: the `query` op's filters the count shares with its hybrid search (language, symbol kind, dates, frontmatter). */
+export function queryKeywordCountFilters(p: Record<string, unknown>, where: SearchOpts['where']): SearchOpts {
+  return {
+    ...(where ? { where } : {}),
+    language: (p.lang as string) || undefined,
+    symbolKind: (p.symbol_kind as string) || undefined,
+    ...resolveSearchDateBounds({ since: typeof p.since === 'string' ? p.since : undefined, until: typeof p.until === 'string' ? p.until : undefined }),
+  };
+}
+
+/** The `query` filters the count applied that search's keyword listing cannot take, so that listing holds more pages than the count. */
+export function queryUnlistedCountFilters(p: Record<string, unknown>): string[] {
+  return (['since', 'until', 'lang', 'symbol_kind'] as const).filter(k => typeof p[k] === 'string' && p[k] !== '');
 }
 
 /** Adds count fields (and the unavailable stage) to a built retrieval meta. */
@@ -134,30 +481,36 @@ export function withCountMeta(meta: Record<string, unknown>, extra: { meta: Reco
   return { ...meta, ...extra.meta, degraded: [...((meta.degraded as unknown[] | undefined) ?? []), extra.degraded] };
 }
 
-/** Response meta for the hybrid path: `keyword_total` / `keyword_truncated`, or the unavailable stage. */
-export function keywordCountMeta(count: KeywordCount, shownThrough: number): { meta: Record<string, unknown>; degraded?: DegradedStageEntry } {
+/** Response meta for the hybrid path: `keyword_total` / `keyword_truncated`, or the unavailable stage. `entityResolved`: the query names an entity or fanned out to another name. */
+export function keywordCountMeta(count: KeywordCount, shownThrough: number, entityResolved = false, unlisted: string[] = []): { meta: Record<string, unknown>; degraded?: DegradedStageEntry } {
   if ('unavailable' in count) {
     return { meta: { keyword_total: null }, degraded: { stage: 'keyword_count_unavailable', ...(count.unavailable === 'timeout' ? { reason: 'timeout' as const } : {}) } };
   }
-  return { meta: { keyword_total: count.total, keyword_truncated: count.capped || count.total > shownThrough, ...(count.capped ? { keyword_total_capped: true } : {}) } };
+  return { meta: { keyword_total: count.total, keyword_truncated: count.capped || count.total > shownThrough, ...(count.capped ? { keyword_total_capped: true } : {}), ...(entityResolved ? { query_entity_resolved: true } : {}), ...(unlisted.length ? { keyword_unlisted_filters: unlisted } : {}) } };
 }
 
 export interface KeywordPage {
   rows: SearchResult[];
   meta: Record<string, unknown>;
   degraded?: DegradedStageEntry;
+  /** #9936: the CJK rows read hit its statement timeout, so the page holds no rows (keyword_candidates_incomplete). */
+  bound?: DegradedStageEntry;
 }
 
 /**
  * One `match: "keyword"` page: limit + 1 rows probe `truncated` (so `next`
  * never depends on the count), the count runs beside them.
  */
-export async function readKeywordPage(engine: BrainEngine, p: Record<string, unknown>, opts: SearchOpts, paging: SearchPaging, limit: number): Promise<KeywordPage> {
+export async function readKeywordPage(engine: BrainEngine, p: Record<string, unknown>, opts: SearchOpts, paging: SearchPaging, limit: number, names: string[] | null = null): Promise<KeywordPage> {
   const queryText = String(p.query);
-  const [probe, count] = await Promise.all([
-    engine.searchKeywordPages(queryText, opts, { limit: limit + 1, ...(paging.cursor ? { after: paging.cursor } : { offset: paging.offset }) }),
-    countKeywordMatches(engine, queryText, opts),
-  ]);
+  let bound: DegradedStageEntry | undefined;
+  const rowsRead = engine.searchKeywordPages(queryText, opts, { limit: limit + 1, ...(paging.cursor ? { after: paging.cursor } : { offset: paging.offset }) })
+    .catch((e: unknown): SearchResult[] => {
+      if (!hasCJK(queryText) || !isTimeout(e)) throw e;
+      bound = { stage: 'keyword_candidates_incomplete', reason: 'timeout' };
+      return [];
+    });
+  const [probe, count] = await Promise.all([rowsRead, countKeywordMatches(engine, queryText, opts, KEYWORD_COUNT_TIMEOUT_MS, rowsRead)]);
   const rows = probe.slice(0, limit);
   const start = paging.cursor ? paging.cursor.shown : paging.offset;
   const truncated = probe.length > limit;
@@ -165,8 +518,11 @@ export async function readKeywordPage(engine: BrainEngine, p: Record<string, unk
   let next: Record<string, unknown> | undefined;
   if (truncated && last) {
     next = { query: queryText, match: 'keyword' };
-    for (const key of CARRIED_PARAMS) if (p[key] !== undefined) next[key] = p[key];
-    next.cursor = encodeCursor({ score: last.score, page_id: last.page_id }, start + rows.length, p);
+    for (const key of CARRIED_PARAMS) {
+      const value = carriedParamValue(key, p[key]);
+      if (value !== undefined) next[key] = value;
+    }
+    next.cursor = encodeCursor({ score: last.score, page_id: last.page_id }, start + rows.length, p, names);
   }
   const counted = 'unavailable' in count ? null : count;
   const degraded = counted ? undefined : keywordCountMeta(count, 0).degraded;
@@ -182,7 +538,20 @@ export async function readKeywordPage(engine: BrainEngine, p: Record<string, unk
       ...(next ? { next } : {}),
     },
     ...(degraded ? { degraded } : {}),
+    ...(bound ? { bound } : {}),
   };
+}
+
+/**
+ * Keyword-only search's read bounds. Either cut (the Postgres rank bound, or
+ * #9936's CJK read running under the hybrid arm's deadline, #5989) reports
+ * keyword_candidates_incomplete through onBound instead of an error.
+ */
+export async function keywordOnlyBounds(engine: BrainEngine, query: string, onBound: (bound: DegradedStageEntry) => void, load: <T>(work: () => Promise<T>) => Promise<T> = work => work()): Promise<Pick<SearchOpts, 'cjkKeyword' | 'onKeywordIncomplete'>> {
+  const onKeywordIncomplete: SearchOpts['onKeywordIncomplete'] = reason => onBound({ stage: 'keyword_candidates_incomplete', reason });
+  if (!hasCJK(query)) return { onKeywordIncomplete };
+  const deadlineMs = resolveCjkKeywordDeadlineMs(await load(() => loadConfigWithEngine(engine).catch(() => null)));
+  return { onKeywordIncomplete, cjkKeyword: { deadlineMs, onMeta: m => { if (m.incomplete) onBound({ stage: 'keyword_candidates_incomplete', reason: m.reason }); } } };
 }
 
 /**
@@ -195,18 +564,15 @@ export function keepEnumeratedRows<T extends SearchResult>(enumerated: SearchRes
   return enumerated.map(r => byPage.get(r.page_id) ?? { ...r, chunk_text: '', evidence_omitted: true });
 }
 
-const countWords = (n: number, capped: boolean | undefined) => `${capped ? `${n}+` : n} page${n === 1 && !capped ? '' : 's'}`;
-
 /**
  * The model-visible line after the rows (null when the call carries no
  * count): which set the rows are, which set the count covers, and the next
  * call. Reads only `_meta.retrieval` keys this module writes.
  */
-export function searchCountLine(rows: unknown, retrieval: unknown): string | null {
+export function searchCountLine(rows: unknown, retrieval: unknown, tool = 'search'): string | null {
   if (retrieval === null || typeof retrieval !== 'object') return null;
   const r = retrieval as Record<string, unknown>;
-  const stage = Array.isArray(r.degraded) ? r.degraded.find(d => (d as { stage?: unknown })?.stage === 'keyword_count_unavailable') : undefined;
-  const reason = (stage as { reason?: unknown } | undefined)?.reason === 'timeout' ? 'timed out' : 'failed';
+  const reason = countUnavailableReason(r) === 'timeout' ? 'timed out' : 'failed';
   if (r.match === 'keyword') {
     const names = Array.isArray(r.match_names) && r.match_names.length > 1
       ? ` for any of this entity's names (${(r.match_names as string[]).map(n => `"${n}"`).join(', ')})` : '';
@@ -223,5 +589,7 @@ export function searchCountLine(rows: unknown, retrieval: unknown): string | nul
   const count = typeof r.keyword_total === 'number'
     ? `Keyword matches: ${countWords(r.keyword_total, r.keyword_total_capped === true)} (pages matching the query's keywords, not a count of these rows)`
     : `Keyword match count unavailable (${reason}; not a count of zero)`;
-  return `[gbrain search] Rows are a ranked top-K, not proof of coverage. ${count}. List every keyword match with match: "keyword".`;
+  const unlisted = Array.isArray(r.keyword_unlisted_filters) && r.keyword_unlisted_filters.length
+    ? ` That listing ignores ${(r.keyword_unlisted_filters as string[]).join(', ')}, so it also holds pages this count left out.` : '';
+  return `[gbrain search] Rows are a ranked top-K, not proof of coverage. ${count}. List every keyword match with ${tool === 'search' ? '' : 'the search tool and '}match: "keyword".${unlisted}`;
 }

@@ -21,6 +21,15 @@ import { canonicalLookup } from '../../src/core/model-pricing.ts';
 
 let engine: PGLiteEngine;
 
+async function expectConceptHalt(reason: string) {
+  const rows = await engine.executeRaw<{ halt_count: number; halt_reasons: Record<string, number> }>(
+    "SELECT halt_count, halt_reasons FROM extract_rollup_7d WHERE kind = 'concepts'",
+  );
+  expect(rows).toHaveLength(1);
+  expect(Number(rows[0].halt_count)).toBe(1);
+  expect(rows[0].halt_reasons).toEqual({ [reason]: 1 });
+}
+
 beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
@@ -314,7 +323,27 @@ describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
     };
     const result = await runPhaseSynthesizeConcepts(engine, { _atoms: atoms, _chat: chat as typeof import('../../src/core/ai/gateway.ts').chat });
     expect(chatCalled).toBe(false);
-    expect((await engine.getPage('concepts/theme'))?.frontmatter.synthesis_mode).toBe('deterministic_tier');
+    const page = await engine.getPage('concepts/theme');
+    expect(page?.frontmatter.synthesis_mode).toBe('deterministic_tier');
+    expect(page?.frontmatter.created).toBe(page?.frontmatter.synthesized_at);
+    // Republish preserves explicit created timestamp (and falls back to page created_at when frontmatter.created is absent).
+    const originalCreated = '2026-01-02T03:04:05.000Z';
+    await engine.executeRaw(
+      "UPDATE pages SET frontmatter = jsonb_set(frontmatter, '{created}', to_jsonb($1::text)) WHERE slug = 'concepts/theme'",
+      [originalCreated],
+    );
+    await runPhaseSynthesizeConcepts(engine, {
+      _atoms: [...atoms, { slug: 'a3', title: 'A3', body: 'b3', concept_refs: ['theme'] }],
+      _chat: chat as typeof import('../../src/core/ai/gateway.ts').chat,
+    });
+    expect((await engine.getPage('concepts/theme'))?.frontmatter.created).toBe(originalCreated);
+    await engine.executeRaw("UPDATE pages SET frontmatter = frontmatter - 'created' WHERE slug = 'concepts/theme'");
+    const rowBefore = await engine.getPage('concepts/theme');
+    await runPhaseSynthesizeConcepts(engine, {
+      _atoms: [...atoms, { slug: 'a3', title: 'A3', body: 'b3', concept_refs: ['theme'] }, { slug: 'a4', title: 'A4', body: 'b4', concept_refs: ['theme'] }],
+      _chat: chat as typeof import('../../src/core/ai/gateway.ts').chat,
+    });
+    expect((await engine.getPage('concepts/theme'))?.frontmatter.created).toBe(rowBefore!.created_at.toISOString());
     expect(result.details?.synthesis_mode_counts).toEqual({
       llm: 0,
       deterministic_tier: 1,
@@ -411,6 +440,7 @@ describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
       _chat: (async () => { throw new Error('temporary provider failure'); }) as typeof import('../../src/core/ai/gateway.ts').chat,
     });
     expect((await engine.getPage('concepts/error-theme'))?.frontmatter.synthesis_mode).toBe('error_fallback');
+    await expectConceptHalt('item_error');
   });
 
   test('an empty model response is a truthful warning and error fallback', async () => {
@@ -638,6 +668,7 @@ describe('runPhaseSynthesizeConcepts — global-error halt (#3044)', () => {
     expect(failures).toHaveLength(1);
     expect(failures[0].error).toContain('whole-run condition');
     expect(await conceptCount()).toBe(0); // pre-fix: 2 error_fallback stubs
+    await expectConceptHalt('provider_auth');
   });
 
   test('below-streak 429 skips the stub write for that group and continues', async () => {
@@ -675,6 +706,7 @@ describe('runPhaseSynthesizeConcepts — global-error halt (#3044)', () => {
     const failures = result.details?.failures as Array<{ error: string }>;
     expect(failures[2].error).toContain('3 consecutive rate_limit errors');
     expect(await conceptCount()).toBe(0);
+    await expectConceptHalt('provider_rate_limit');
   });
 });
 
@@ -843,7 +875,9 @@ describe('#4589: synthesize_concepts persists concept<->atom provenance edges', 
 
   test('a failed edge write is reported as warn, not swallowed; the concept page still lands', async () => {
     await seedMembers();
-    const orig = engine.addLinksBatch.bind(engine);
+    // Shadow the prototype method and delete the shadow afterwards: restoring a copy bound to the root engine would
+    // leave it pinned there, and the edges are now written inside a transaction (GBRA-161 PR 5), where a call through
+    // the root engine waits on the transaction's own connection.
     engine.addLinksBatch = async () => { throw new Error('links table unavailable'); };
     try {
       const result = await runPhaseSynthesizeConcepts(engine, { _atoms: memberAtoms });
@@ -853,7 +887,7 @@ describe('#4589: synthesize_concepts persists concept<->atom provenance edges', 
       expect(warnings.some((w) => w.concept === CONCEPT && /links table unavailable/.test(w.warning))).toBe(true);
       expect(await engine.getPage(CONCEPT_SLUG, { sourceId: 'default' })).not.toBeNull();
     } finally {
-      engine.addLinksBatch = orig;
+      delete (engine as { addLinksBatch?: unknown }).addLinksBatch;
     }
   });
 });

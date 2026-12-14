@@ -1,14 +1,13 @@
 # Testing (gbrain repo)
 
-This is the contributor reference for how gbrain is tested: which lanes exist,
-what each one proves, how CI runs them, and the guards that keep those claims
-honest. It describes current behavior and invariants only. Release history
-lives in `CHANGELOG.md`; per-file detail lives in the test files and in
+How gbrain is tested: which lanes exist, what each proves, how CI runs them and
+the guards that keep those claims honest. Current behavior and invariants only:
+history lives in `CHANGELOG.md`, per-file detail in the tests and
 `docs/architecture/KEY_FILES.md`.
 
 ## Quick start
 
-Prerequisites: Bun 1.4.0 or newer (CI pins 1.4.3), Git, and bash. E2E needs
+Prerequisites: Bun 1.4.4 or newer (CI pins 1.4.4), Git, and bash. E2E needs
 Docker for a `pgvector/pgvector:pg16` container and Python 3 on `PATH` (the E2E
 runner validates Bun's JUnit reports with the standard-library XML parser).
 
@@ -16,12 +15,11 @@ runner validates Bun's JUnit reports with the standard-library XML parser).
 bun install --frozen-lockfile && bun run test && bun run verify
 ```
 
-`bun run test` is the parallel unit loop plus the serial pass (a few minutes on
-a laptop); `bun run verify` is CI's guard battery (about a minute). For E2E,
-follow [E2E test DB lifecycle](#e2e-test-db-lifecycle-always-follow-this) and
+`bun run test` is the parallel unit loop plus the serial pass; `bun run verify`
+is CI's guard battery (about a minute). For E2E, follow [E2E test DB lifecycle](#e2e-test-db-lifecycle-always-follow-this) and
 run `DATABASE_URL=postgresql://postgres:postgres@localhost:5434/gbrain_test bun run test:e2e`.
 `bun run ci:local` runs the whole CI gate in Docker; `bun run ci:ubicloud` runs
-it on ephemeral VMs in about five minutes.
+it on ephemeral VMs.
 
 A failing `bun run test` writes every failure block to
 `.context/test-failures.log`, one line per shard to `.context/test-summary.txt`
@@ -34,7 +32,7 @@ and prints it. In CI, each red job's step summary lists the failing tests with a
 
 | File suffix or location | Lane | Command | Runs in PR CI |
 |---|---|---|---|
-| `*.test.ts` | unit (parallel shards) | `bun run test` | yes, 8 weighted shards |
+| `*.test.ts` | unit (parallel shards) | `bun run test` | yes, 10 weighted shards |
 | `*.serial.test.ts` | serial (one process per file; listed in `scripts/serial-files.tsv`) | `bun run test:serial` | yes, 4 pooled workers |
 | `*.slow.test.ts` | slow (cold paths, long workloads) | `bun run test:slow` | named jobs and unit shards |
 | `test/e2e/*.test.ts` | E2E (real Postgres) | `bun run test:e2e` | yes, Selected E2E plus named jobs |
@@ -44,34 +42,127 @@ and prints it. In CI, each red job's step summary lists the failing tests with a
 
 ## CI runner capacity
 
-This fork uses GitHub-hosted Ubuntu 24.04 runners for Linux validation because
-it has no Ubicloud runners. Linux x64 jobs use `ubuntu-24.04`; native ARM64
-glibc and musl cells use `ubuntu-24.04-arm`. Both standard public-repository
-runners provide 4 vCPUs and 16 GB RAM. macOS, Windows, release publishing and
-the upstream-owned OSV reusable workflow retain their existing routing.
+High-concurrency validation suites use ephemeral Ubicloud runners pinned to
+Ubuntu 24.04, while low-concurrency workflows and planning/helper jobs run on
+GitHub-hosted `ubuntu-latest`. The Ubicloud Managed Runners GitHub App must
+have access to this repository and active billing in its connected project;
+runner labels alone do not grant access. No Ubicloud API token is passed to
+workflow jobs.
 
-All jobs, matrices, services, assertions and timeouts remain in place. This
-routing change is not evidence of equivalent performance: upstream used
-8-vCPU runners for verify and pooled lanes, 16 for Tier 1 and several heavy
-jobs, and 30 for the heavy shell suite. In particular, upstream observed
-Tier 1 CLI initialization exceeding its deadlines on 4 vCPUs. Failures on the
-fork must be investigated against the actual job evidence; smaller runners
-do not justify skipped tests or raised thresholds.
+| Workload | Runner | Capacity |
+| --- | --- | --- |
+| PgBouncer/RLS deployment matrix, unit shards, slow and eval jobs, BrainBench, admin browser, shared-skills compatibility, read latency, native Linux cells, OpenClaw startup, JSONB parity, PR serial pool, E2E backend matrix, Tier 2 and coverage reports | `ubicloud-standard-4-ubuntu-2404` | 4 vCPU, 16 GB RAM |
+| Nightly coverage serial pool, `verify`, E2E graduation shards, PGLite crash robot and scale tier | `ubicloud-standard-8-ubuntu-2404` | 8 vCPU, 32 GB RAM |
+| E2E Tier 1 (its CLI `init` spawns exceed their timeouts on 4 vCPUs), production soak cells (the 601k-page Postgres search speed gate needs 16 vCPUs to stay under 3 s p95), label-gated and nightly heavy-tests jobs | `ubicloud-standard-16-ubuntu-2404` | 16 vCPU, 64 GB RAM |
+| Label-gated heavy test suite | `ubicloud-standard-30-ubuntu-2404` | 30 vCPU, 120 GB RAM |
+| Native ARM64 glibc and musl tests | `ubicloud-standard-4-arm-ubuntu-2404` | 4 vCPU |
+| Selected E2E (one Bun process each), persistence soak, reconciliation crashes, planning, status aggregation, dependency audit, gitleaks and security regressions | `ubicloud-standard-2-ubuntu-2404` | 2 vCPU, 8 GB RAM |
+| Low-concurrency workflows (Semgrep, actionlint, TLA+, Rust engine Linux jobs, upgrade matrix, convergence nightly, watchers, harness check, skill-resolver benches, full-ci dispatch and planning/scope helpers) | `ubuntu-latest` | GitHub-hosted |
 
-`test/scripts/ci-runner-routing.test.ts` pins the fork's routing and preserves
-native platform coverage. `.github/actionlint.yaml` needs no custom labels.
-The optional `ci:ubicloud` CLI remains available only for separately configured
-and authorized Ubicloud environments; Actions does not invoke it.
+macOS and Windows matrices stay on GitHub-hosted runners. Release building and
+publishing also stay unchanged. The pinned upstream OSV reusable workflow does
+not expose a runner override, so its runner remains upstream-owned.
+
+Sizes come from measured CPU use, not guesses. Each Ubicloud project shares one
+vCPU quota between pull-request CI and agent `ci:ubicloud` VMs, so an oversized
+runner makes every other job wait, and an undersized one lengthens the PR
+critical path. A unit shard is one Bun process that averages 1.1-1.5 busy
+cores, so two shards share each 4-vCPU runner; on 2 vCPUs one shard's mean
+rose from 542s to 608s and made Test the critical path. On matched
+VMs a unit shard takes the same time on 4, 8 and 16 vCPUs; the serial pool and
+`verify` take the same time on 8 and 16 vCPUs (serial shard 2: 222s and 224s;
+277s on 4); the 2,500-write PGLite soak averages 1.3-1.8 busy cores and takes
+523s on 4 vCPUs and 500s on 16. Persistence-validation's soak, reconciliation
+and PgBouncer/RLS lanes moved down one size after three paired runs (GST-3002):
+the soak's peak memory stayed under 25% of 8 GB and its slowest arm (postgres)
+went from a 5.2 to a 10.0 minute median, still shorter than the run's longest
+job, the PGLite crash robot at about 13 minutes (Managed-sync convergence took
+about 17 until it split into three cells). Selected E2E workers run one file at a time and
+fit on 2 vCPUs. Re-measure (`ubi-runner.sh run -s standard-N`) before resizing a
+runner: more CPU does not shorten a single-process job; critical path
+comes first, vCPU-minutes second.
+`test/scripts/ci-runner-routing.test.ts` pins capacity and platform routing;
+`.github/actionlint.yaml` declares the exact custom runner labels.
+
+### Rust master preservation
+
+`rust-master-preserved-base.yml` runs `Rust master preserved (base)` on
+`pull_request_target` to master. Its YAML and checker come from master. The job
+fetches candidate objects as data and never checks out or executes candidate code.
+It uses only read-only contents permission and no secrets or package installation.
+
+`rust-master-preserved.yml` keeps `Rust master preserved (advisory)` on
+`pull_request`. Candidate YAML controls this extra signal, so it is not the
+required-check candidate. The base-branch check takes effect only after this PR is
+merged; until then the in-PR job is the only signal.
+
+Both workflows select matching Rust branches or the checker's explicit Rust paths and engine-wiring set.
+For addon code, selection covers files matching `src/commands/rust-*` or directly importing
+`src/core/rust-engine/addon-loader.ts`. The checker computes direct literal importers from committed
+candidate, merge-base and current-master blobs, including type imports, dynamic imports, re-exports, `require` and `require.resolve` calls; it never executes them.
+Scanning master also selects deleted or renamed importers and removed imports. Each side's committed
+`tsconfig.json` supplies `compilerOptions.paths` and `baseUrl`, including `@/*` to `src/*`.
+Exact and single-wildcard aliases resolve before loader matching. Only absent, `.` or `./` baseUrl is supported; other values and unsupported paths shapes fail closed with named errors. Non-object config or compilerOptions also fails closed. `tsconfig.json` is read as JSONC (comments and trailing commas allowed); invalid JSONC/config fails closed.
+Named limit: tsconfig `extends` is not resolved. Nonliteral imports and transitive-only importers are outside this bounded rule.
+Quoted and backtick literal paths count. Literal loader spellings normalize `.ts`, `.js`, no extension and `/index` forms before matching.
+Named limit: the `$&` and `$1` alias fixtures run end to end, but path normalization drops the affected segment, so they cannot tell split/join expansion from `String.replace` token expansion.
+Named limit: a single- or double-quoted path that contains a backtick is cut at the backtick, so an alias importer of that form can skip selection. Backtick path support added this gap.
+Named limit: a template path with an interpolated segment before `/../` can normalize to the loader and select an unrelated PR (fails safe).
+An import path that holds a backslash escape or a line continuation selects inspection, because this text match does not decode escapes.
+Named limit: comments between `import`/`from` and the quoted path can bypass this text-based selector.
+Named limit: a byte-identical move (same mode and blob at a path the other tree lacks) is not an undo and passes. Moves match one to one among paths the PR touched, so one new copy cannot excuse two removed paths, and a master file the branch merely lacks is no move source. A split into several files, an edited move, a deleted duplicate, an empty file and a deliberate delete stay flagged as `UNLISTED_DELETION`. To record an intended delete, land a row in master's `scripts/master-preserved-allowlist.json` first (candidate rows are ignored after rollout): `{"path":"<path>","masterBlob":"<git rev-parse origin/master:<path>>","masterMode":"100644","headBlob":null,"headMode":null,"masterCommit":"<a master commit at or after the path's last change>","reason":"<why>"}`. The row expires once master changes the path again.
+Old content or an old mode restored alone is reported against the commits that changed it.
+Named limit: moves are not judged by destination, so a byte-identical move of `package.json` or a workflow passes; review must catch it.
+Named limit: a master change does not rerun the check on an unchanged PR head; merging current master before landing reruns it.
+Named limit: master history is read into one 128 MiB buffer; past that, selected PRs fail closed until the cap is raised.
+The checker compares the merge-base-to-head file list for plain branch names. With criss-cross history (several best merge bases) it routes on what merging the candidate would change in master (`git merge-tree`, every conflicted path included), so an unselected PR still passes; a selected one fails closed with `multiple_merge_bases`.
+Other files, including transitive-only addon importers, are outside scope. This is a named limit unless another selector matches.
+Conservative import text matches can select comments or strings; this can cause extra inspection, not execution.
+Unselected PRs report success without content inspection. Making the base check required is a separate repository setting.
+
+`bun scripts/check-master-preserved.ts` fetches master and inspects committed Git
+trees. It validates merge-base and cut-plan history, then compares differing paths
+against all master history, including merged branches and rename sources. Only paths changed by the candidate after its merge-base are inspected. Untouched
+files pass even when the branch is behind master. A real new Rust edit to a shared file
+passes without requiring exact equality with master. A stale copy of an older
+master blob fails, and the output names the undone master commits and paths.
+
+The base workflow reads the checker from `origin/master` and treats the PR tree
+only as Git data. It executes the checker outside the checkout with environment-file
+loading disabled. Only the advisory initial-guard run can use candidate code when master has no
+checker. The base workflow has no bootstrap route and fails if its checker is absent.
+
+Exceptions come from master's `scripts/master-preserved-allowlist.json`, not from
+the candidate. Each entry names `path`, `masterBlob`, `masterMode`, `headBlob`,
+`headMode` and `reason`. Both committed entries must match. An exception is inactive
+when master changes its bound path entry. Every exception names a `masterCommit`; a row whose commit is not
+an ancestor of master approves nothing and prints `IGNORED_EXCEPTION`. A stale-copy exception covers only the
+undone master commits its rows name, one row per `REVERTED` commit. A deletion or modified-resurrection exception
+lasts only while master leaves the path unchanged after its `masterCommit`; a later restore of the same pair
+does not reactivate it, even when a later merge picks a side that hid the change. Expiry counts every commit
+that changed the path after `masterCommit` and merges only where they differ from every parent; an older side
+commit that touched the path also expires it. Merges count only for what they change against their first parent, so unrelated merges
+keep approvals valid. A merge that kept its first parent over side content still counts as undone when a candidate copies that side content. A deletion needs explicit null `headBlob` and `headMode` values. Reason-only exceptions
+and wildcard paths are invalid.
+Known limit: reusing a renamed source can reject novel destination content.
+Use the existing exact exception mechanism or merge master plainly to clear it.
+
+Unlisted missing files fail as `UNLISTED_DELETION`; stale copies print `STALE_COPY`.
+Missing history, failed fetches and invalid trusted policies fail closed.
+
+Run the focused tests with
+`bun test test/scripts/check-master-preserved.test.ts test/scripts/rust-master-preserved-workflow.test.ts`.
+The script header documents the shared entry point for cut tools.
 
 ### Event parity
 
-Every test file runs on every push to master, on the nightly schedule and on
-manual dispatch, and pull requests and merge-queue runs (`merge_group`) run
-every Bun-version cell too. Each narrower PR behavior is a named exception
-whose comment names the scheduled run that covers it
-(`test/scripts/ci-pr-scope.test.ts` fails on an unclassified one). Table,
-dependency-audit rule and cost: [docs/ci-event-parity.md](ci-event-parity.md). Required checks stay keyed on
-the `test-status` and `e2e-status` aggregators.
+Every test file and Bun cell runs on each push to master, nightly, on manual
+dispatch and in the merge queue. A pull request runs the cheap tier;
+merge needs `full-suite` and `e2e-full-suite` from a full run on its head
+([full CI for PRs](ci-event-parity.md#full-ci-on-pull-requests)).
+Each narrower PR behavior is a named exception whose comment names the run
+covering it (`test/scripts/ci-pr-scope.test.ts` fails on an unclassified one).
+Table, audit rule and cost: [docs/ci-event-parity.md](ci-event-parity.md).
 
 The `changes` job classifies a pull request's changed files with
 `scripts/ci-native-scope.sh`: native lock sources, the native toolchain, IPC,
@@ -117,8 +208,11 @@ pass, `run-serial-tests.sh` pooled runs and rescues, `run-slow-tests.sh`,
 run attempt, exit code), `<id>.files` (the assigned files) and Bun's native
 JUnit report. `GBRAIN_TEST_RECEIPT_LANE` overrides the runner's lane name.
 `scripts/lib/test-env.sh` (`receipts_init`) reads both variables and unsets
-them, so tests and nested runners never inherit them. `bun run test` writes
-receipts to `.context/test-receipts/` by default, cleared per run.
+them, so tests and nested runners never inherit them. `run-with-receipt.sh`
+also reads and unsets `GBRAIN_TEST_RECEIPT_ARM`, the receipt's arm, so matrix
+cells that run one lane and file (the OpenClaw versions) stay separate
+identities. `bun run test` writes receipts to `.context/test-receipts/` by
+default, cleared per run.
 
 `bun run verify` records each check as pass, fail, timeout or skip in
 `<log dir>/outcomes.tsv` and in a JUnit receipt. A check that skips itself
@@ -171,7 +265,7 @@ forced-HNSW controls, server cancellation of exact fallback),
 `test/e2e/projection-statistics-postgres.test.ts` (owner, restricted-reader and
 FORCE-RLS roles) and `test/e2e/vector-plan-real-column-postgres.test.ts`, which
 needs CREATEDB and `CREATE EXTENSION vector` for its dedicated 64-dim database
-and so runs under `bun run ci:local`. Their PGLite and SQL-shape counterparts
+so runs under `bun run ci:local`. Their PGLite and SQL-shape counterparts
 are `test/search/vector-freshness.test.ts` and
 `test/search/vector-statement.test.ts`; `scripts/bench/vector-plan-5824.ts` is
 the opt-in reporter-scale bench. `test/e2e/projection-recovery-parity.test.ts`
@@ -181,6 +275,10 @@ evidence. `test/pglite-in-memory-create-retry.serial.test.ts` mocks the PGLite
 module (own process) to pin one cold retry before an in-memory database opens.
 OAuth transport contracts live in `test/e2e/serve-http-oauth.test.ts` and
 `test/oauth-scope-hint.test.ts`; each file's header lists its cases.
+
+### Performance-change parity
+
+`bun run bench:parity <base-ref>`; see `scripts/bench/contract-parity.ts`.
 
 ### Coverage responsibilities before consolidation
 
@@ -196,6 +294,7 @@ JSONB, locking and pooler behavior are not established by a PGLite pass.
 | Keyless behavior, structural guards and shared contracts | Unit shards and `verify` in `test.yml`; process-isolated serial and dedicated slow lanes where required | Real PostgreSQL, native activation or compiled behavior |
 | PostgreSQL behavior and engine parity | Selected E2E and named jobs in `e2e.yml`; the complete nightly runner corpus | Execution of key-gated or native-door assertions merely because their files were discovered |
 | Durable publication and recovery under sustained load | `persistence-validation.yml` and `scripts/persistence/README.md` | Power-loss safety, production authentication or equivalence to two smaller databases |
+| All interleavings of a TLA+ model | `tla-spec.yml`, `spec/tla/README.md` | Behavior outside the model |
 | Native lock ABI and compiled-process exclusion | `native-locks.yml`, compiled smoke and release validation | All compiled CLI features or native-harness activation |
 | Browser journeys | Required `admin-browser` job and `admin/e2e/*.pw.ts` | Vendor-native agent behavior |
 | Native agent doors and heavier operational scenarios | Explicit jobs in `heavy-tests.yml` | A passing skipped door or generic protocol test is not native activation |
@@ -210,14 +309,14 @@ authoritative or collecting LCOV in a named owner requires a separate ownership
 change; nightly sharding alone makes neither change.
 
 The 2026-09-29 test audit's lane reports, inventories and mutation-probe logs
-are committed under [docs/test-audit/2026-09-29/](test-audit/2026-09-29/README.md);
+are committed under [internal/docs/test-audit/2026-09-29/](../internal/docs/test-audit/2026-09-29/README.md);
 cite them for the surviving-owner and probe evidence behind a consolidation.
 
 Recorded ownership changes:
 
 - `test/e2e/reconcile-crash.test.ts` and `test/e2e/reconcile-crash-unactivated.test.ts`:
   the PR owner is `persistence-validation.yml`, called from `test.yml` on every
-  PR on both supported Bun versions against pg16. Its "Require all
+  PR on every supported Bun version against pg16. Its "Require all
   reconciliation crash boundaries" step runs both files by name and uploads the
   crash manifests, unchanged. Both files are in `E2E_EXCLUSIONS`
   (`PERSISTENCE_VALIDATION_OWNED` in `scripts/e2e-matrix.ts`), so PR
@@ -317,10 +416,15 @@ files, one Bun process per file as the unit loop does (green baseline required),
 (`git diff M^1 M -- <product files> | git apply -R`; tests and docs stay),
 reruns, restores, checks the tree is identical and re-verifies green. Hunks
 that no longer apply at `<head>` are audited at the merge commit itself.
+Never pass `--prs` with open outside PR heads: it trial-merges those heads and
+runs their tests, and outside code is never run
+([RELEASING.md](RELEASING.md), fix waves).
 
 Results use the helper's vocabulary (`discriminates`, `does_not_discriminate`,
 `vacuous_failure`) plus `setup_failed`, `conflict` and `not_audited`, with a
-reason. Human verdicts (`accept`, `rework`, `reject`, `not_yet_proven`) live in
+reason. A nonzero run with no individual Bun `(fail) <name>` lines is
+`vacuous_failure`, even when Bun's summary counts an unhandled error as a
+failure. Human verdicts (`accept`, `rework`, `reject`, `not_yet_proven`) live in
 a separate `--verdicts` file and print in their own column. It also runs
 `wave-security-scan` (range and each PR) and `check:postgres-lanes` (head and
 each trial merge) from the trusted checkout; `--skip-security` and
@@ -356,11 +460,8 @@ Delete or merge a test only with evidence, recorded in the PR body:
 3. Confirm the surviving owner executes ([executed-test receipts](#executed-test-receipts), not skip output)
    at the same or a more frequent cadence, with an equal or stronger failure
    gate, per "Coverage responsibilities before consolidation" above.
-4. Remove the deleted file's entries from `scripts/ubicloud/weights.json`,
-   `scripts/test-weights.json`, `scripts/serial-weights.json` and
-   `scripts/e2e-weights.json` (`bun run check:weight-coverage` fails on a
-   leftover), grep `scripts/` and `.github/` for the path, and regenerate `scripts/structural-suites.tsv`
-   (`bun scripts/classify-tests.ts`).
+4. Grep `scripts/` and `.github/` for the path and regenerate `scripts/structural-suites.tsv`
+   (`bun scripts/classify-tests.ts`). Shard weights live in CI cache and prune untracked files automatically.
 
 Evidence cases:
 
@@ -393,18 +494,19 @@ Test command tiers, each with a clear scope:
 
 | Command | What it runs | Wallclock | When to use |
 |---|---|---|---|
-| `bun run test` | Parallel unit loop (`scripts/run-unit-parallel.sh`): weighted shards (CPU-detected, 4 by default, at most 8; CI uses 8), then the serial pass. Excludes `*.slow.test.ts` and `test/e2e/*`; no typecheck. Builds the PGLite schema snapshot first and exports `GBRAIN_PGLITE_SNAPSHOT` (opt out: `GBRAIN_NO_SNAPSHOT=1`). Caps total concurrency to available memory at `GBRAIN_TEST_MEM_PER_FILE_MB` (default 1536) per slot, shedding intra-shard width before shards. Shards that fail with the WASM out-of-memory signature or are killed externally get one serial rescue pass: phantoms go green with an `oom_rescued` note, real failures stay red. Knobs: `GBRAIN_TEST_NO_MEM_ADAPT=1`, `GBRAIN_TEST_NO_OOM_FALLBACK=1`, `GBRAIN_TEST_MAX_CONCURRENCY` (default 4), `GBRAIN_TEST_SHARD_TIMEOUT` / `GBRAIN_TEST_SHARD_KILL_AFTER`, `--shards N` / `--max-concurrency N` / `--dry-run`. | a few minutes on a laptop | Inner edit loop. Default. |
+| `bun run test` | Parallel unit loop (`scripts/run-unit-parallel.sh`): weighted shards (CPU-detected, 4 by default, at most 8; CI uses 10), then the serial pass. Excludes `*.slow.test.ts` and `test/e2e/*`; no typecheck. Builds the PGLite schema snapshot first and exports `GBRAIN_PGLITE_SNAPSHOT` (opt out: `GBRAIN_NO_SNAPSHOT=1`). Caps total concurrency to available memory at `GBRAIN_TEST_MEM_PER_FILE_MB` (default 1536) per slot, shedding intra-shard width before shards. Shards that fail with the WASM out-of-memory signature or are killed externally get one serial rescue pass: phantoms go green with an `oom_rescued` note, real failures stay red. Knobs: `GBRAIN_TEST_NO_MEM_ADAPT=1`, `GBRAIN_TEST_NO_OOM_FALLBACK=1`, `GBRAIN_TEST_MAX_CONCURRENCY` (default 4), `GBRAIN_TEST_SHARD_TIMEOUT` / `GBRAIN_TEST_SHARD_KILL_AFTER`, `--shards N` / `--max-concurrency N` / `--dry-run`. | a few minutes on a laptop | Inner edit loop. Default. |
 | `bun run verify` | CI's authoritative pre-test gate set, fanned out by `scripts/run-verify-parallel.sh` through a bounded worker pool (default `detect_cpus`; override `GBRAIN_VERIFY_MAX_PARALLEL`) with the heavy checks ordered first (typecheck, the two compile-embed checks, admin build, fuzz bundles, whole-tree greps), then the self-timed `SOLO_CHECKS` alone ([why](operations/verify-and-nightly-e2e.md#verify-solo-checks)). Two evals ride the unit lane instead ([why](operations/verify-and-nightly-e2e.md#evals-in-the-unit-lane)). The `CHECKS` array in that script is the single source of truth — CI literally calls `bun run verify` in a dedicated job. | ~65-85s | Before pushing; before `/ship`. |
 | `bun run test:full` | `verify && bun run test && bun run test:slow && [smart e2e]`. Smart e2e runs only when `DATABASE_URL` is set and propagates its failure; otherwise it prints a skip notice to stderr. Use `ci:local` to provision the databases and require PgBouncer execution. | ~3-5min depending on slow + e2e | Pre-merge sanity, before opening a PR. |
 | `bun run ci:local` | Independent host gitleaks scans, then frozen dependencies, guards/typecheck, the complete serial and slow lanes, and four unit/E2E shards inside Docker. Each E2E shard has its own pgvector database; selected PgBouncer tests must execute against the transaction-mode pooler. Unit, serial, and slow lanes have database URL overrides unset. Any failed stage fails the command. Complete shard logs survive container teardown under `.context/ci-local-shards/`. `ci:local:diff` runs only gitleaks and the doc checks on a doc-only diff and the full gate otherwise; `--no-shard` runs unit/E2E sequentially. Doc-only diffs still require successful gitleaks scans. | Depends on the full corpus | Full local gate before shipping. |
-| `bun run ci:ubicloud` | The `ci:local` lanes (gitleaks, guards/typecheck, serial, slow, unit, all E2E with required PgBouncer execution) fanned out across ephemeral Ubicloud VMs from one heaviest-first work queue; `ci:ubicloud:diff` takes the same doc-only fast path as `ci:local:diff`. Needs `UBICLOUD_API_KEY` or `UBICLOUD_API_TOKEN`, no local Docker. See "Ubicloud fan-out" below. | ~5 min | Full gate before shipping when a Ubicloud token is available. |
+| `bun run ci:ubicloud` | The `ci:local` lanes (gitleaks, guards/typecheck, serial, slow, unit, all E2E with required PgBouncer execution) fanned out across ephemeral Ubicloud VMs; `ci:ubicloud:diff` takes the same doc-only fast path as `ci:local:diff`. Needs `UBICLOUD_API_KEY` or `UBICLOUD_API_TOKEN`, no local Docker. See "Ubicloud fan-out" below. | ~5 min | Full gate before shipping when a Ubicloud token is available. |
 | `bun run test:slow` | Just the `*.slow.test.ts` set (intentional cold-path correctness checks). | seconds-to-minutes | When touching slow-path code. |
-| `bun run test:serial` | The `*.serial.test.ts` set listed in `scripts/serial-files.tsv`, one Bun process per file, run through a pool of concurrent per-file processes (`min(detect_cpus, 4)`, memory-adapted) heaviest-first from `scripts/serial-weights.json` (absent weights fall back to the corpus p75; scheduling only). The `EXCLUSIVE_FILES` in `scripts/run-serial-tests.sh` (machine-global state, at most 3) run sequentially after the pool, on shard 1 only. Per-test timeout 120s; each pooled file is killed at 300s. `SHARD=N/M` partitions pooled files by duration. Externally killed files get one sequential rescue run. Knobs: `GBRAIN_SERIAL_POOL=N` (`1` is fully sequential), `GBRAIN_SERIAL_FILE_TIMEOUT`. | a few minutes at pool=4 | Debugging quarantined files; CI's serial-tests job. |
+| `bun run test:serial` | The `*.serial.test.ts` set listed in `scripts/serial-files.tsv`, one Bun process per file, run through a pool of concurrent per-file processes (`min(detect_cpus, 4)`, memory-adapted) heaviest-first from cached serial weights (`.context/shard-weights/serial-weights.json`; absent weights fall back to uniform/p75; scheduling only). The `EXCLUSIVE_FILES` in `scripts/run-serial-tests.sh` (machine-global state or timing, at most 4) run sequentially after the pool, on shard 1 only. Per-test timeout 120s; each pooled file is killed at 300s. `SHARD=N/M` partitions pooled files by duration. Externally killed files get one sequential rescue run. Knobs: `GBRAIN_SERIAL_POOL=N` (`1` is fully sequential), `GBRAIN_SERIAL_FILE_TIMEOUT`. | a few minutes at pool=4 | Debugging quarantined files; CI's serial-tests job. |
 | `bun run test:e2e` | Real Postgres E2E. Requires Docker + `DATABASE_URL`. Sequential within a shard; `SHARD=N/M` fans out against separate databases (ci-local runs 4 containers). Activates the PGLite snapshot like every other runner (per-file cold-path opt-outs where the test asserts the path TO post-initSchema state), exporting it as an ABSOLUTE path so CLI children spawned with varying cwd still find it. | ~5-10min | Pre-ship; nightly. |
 | `bun run test:compile-smoke` | Self-update integrity verify under a REAL `bun build --compile` binary, offline; also runs unconditionally in the serial lane. The unit suite mocks the network seams; this proves the dependency-free crypto/base64/JSON verify path survives compilation — the failure mode `sigstore-js` would have hit. | under 1s (one small compile) | When touching `src/core/binary-self-update.ts`; pre-ship on self-update changes. |
 | `bun run regen:all` | Regenerates every generated artifact (schema, migrations registry, error-code docs, protocol blocks, tool catalog, skills manifest, structural suites, `llms.txt` last, and the others in `scripts/regen-all.ts`) offline and keyless, and lists what changed; a second run changes nothing. `--check` is read-only and runs in `verify` as `check:regen-all`. `--goldens` also regenerates the offline contract goldens, a deliberate act each PR justifies; Postgres goldens are named with their own commands. | about a minute | After any change a freshness check flags; before `/ship`. |
+| `bun scripts/check-bytecode-parity.ts` | Builds the release compile line (read from `.github/workflows/release.yml`) for this host twice, as written and without `--bytecode --format=esm`, then runs a fixed command set (version, help, init, put, get, list, search, embed, query against a loopback embeddings stub, doctor, a `serve` MCP `tools/list`, `setup claude-code`, the skill-resolver hook) on a temporary PGLite brain with each binary. stdout, stderr and exit code must match and every command must succeed; only clock, ids, ports and timings are masked, and clock-driven decimals (7 or more places, such as recency scores) are compared within 1e-5; a failing step prints a short masked diff of the two outputs (`BYTECODE_PARITY_RAW=1` compares raw text, `--keep` keeps the work directory). CI runs it as a step of test.yml's verify job, not through `verify`'s CHECKS; `test/scripts/check-bytecode-parity.test.ts` pins the flags on every shipped compile line. | ~40s | When changing the compile line or anything the compiled binary prints. |
 | `bun run test:agent-voice` | The agent-voice recipe's vitest unit suite (`recipes/agent-voice/tests/unit`), via `scripts/test-agent-voice.sh`: installs pinned vitest + ws into a temporary prefix and links it as the recipe's `node_modules` for the run. Needs node + npm and registry access. CI runs it in test.yml's verify job. | ~10s | When touching `recipes/agent-voice/`. |
-| `scripts/ship-remote-tests.sh` | Pushes the branch, dispatches `test.yml` (or `--workflow`) on GitHub's runners for that branch or `--ref`, and waits with `gh run watch --exit-status`, so its exit code is the run's. Needs an authenticated `gh`; unlike `ci:ubicloud` it needs no Ubicloud credential and runs the workflow's own job inventory. | one CI run | Offloading the suite from a saturated local machine. |
+| `scripts/ship-remote-tests.sh` | Requires a clean working tree on push (unless `--no-push` or `--force`), pushes the branch, resolves the target commit (`--ref`, branch head when pushing, or the GitHub API remote branch SHA when `--no-push`, failing closed if unreadable), reuses/attaches to an existing passed or active full-profile `workflow_dispatch` run of `test.yml`/`e2e.yml` on that commit (refusing dispatch if the latest cheap-tier `pull_request` Test run failed unless `--force`), otherwise dispatches `test.yml` (or `--workflow`), fails closed if the new run cannot be identified, waits with `gh run watch --interval 30 --exit-status`, and verifies `full-suite`/`e2e-full-suite` succeeded. Needs authenticated `gh` and `jq`; unlike `ci:ubicloud` it needs no Ubicloud credential and runs the workflow's own job inventory. | one CI run | Offloading the suite from a saturated local machine. |
 | `bun run test:profile` | Reads a captured `bun test` log on stdin and prints the N slowest tests (`-n N`, default 10): `bun test 2>&1 \| bun run test:profile`. | seconds | Finding slow tests to fix or demote to `*.slow.test.ts`. |
 | `bun run test:admin` | Pinned Playwright Chromium tests for the production embedded admin UI, served with an isolated temporary home/cwd and in-memory PGLite. Exercises owner login, OAuth consent, registration, setup, and lifecycle actions. | seconds-to-minutes | When touching the admin browser flow; required `admin-browser` CI job. |
 
@@ -425,8 +527,11 @@ self-test" below).
 `bun run typecheck` ([heap ceiling](operations/verify-and-nightly-e2e.md#typecheck-heap)) uses TypeScript's native incremental analysis in
 `node_modules/.cache/gbrain-typecheck.tsbuildinfo`. Every invocation still runs
 the compiler; source, root-file, configuration and dependency changes invalidate
-the affected analysis, and cached diagnostics remain failures. CI restores it
-(#6056) and `ci:ubicloud` uploads it (scripts/ubicloud/README.md).
+the affected analysis, and cached diagnostics remain failures. CI's `typecheck`
+job restores it and saves it only when `scripts/ci-typecheck.sh` reports
+`state_written=true` (skipping save on abort or timeout). On a warm abort
+(exit >128) or warm timeout (exit 124), `scripts/ci-typecheck.sh` deletes
+the stale cache and retries once cold; `ci:ubicloud` restores and saves it too.
 
 The local Docker runner isolates root and admin `node_modules`, plus the generated
 admin bundle, in named volumes. Admin build dependencies, Vite's generated cache
@@ -440,18 +545,18 @@ too; build the admin app on the host when updating its committed bundle.
 from one heaviest-first work queue; every VM is destroyed on exit. VM setup, scheduling, weights, quota
 and flags are in [scripts/ubicloud/README.md](../scripts/ubicloud/README.md).
 
-VMs are named `ubirun-<owner>-<epoch>-<suffix>`; set `UBI_OWNER` to your thread
-code. Teardown destroys every VM the run asked for, including creates still in
-flight, and stale-VM sweeps run only with `UBI_GC_HOURS` set and only on your
-own VMs. `scripts/ubicloud/ubi-runner.sh usage` shows vCPUs by owner.
+VMs are named `ubirun-<owner>-<epoch>-<suffix>-t<H>`; `UBI_OWNER` (your thread
+code) is required. `scripts/ubicloud/ubi-runner.sh usage` shows vCPUs by owner.
 A sleeping machine kills the run with no signal, so teardown never runs: on Capy, run
 `ci:ubicloud` as a watched background operation. After any interrupted run, check
-`ubi-runner.sh list --mine` and reap leftovers with `down NAME` (or `gc HOURS`, own VMs only).
+`ubi-runner.sh list --mine` and reap leftovers with `down NAME` (or `gc [HOURS]`, default 4 h, sparing unexpired TTL VMs).
 
-Upstream's Ubicloud project quota is 512 vCPUs, shared with its PR CI; a full
-gate takes 64, or 160 when free. This fork's GitHub-hosted CI does not share it.
+The project quota is 512 vCPUs, shared with PR CI; a full gate takes 64, or 160 when it is free.
 In a multi-lane wave, lanes run `ci:ubicloud:diff` or targeted suites (`bun
 test <files>`, `--lanes`); only the integrator runs the full gate.
+GitHub full-ci is the source of truth: `scripts/pregate-remote-gate.sh` takes its receipt
+from the passed Test and E2E full runs of the identical clean tree; any other
+tree runs the gate ([remote-gate reuse](ci-event-parity.md#remote-gate-reuse)).
 
 ### E2E backend matrix
 
@@ -519,6 +624,35 @@ above, and each E2E file keeps a PGLite arm in the unit lane.
   after a conversion; only `sql-text/_driver.json` moves (tagged ->
   `runUnsafe`).
 
+### Rust parity arm (opt-in)
+
+Every `test/engine-parity/` file can add a Rust engine to its arms, next to PGLite and (with `DATABASE_URL`) Postgres.
+Without the flag the suite runs as before, on PGLite and (with `DATABASE_URL`) Postgres.
+
+```bash
+bun run rust:build                                              # writes the addon under rust/target/addon
+GBRAIN_TEST_RUST_ARM=1 bun test test/engine-parity/search.test.ts   # one file; run each file in its own process, as CI does
+```
+
+- The flag must be exactly `1`. With it set and no addon, the run fails instead of skipping. Point
+  `GBRAIN_TEST_RUST_ENGINE_ADDON` at another addon file to use one you built elsewhere (`bunfig.toml` strips
+  `GBRAIN_RUST_ENGINE_ADDON` from a test run, so that name does nothing here).
+- A case that reaches a member or an option the Rust engine refuses must end on the typed `engine_capability_missing`
+  refusal. Every other case must return what PGLite returns.
+- A case that differs on purpose gets a row in `test/rust-expected-divergence/<family>.tsv` (parity file, case name,
+  normaliser from `DIVERGENCE_NORMALIZERS` in `test/engine-parity/rust-arm.ts`, reason). Rust must still return a value, both
+  answers must be equal after the normaliser, and when the case starts to match PGLite the run fails until the row is
+  removed. A thrown error never passes. `search.tsv` is empty today.
+- Rules: `test/engine-parity/rust-arm.ts` header; what the engine serves and refuses: `docs/ENGINES.md` ("What a Rust
+  brain serves now").
+- CLI parity: `test/rust-cli-parity.serial.test.ts` runs each read command through the real CLI on a PGLite brain and on
+  a brain whose config says `engine: 'rust'`, both filled from `test/fixtures/rust-cli-parity-brain/`. A command ends
+  `equal`, `refused` with the typed `engine_capability_missing`, or `diverged` (another answer or an untyped error),
+  and only `diverged` fails. It needs the addon from `bun run rust:build` and skips without it;
+  `GBRAIN_TEST_REQUIRE_RUST_ADDON=1` makes a missing addon an error, which the Rust engine workflow sets for this test,
+  `test/rust-cli-source-target.test.ts` and `test/rust-engine-private-reads.test.ts` (the page, link, timeline and
+  keyword-count reads under `excludePrivate` on a real Rust store, which the shadow compares).
+
 ### Native writer locks
 
 Native lock tests, the eight-target `native-locks.yml` matrix, compiled smokes and the OpenClaw native-host
@@ -579,9 +713,9 @@ Properties:
   invalidate the fixture; coverage instrumentation does not change the hash.
   `test/snapshot-inputs-closure.test.ts` checks that list against an
   independent TS-AST closure, requires every literal dynamic import in the
-  closure to be classified, and discovers all 13 `pglite-snapshot-*` CI cache
+  closure to be classified, and discovers all 15 `pglite-snapshot-*` CI cache
   keys: identical `hashFiles` inputs covering every hash input, each profile
-  restoring its own tar. A failure names the missing file and both workflow
+  restoring its own tar. A failure names the missing file and the workflow
   files to edit.
 - **Concurrency-safe.** Each profile has its own lock with a PID/token owner
   and host/process-namespace identity. Only a confirmed dead local owner using
@@ -621,12 +755,20 @@ usage and flags are in its [README](../scripts/pglite-checkpoint-harness/README.
 
 ### macOS 26 validation (`macos-validation`)
 
-`.github/workflows/macos-validation.yml` runs on a GitHub-hosted `macos-26`
-runner nightly, on manual dispatch, and on pull requests that carry the
-`macos-validation` label. It uses no secrets and has a 90-minute cap. It checks
+`.github/workflows/macos-validation.yml` runs on GitHub-hosted `macos-26` (typecheck:
+`macos-26-intel`) nightly, on manual dispatch, and on pull requests that carry the
+`macos-validation` label. A dispatch runs both jobs only when its open pull
+request's diff can change macOS behavior (`scripts/ci-macos-scope.sh`, the same
+filter as `test.yml`'s darwin cells) or when it sets the `macos` input
+(`gh workflow run macos-validation.yml --ref <branch> -f macos=true`), so a
+pure-TypeScript change leaves GitHub's five shared macOS runners to master. It
+uses no secrets; the validation job has a 90-minute cap and the typecheck job a
+15-minute one (`scripts/ci-typecheck.sh` bounds each `tsc` attempt to
+750 seconds inside a 13-minute step timeout, since the runner has no
+`timeout` binary, and retries once cold on a warm abort or exit-124 timeout). It checks
 the device-identity re-stamp (#5604) on real APFS (the step first asserts an
 APFS volume with a non-zero birth time and inode; the device-number change
-itself stays simulated because a runner never reboots), runs the PGLite checkpoint
+stays simulated: runners never reboot), runs the PGLite checkpoint
 harness on a store of at least 2 GiB with the WAL-bound assertion
 (#5449), and verifies the latest published signed `darwin-arm64` release
 binary with `codesign --verify --strict` and `--version` against its release
@@ -638,12 +780,12 @@ or release code asks for it in the pull request. Scheduled and dispatched runs
 use the default branch's workflow file, so the label is the way to get this
 evidence for a change before it merges. `test.yml`'s security matrix,
 `release.yml`'s darwin build and `native-locks.yml`'s darwin cells pin
-`macos-26` / `macos-26-intel` rather than `macos-latest`.
+`macos-26` / `macos-26-intel`, not `macos-latest`.
 
 ### Keeping CI partitions balanced
 
-Required CI runs eight weighted unit workers, four serial workers with bounded
-per-file pools, and up to eight selected E2E workers. E2E selection and exclusions
+Required CI runs 64 weighted unit workers, four serial workers with bounded
+per-file pools, and up to 32 selected E2E workers (`MAX_E2E_WORKERS` in `scripts/e2e-matrix.ts`). E2E selection and exclusions
 run once before setup; the resulting file lists are frozen and executed against
 separate Postgres services. An explicit empty selection launches no tests;
 selection errors, failed workers, cancellations, and unexpected skips fail the
@@ -658,51 +800,27 @@ keys stripped and local environment-file loading disabled. No partition relies
 on a preceding file to create shared tables. Bootstrap is a separate timed CI
 step and must be included in end-to-end comparisons.
 
-Refresh after a large test wave or when the longest shard repeatedly exceeds
-the mean shard execution time by 25%. `bun run check:weight-coverage` (in
-`verify`) fails on an entry naming a missing file and, when a lane's unweighted
-share passes 5% (unit) or 10% (serial, E2E), warns on pull requests and pushes
-and fails the scheduled run, printing the lane's miner command:
+Twice a unit shard's mined weight, plus setup, must end a minute inside its
+job (`UNIT_SHARD_BUDGET_MS`); on failure re-mine, then raise `UNIT_SHARDS`.
 
-```bash
-bun run weights:mine --lane unit --run <successful-test-run>
-bun run weights:mine --lane serial --run <successful-test-run>
-bun run weights:mine --lane e2e --run <successful-e2e-run>
-bun run weights:mine --lane e2e --e2e-profile full --run <successful-full-corpus-run>
-```
-
-The miner accepts `--from-file` or stdin for timestamped GitHub-format logs and
-`--out` for inspection before replacing a checked-in map. Unit timing uses only
-unit matrix jobs, includes `evals/`, and closes the final file at the Bun summary.
-Serial timing uses runner durations, never timestamps of buffered output. E2E
-uses each file's Bun summary and merges partial selections into known weights.
-File/stdin imports also merge unobserved entries; only a complete GitHub unit,
-serial or explicit full-profile E2E run replaces that lane's entire map. Captured artifacts need their final
-successful completion marker, and GitHub imports verify every expected job.
-Incomplete or failed inputs leave the existing map intact. Sidecar metadata
-records the source run/commit, units, and counts. Unit/E2E weights are milliseconds;
-serial weights remain seconds. New files receive the corpus p75 estimate. Empty
-maps and zero-cost ties distribute files deterministically; corrupt serial
-weights warn and retain safe fallback scheduling.
-
-The default E2E miner reads selected jobs and merges partial observations.
-`--e2e-profile full` instead requires a successful GitHub run with a source SHA
-matching checkout HEAD. It pins the run attempt and full-job IDs, reconstructs
-default discovery using the committed runner and tracked test paths, and
-requires every source file exactly once across complete successful job logs.
-Missing/extra files, ambiguous basenames, duplicate execution or failed evidence
-leave weights and metadata untouched. Basename resolution preserves the
-outside-directory parity entry. Full mode replaces the complete map and records
-source SHA, attempt, jobs, log hash and corpus hash; file/stdin imports cannot
-claim full-profile provenance. These weights schedule work; they are not an
-observed parallel runtime.
+Shard weights are never committed to git (`bun run check:no-committed-shard-weights`,
+in `verify`, fails if generated weight JSON appears under `scripts/`). Instead,
+each workflow restores its lane's rolling cache (`shard-weights-v1-<lane>-`)
+once in its planning job, freezes it as a workflow artifact so every matrix
+shard and rerun sees the exact same partition, and updates a 5-run sliding-window
+median on `master` push/schedule runs via `scripts/ci-shard-weights.ts`
+(non-blocking; `test.yml`, `e2e.yml`, and `persistence-validation.yml` harvest
+passing shards even on partial failures while `stress.yml` updates on success,
+so cold caches warm on the first non-reused master push or nightly schedule run). Untracked/deleted files prune automatically; new files
+fall back to corpus p75; a cold cache falls back deterministically to uniform
+partitioning. Locally, `bun run weights:mine` writes to `.context/shard-weights/`
+(gitignored) and `GBRAIN_SHARD_WEIGHTS_DIR` overrides the lookup directory.
 
 CI retains timestamped unit/E2E logs, frozen E2E selection, and serial attempt
 records for 14 days. Compare push-to-required-green time including queueing,
 first failure, rescues/reruns, runner minutes, unique file counts, and coverage
 completeness. Compare cold and warm caches separately. Snapshot timings and
-partition estimates are projections until matched workflow runs confirm them;
-successful test results are never cached.
+partition estimates are projections until matched workflow runs confirm them.
 
 ### E2E selection
 
@@ -717,12 +835,13 @@ closed to the whole corpus. `scripts/e2e-matrix.ts` then drops
 `E2E_EXCLUSIONS`, the files a named job owns, printing each owner: Tier 1's
 named files, `tier1-backend-matrix` for every `test/e2e/` row of
 `scripts/e2e-backend-matrix.txt` (direct Postgres and PgBouncer, so a
-Selected E2E direct-only run would duplicate it), persistence-validation.yml and the live-key lanes.
+Selected E2E direct-only run would duplicate it), persistence-validation.yml, the
+`openclaw-skill-resolver` job (it needs the OpenClaw CLI) and the live-key lanes.
 `test/scripts/e2e-wiring.test.ts` requires every excluded file to have a named
 owner. Locally, `ci:local:diff` and `ci:ubicloud:diff` run gitleaks and
-`scripts/ci-doc-checks.sh` (llms freshness, KEY_FILES byte caps, documented
-paths, skill references, privacy guards) on a doc-only diff and the full gate
-otherwise, printing "E2E narrowing is retired".
+`scripts/ci-doc-checks.sh` (llms freshness, the Rust engine status page, KEY_FILES
+byte caps, README growth, documented paths, skill references, privacy guards) on a doc-only diff and the full gate
+otherwise.
 
 ### Refactor wave 1 goldens
 
@@ -798,9 +917,9 @@ Two guards run in `bun run verify`:
 Collision recovery: an unapplied branch migration is renumbered (`git mv`, edit
 `version`, regenerate); one already applied to a disposable dev DB means rebuilding
 that DB and replaying; one applied to retained data needs explicit `schema_version`
-reconciliation, never just a counter edit. `bun run release:restamp` does the
-renumbering at merge time and prints the old-to-new mapping with these steps
-([RELEASING.md](RELEASING.md#release-restamp)). Pinned by
+reconciliation, never just a counter edit. `bun run migrations:renumber`
+renumbers after merging `origin/master` and prints the old-to-new mapping
+([RELEASING.md](RELEASING.md#releases-per-batch)). Pinned by
 `test/scripts/build-schema-migrations.test.ts` and `test/migrations-golden.test.ts`.
 
 ### Schema generator freshness
@@ -813,243 +932,7 @@ Pinned by `test/scripts/build-schema.test.ts`; the end state by the E4 catalog g
 
 ### Guard registry and self-test
 
-The privacy and test-isolation guards use `scripts/lib/guard-candidates.sh` to
-scan fresh file contents in bounded batches before applying their detailed
-per-file rules. They do not cache passing results. Candidate scanner failures
-fail the guard, and matching files retain the same allowlists and diagnostics.
-
-`scripts/guards-manifest.tsv` is THE single registry of `scripts/check-*`
-guards, each classified `scanner` (greps/parses repo sources —
-must eventually carry fixtures), `buildfresh`, or `repostate` (build/freshness
-guards are exempt-with-reason, not fixture-tested).
-`scripts/guard-self-test.sh` (`bun run check:guard-self-test`, wired into
-`bun run verify`) proves every `selftest=yes` scanner CAN fail: it runs each
-one against known-bad (must exit non-zero) and known-good (must pass) fixture
-trees under `test/fixtures/guards/<guard>/{bad,good}/` via the
-`GBRAIN_GUARD_ROOT` env seam (guards run 4 at a time, `GUARD_SELF_TEST_JOBS`
-overrides; results print in manifest order; the whole pass must finish inside
-its 30 s budget), and enforces manifest completeness — a new
-`scripts/check-*` script that isn't registered in the manifest fails the
-build. A guard whose pattern rots into a permanently-green no-op fails CI
-instead of masquerading as coverage.
-
-A guard may carry extra known-bad trees named `bad-<variant>/`; each one must
-fail on its own. Refactor wave 1 uses them to prove that every scanner naming
-a file the wave splits also scans the new module locations
-(`src/core/engine-sql/`, `src/core/schema-migrations/`, `src/commands/sync/`,
-`src/commands/doctor/checks/`, `src/commands/serve-http-*.ts`,
-`src/core/minions/handlers/`): `check-jsonb-pattern.sh`,
-`check-engine-dynamic-import.sh`, `check-source-config-leak.sh`,
-`check-no-legacy-getconnection.sh`, `check-operations-filter-bypass.sh`,
-`check-source-id-projection.sh` (engine-sql) and `check-search-path.sh` (the
-generated PGLite template) each have a bad fixture placed inside the new path. The checklist
-of every script, workflow, helper and doc that names a split file is
-[`docs/designs/refactor-wave-1/path-consumers.md`](designs/refactor-wave-1/path-consumers.md).
-
-#### Layering guard
-
-`scripts/check-layering.ts` (`bun run check:layering`, in `bun run verify`)
-parses every file under `src/core/engine-sql/`, `src/core/schema-migrations/`
-and `src/core/persistence/` and fails on any import, type-only included, of an
-engine façade (`pglite-engine.ts`, `postgres-engine.ts`, `engine-factory.ts`)
-from engine-sql, of `src/core/migrate.ts` from schema-migrations, or of
-`src/core/ai/gateway.ts` from persistence. The first two directories are loaded
-by the engines and by `migrate.ts`, so an import back up is an ESM cycle that
-can fail with a temporal-dead-zone error at module load. Take the executor as a
-parameter and import types from `src/core/engine.ts`; migration helpers live in
-`schema-migrations/helpers.ts` and the `Migration` type in
-`schema-migrations/types.ts`; persistence embeds via `src/core/embedding.ts`. Fixtures:
-`test/fixtures/guards/check-layering.ts/`; forms are driven in
-`test/scripts/layering.test.ts`.
-
-#### Write-path model guards
-
-`scripts/check-ai-sdk-importers.ts` (in `bun run verify`) fails when a file
-outside `scripts/ai-sdk-importers.allowlist` imports a provider SDK (`ai`,
-`@ai-sdk/*`, `@anthropic-ai/sdk`, `openai`) as a value, so every model call
-goes through `invokeAI`. Each mutating op has a write-inference class
-(`src/core/ops/write-inference.ts`). `test/write-path-zero-llm.serial.test.ts`
-asserts no generative call before commit and only attributed facts extraction
-after it; `test/write-path-no-egress.serial.test.ts`: keyless CLI writes open
-no connection. Helper: `test/helpers/ai-tripwire.ts`.
-
-#### Durable-flush guard
-
-`scripts/check-durable-flush.ts` (`bun run check:durable-flush`, in
-`bun run verify`) fails on an `fsyncSync(fd)` anywhere in `src/` outside
-`src/core/fs-durable.ts` whose `fd` is assigned from a read-only `openSync`
-(flags omitted, a flag string without `w`/`a`/`+`, or `O_RDONLY` without
-`O_WRONLY`/`O_RDWR`), file or directory, and on one whose flags it cannot
-read: Windows refuses fsync on a read-only handle and has no directory flush
-(EPERM; #5595, #5475). Fix: fsync the descriptor you wrote through before
-closing it (`fchmodSync(fd)` first for its final mode), or call `flushFile` /
-`flushDirectory(path, { bestEffort? })` from `src/core/fs-durable.ts`. A file
-that cannot migrate yet goes in the guard's `ALLOWLIST` with a reason; a stale
-entry fails. Fixtures: `test/fixtures/guards/check-durable-flush.ts/`. The
-#5595/#5475 regressions run natively on the `windows-latest` row of the
-test.yml `security-regressions` job; `test/helpers/win32-flush-semantics.ts`
-makes them discriminate on POSIX.
-
-#### Windows hidden-console guard
-
-`scripts/check-windows-hide.ts` (`bun run check:windows-hide`, in `verify`;
-#4992): a runtime `child_process` import or `Bun.spawn*` in `src/` outside
-`src/core/spawn.ts` fails unless the file is in `NOT_YET_MIGRATED` (a ratchet;
-a stale entry fails); `windowsHide: false` needs an `ALLOWLIST` reason.
-`test/windows-hidden-console.test.ts` is the native proof on the same row.
-
-#### Engine-sql ratchet
-
-`scripts/check-engine-sql-ratchet.ts` (`bun run check:engine-sql-ratchet`, in
-`bun run verify`) keeps each storage domain's SQL in one place,
-`src/core/engine-sql/<domain>.ts`, by stopping SQL from growing back into the
-engines. It parses `src/core/pglite-engine.ts`, `src/core/postgres-engine.ts`
-and every file under `src/core/pglite-engine/` and `src/core/postgres-engine/`,
-and names each class member (`PostgresEngine.getPage`), top-level function and
-top-level variable (`insertFact`). A unit is SQL-bearing when the literal text
-of a string, template, tagged template or `+` chain inside it has SQL
-structure: `SELECT ... FROM <x>`, `SELECT <fn>(`, `INSERT INTO <x>`,
-`UPDATE <x> [alias] SET`, `DELETE FROM <x>`, `WITH <x> AS (`,
-`CREATE|ALTER|DROP <object kind>`, `TRUNCATE <x>`, `SET LOCAL <x>`,
-`ON CONFLICT`, `WHERE ... ORDER BY|GROUP BY|LIMIT`, or a `$<n>::type` cast.
-Comments and identifiers never count. Keywords match in upper or lower case
-but never Title Case, and a lowercase match also needs a second SQL signal
-(`where`, `returning`, `$1`, `::`, `;`, `*` and similar), so "Select a file"
-or "could not delete from cache" is not SQL.
-
-`scripts/engine-sql-baseline.tsv` lists `migrated<TAB><domain>` rows (the
-domain's module must exist under `src/core/engine-sql/`) and
-`method<TAB><path><TAB><QualifiedName>` rows for the SQL-bearing members that
-remain. Rows only shrink. The guard fails on:
-
-- a new SQL-bearing member with no row: move the SQL into
-  `src/core/engine-sql/<domain>.ts` and delegate, or mark the declaration (on
-  its line or the line above) with `// engine-sql-ok: <reason>`; an empty
-  reason fails;
-- a stale row, whose member is gone, no longer SQL-bearing or now marked:
-  delete it, or run `bun scripts/check-engine-sql-ratchet.ts --prune`, which
-  drops stale and duplicate rows and never adds one;
-- a duplicate or malformed row, or a `migrated` row with no module.
-
-When a domain moves, delete its members' rows and add its `migrated` row in
-the same commit. Fixtures: `test/fixtures/guards/check-engine-sql-ratchet.ts/`;
-forms are driven in `test/scripts/engine-sql-ratchet.test.ts`.
-
-#### Engine-sql dynamic SQL
-
-`scripts/check-engine-sql-dynamic.ts` (`bun run check:engine-sql-dynamic`, in
-`bun run verify`) parses every file under `src/core/engine-sql/` except
-`fragment.ts`, the renderer, which writes `$n` and splices trusted text by
-design. In engine-sql every value reaches SQL as a bound parameter through
-`sqlFragment`, and only constant text is spliced. Trusted text is a string
-literal; a `const` in the same file initialized with trusted text or an
-`as const` object or array literal (members and element accesses included); a
-`CONSTANT_ALLOWLIST` name (`ENRICH_ORDER_SQL`); a call to a `VETTED_BUILDERS`
-entry (`pageReadFilter`, `buildRecencyComponentSql`,
-`privatePagesFilterFragment`, `currentCodeEdgeFilter`, `buildCJKKeywordSql`,
-`currentTextProjectionFilter`); a template or `+` chain whose parts are all
-trusted or are numbers the same function checked earlier with
-`Number.isFinite(<same expression>)`; or a conditional whose branches are both
-trusted. Both registries live in the script with a one-line reason each. The
-guard fails on:
-
-- `trustedSql(arg)` with an arg that is not trusted text: bind the value with
-  `${value}` in `sqlFragment` instead, or register a new builder with its
-  reason after review;
-- an untagged template or `+` concatenation, passed directly or through a
-  local variable (`let` appends included) as the SQL of `.query(`,
-  `.unsafe(`, `.executeRaw(` or `executeRawJsonb(`, with an untrusted part:
-  compose with `sqlFragment` and run it with `executor.run(fragment)`;
-- a literal `$<digit>`, or a `$` right before a substitution, in a composed
-  string (a template with substitutions, any `sqlFragment` template, any `+`
-  operand): let `renderFragment` number the parameters. A static string passed
-  as-is may carry `$1`;
-- an expanded list, `IN (` right before a substitution or a non-literal `+`
-  operand: bind the array as one parameter, `= ANY(${ids}::text[])`, so
-  prepared-statement caches stay bounded.
-
-Fixtures: `test/fixtures/guards/check-engine-sql-dynamic.ts/`; forms are
-driven in `test/scripts/engine-sql-dynamic.test.ts`.
-
-#### Engine-sql brands
-
-`scripts/check-engine-sql-brands.ts` (`bun run check:engine-sql-brands`, in
-`bun run verify`) keeps the RLS read brands in
-`src/core/engine-sql/brands.ts` unforgeable. `ScopedRead` records a read that
-ran inside `withScopedReadTransaction` on master and `LegacyUnscopedRead` one
-that ran unscoped on the pool (EO4), so a forged brand silently changes how a
-read is scoped. The guard fails on:
-
-- a brand key (any `__obtainVia...` name) in a text file under `src/`,
-  `test/` or `scripts/` other than `brands.ts` and the guard's own script,
-  fixtures and test: get a branded executor from `scopedRead(tx)` inside
-  `withScopedReadTransaction`, or from `unscopedExecutor(executor, '<reason>')`;
-- in `src/`, a cast onto `ScopedRead` or `LegacyUnscopedRead` outside
-  `brands.ts`, an `as unknown as T` where `T` names `SqlExecutor`,
-  `ScopedRead` or `LegacyUnscopedRead`, or a double cast passed straight to
-  `scopedRead(` or `unscopedExecutor(`. Driver-handle casts such as
-  `tx as unknown as PgConn` in `dialect-postgres.ts` pass;
-- an import of `unscopedExecutor` or `LegacyUnscopedRead` (value, type,
-  alias, re-export or `import('...').X` type) from outside engine-sql, the two
-  engine façades, doctor (`src/commands/doctor.ts`, `src/commands/doctor/**`,
-  `src/core/doctor*`), maintenance (`src/core/maintenance/**`), admin
-  (`src/commands/admin*.ts`, `src/core/admin/**`), migrations
-  (`src/core/migrate.ts`, `src/core/schema-migrations/**`,
-  `src/commands/migrations/**`) and `test/`; an import of `scopedRead` from
-  outside engine-sql, the façades and `test/`; or a namespace, dynamic or
-  `require` import of `brands.ts` from outside that `scopedRead` list.
-  `src/core/ops/**`, the MCP-facing surface, is always denied. Take the
-  branded executor from the engine façade instead.
-
-The allowlists live in the script. Fixtures:
-`test/fixtures/guards/check-engine-sql-brands.ts/`; forms are driven in
-`test/scripts/engine-sql-brands.test.ts`.
-
-#### Retired-phrase guard
-
-`scripts/check-retired-phrases.sh` (`bun run check:retired-phrases`, in
-`bun run verify`, under a second) keeps the instructions agents follow
-literally in step with refactor wave 1. It greps `CLAUDE.md`, `AGENTS.md`,
-`CONTRIBUTING.md`, `docs/` and `skills/` for the contributor-workflow phrases
-the wave retired: the old migrations-array wording and appending to it, the
-rule that every engine method is written twice, the CLI switch-case step, the
-migrate.ts region policy, and schema text listed as a hand-synced pair of
-`schema.sql` and the PGLite schema module. The patterns and the current
-instruction for each live in the script's `RETIRED` table. Historical records
-may quote them and are exempt: `docs/designs/`, `docs/test-audit/`,
-`docs/incidents/`, `docs/plans/`, `docs/proposals/`, `docs/research/`,
-`docs/issues/`, `docs/superpowers/`, `docs/migrations/`, `skills/migrations/`
-and the wave 1 porting kit (`docs/architecture/wave-1-*`); `CHANGELOG.md` is
-not scanned. Each hit prints `FAIL: <file:line> retired phrase "<match>"`,
-then `Why:`, `Fix:` with the current instruction, and `See:`. The fix is to
-rewrite the sentence to the current workflow, never to exempt the file. To
-retire another phrase, add a row to `RETIRED`. Fixtures:
-`test/fixtures/guards/check-retired-phrases.sh/` (one `bad-<location>` tree per
-scanned location); every pattern and the exemptions are driven in
-`test/scripts/check-retired-phrases.test.ts`.
-
-#### Bash 3.2 parse guard
-
-macOS ships GNU bash 3.2.57 as `/bin/bash`, and its parser rejects shapes
-bash 5 accepts. The one that broke every Mac (#5810) is a heredoc inside
-`$(...)` whose body holds an odd quote. `scripts/check-bash32.sh`
-(`bun run check:bash32`) runs the real 3.2 parser, `bash -n`, over every
-tracked `*.sh` except the guard fixtures under `test/fixtures/guards/`. It
-uses the first parser available: `GBRAIN_BASH32=<path>` (a bash 3.x binary),
-`/bin/bash` when it is bash 3.x (stock macOS), or the digest-pinned `bash:3.2`
-Docker image (`GBRAIN_BASH32=docker` forces the image). With none it prints
-one skip line and exits 0; `GBRAIN_TEST_BASH32_REQUIRE=1` makes that exit 2. Each
-failure prints `FAIL: <file:line>`, `Why:` (macOS `/bin/bash` is 3.2), `Fix:`
-(read heredoc text with `IFS= read -r -d '' VAR <<'EOF' || true`) and `See:`.
-To reproduce one file by hand:
-`docker run --rm -v "$PWD":/w -w /w bash:3.2 bash -n <file>`.
-
-The guard checks parsing only. It is not in `bun run verify`, which must not
-need Docker. The `test.yml` verify job runs it with `GBRAIN_TEST_BASH32_REQUIRE=1`
-together with `test/scripts/check-bash32.test.ts`, whose real-parser cases
-feed it the `test/fixtures/guards/check-bash32.sh/{bad,good}` trees. The
-macOS 26 job runs it under `/bin/bash` and then runs `bun run verify` there,
-which covers bash-4 runtime features the parser cannot see.
+The guard registry, its self-test and every source guard it runs (layering, write-path models, durable flush, Windows hidden console, engine-sql, page body readers, retired phrases, bash 3.2) are in [CI guards](ci-guards.md).
 
 ### Placeholder assertions
 
@@ -1071,18 +954,15 @@ general; the authoring gate above owns that.
 `scripts/check-function-size.ts` (`bun run check:function-size`, in
 `bun run verify`, about 1.5 s) measures every function-like node in
 `src/**/*.ts` except `*.generated.ts` and `.d.ts` with the TypeScript compiler
-API: function declarations, methods, constructors, accessors, arrow functions
-and function expressions, including object-literal and class-property forms.
-A nested function is measured on its own, and its lines also count toward the
-function that contains it. Code under `test/` is out of scope.
+API, every function form included. A nested function is measured on its own
+and also counts toward its parent. Code under `test/` is out of scope.
 
 `scripts/function-size-baseline.tsv` holds one row per function over 300
 lines: `path`, `name`, `lines`, `justification`. The name is a path built from
 declarations, property names and call context, never line numbers, so edits
 above a function do not touch its row: `PGLiteEngine.initSchema`,
-`runServeHttp>app.post('/mcp')`, `MIGRATIONS[v131].handler`. `>` enters a
-function, `.` a member, `=` a call whose result is bound, and a repeated key
-gets a `#2` ordinal. The guard fails when a function over 300 lines has no
+`runServeHttp>app.post('/mcp')`, `MIGRATIONS[v131].handler` (key grammar in the
+script header). The guard fails when a function over 300 lines has no
 row, a baselined function grows, a baselined function drops to 300 lines or
 fewer (remove the row), a row has more than 50 lines of stale slack (lower
 it), a row names a function that no longer exists, or a row is malformed,
@@ -1094,16 +974,30 @@ raise.
 Each failure prints `FAIL: <file:line> <what>` with the computed key, then one
 `Why:` / `Fix:` / `See:` block. The fix is extraction: move a cohesive block
 into a named helper or sibling module (phase, stage or handler-table pattern).
-After a move-only commit changes a function's key, run
-`bun scripts/check-function-size.ts --transfer`. It rewrites a missing row to
-the one unbaselined over-limit function whose whitespace-normalized text is
-identical to the old function at `HEAD` (`--from <ref>` for another base),
-apart from an added leading `export` and module specifiers re-relativized to
-the new directory (each resolved against its own file, so a retargeted
-specifier still refuses), keeping lines and justification, and leaves
-everything else for review.
+After a move-only commit changes a function's key,
+`bun scripts/check-function-size.ts --transfer` moves the row to the
+verified identical function (rules in the script header).
 Fixtures: `test/fixtures/guards/check-function-size.ts/{bad,good}`; every rule
 is driven in `test/scripts/check-function-size.test.ts`.
+
+### Pathological states
+
+`test/pathological/` holds one file per GBRA-130 inventory row,
+`<row>-<short-name>.test.ts`. `catalogue.ts` maps each `ISOLATE_SITES` key
+(`src/core/item-failure.ts`) to its file, item-case and run-case titles;
+`sites.test.ts` enforces it. `harness.ts` asserts the unit was not aborted
+(`expectUnitNotAborted`), the bad item has a typed code and fix
+(`expectItemFailure`) and nothing else changed (`snapshotItems`,
+`expectOthersUnchanged`; `expectProgress` names siblings that must move). The run
+case injects `runScopedErrors()` and expects a stop with no hold.
+`pathologicalArms()` is PGLite always plus Postgres with `DATABASE_URL`; list
+Postgres-arm files in `test/postgres-unit-arms.txt`.
+
+`bun run check:item-allowlist-catches` (verify) counts catches in a loop body or
+`.forEach`/`.map` callback that test the caught error's code against a set, list or
+literal and rethrow it. Per-file counts in `scripts/item-allowlist-catches-baseline.tsv`
+only shrink; stale, empty or malformed rows fail. `--update` rewrites it after a
+shrink; a raised row fails review. Rules and blind spots: script header.
 
 ### SyncRun state guard
 
@@ -1247,7 +1141,7 @@ there even though they pass on Linux and macOS.
 
 ### CI vs local: intentionally divergent file sets
 
-- **CI matrix** (`.github/workflows/test.yml`) runs `scripts/test-shard.sh` across 8 shards partitioned by weight-aware LPT bin-packing (`scripts/sharding.ts`; unweighted files get the p75 weight) and includes `*.slow.test.ts` files without a dedicated job, plus keyless-allowlisted `evals/**/*.test.ts` (`test/scripts/evals-collection.test.ts`). Shards keep planned file order (`test-shard.sh --dry-run-list <i> 8`) and print their predicted weight (`sharding.ts --sum`). Every Bun job activates the PGLite schema snapshot (built in-runner, cached across jobs; the runner's hash check is authoritative). Serial files run across four `serial-tests` workers via `bun run test:serial`; `verify` and the BrainBench memory-conformance gate (`scripts/ci-brainbench-gate.sh`, compared against `evals/brainbench/baselines/main.json`) have their own jobs, all aggregated by `test-status`. `e2e.yml` aggregates through `e2e-status`, with jsonb-parity gating Tier 2's token spend; scheduled runs also require the full-corpus lanes. Both aggregates reject failures, cancellations and unexpected skips, and successful test results are never reused. CI is the ground truth for "did everything pass."
+- **CI matrix** (`.github/workflows/test.yml`) runs 46 `scripts/test-shard.sh` shards, two per runner, split by weight-aware LPT bin-packing (`scripts/sharding.ts`; unweighted files get the p75 weight; files that peak at 2.5 GB resident alone, `MEMORY_HEAVY_UNIT_FILES`, go to different runners first) and includes `*.slow.test.ts` files without a dedicated job, plus keyless-allowlisted `evals/**/*.test.ts` (`test/scripts/evals-collection.test.ts`). Shards keep planned file order (`test-shard.sh --dry-run-list <i> 18`) and print their predicted weight (`sharding.ts --sum`). Every Bun job activates the PGLite schema snapshot (built in-runner, cached across jobs; the runner's hash check is authoritative). Serial files run across four `serial-tests` workers via `bun run test:serial`; `verify`, `typecheck` and the BrainBench memory-conformance gate (`scripts/ci-brainbench-gate.sh`, compared against `evals/brainbench/baselines/main.json`) have their own jobs, all aggregated by `test-status`. `e2e.yml` aggregates through `e2e-status`, with jsonb-parity gating Tier 2's token spend; scheduled runs also require the full-corpus lanes. Both aggregates reject failures, cancellations and unexpected skips. Only a master push and the remote gate reuse results: those of a passed full run of the exact tree (`scripts/ci-reuse.ts`). CI is the ground truth for "did everything pass."
 - **Local fast loop** (`scripts/run-unit-shard.sh` via the parallel wrapper) uses the same weighted partitioner as CI and EXCLUDES `*.slow.test.ts` AND `*.serial.test.ts`. Each shard runs its complete ordered selection with a fresh Bun process per file, without adding workers. Later groups still run after failures; missing summaries or file-completion evidence fail the shard. Local trades coverage for inner-loop speed; CI catches what local skips.
 
 `test/scripts/run-unit-shard.test.ts` pins what the local loop includes, and
@@ -1264,8 +1158,8 @@ Line coverage is opt-in via `COVERAGE_DIR`: when set, the shell lanes
 pass `--coverage --coverage-reporter=lcov` to Bun; when unset, the exec line
 matches a non-coverage run. Every Bun process gets its own coverage
 directory (`$COVERAGE_DIR/shard`, `serial-$idx`, `e2e-$idx`) because a reused
-directory overwrites `lcov.info`. Shards pass all paths to one Bun process;
-argument overflow fails loudly. Each coverage invocation atomically
+directory silently overwrites `lcov.info`; the shard runner pins xargs to one
+batch so an argv overflow fails loudly. Each coverage invocation atomically
 creates its own `COVERAGE_DIR` and refuses an existing one, so a rerun needs a
 new path and cannot inherit another run's output. A green lane writes
 `$COVERAGE_DIR/lane-manifest.json` (`{lane, sha, lcovCount, complete}`); a red
@@ -1279,8 +1173,8 @@ normalizes `COVERAGE_DIR` to an absolute path before moving `HOME`, and
 coverage lane). Both names avoid the `GBRAIN_` prefix so the env scrub keeps
 them.
 
-**Two corpora.** `prCorpus` is the 14 coverage-collecting lanes in
-`test.yml` (8 unit shards, 4 serial partitions, `slow-entity-resolve-perf` and
+**Two corpora.** `prCorpus` is the 70 coverage-collecting lanes in
+`test.yml` (64 unit shards, 4 serial partitions, `slow-entity-resolve-perf` and
 `slow-brainbench-e2e`), identical on every PR; the gates run against it.
 `fullCorpus` is the nightly (or manual `full_corpus=true`) set in `e2e.yml`:
 `coverage-full-{unit,serial,slow,e2e}` plus `coverage-full-report`, every lane
@@ -1329,9 +1223,9 @@ writes it, and `--promote` flips `provisional: false` at graduation.
 `coverage-report` job merges them, renders `scripts/render-coverage-summary.ts`
 (with behavioral-vs-structural counts from `scripts/structural-suites.tsv`) to
 the step summary, and runs both gates with `COVERAGE_GATE_ENFORCE: '0'`. It is
-not in `test-status` needs until the gate graduates. Test results are never
-cached. `e2e-status` requires the four `coverage-full-*` execution lanes on
-scheduled runs; only the percentages stay advisory.
+not in `test-status` needs until the gate graduates. `e2e-status` requires the
+four `coverage-full-*` execution lanes on scheduled runs; only the percentages
+stay advisory.
 
 **Bun caveats.** Bun emits line records only, so function coverage is
 informational. There is no subprocess coverage: code reached only through
@@ -1340,10 +1234,10 @@ spawned CLI processes undercounts, and `src/cli.ts` carries a permanent
 record; the summary lists those as a count and a sorted list, never a
 percentage.
 
-**Local smoke** (one shard of ten; this checks the plumbing, not the number):
+**Local smoke** (one shard of 64; this checks the plumbing, not the number):
 
 ```bash
-COVERAGE_DIR=$PWD/.coverage bash scripts/test-shard.sh 1 10 \
+COVERAGE_DIR=$PWD/.coverage bash scripts/test-shard.sh 1 64 \
   && bun scripts/merge-lcov.ts --out-lcov .coverage/merged.lcov --out-json .coverage/summary.json .coverage \
   && bun scripts/render-coverage-summary.ts --summary .coverage/summary.json --structural scripts/structural-suites.tsv
 ```
@@ -1352,7 +1246,7 @@ COVERAGE_DIR=$PWD/.coverage bash scripts/test-shard.sh 1 10 \
 
 When `bun run test` finds any failure, the wrapper:
 
-1. Writes failure blocks (each prefixed with `--- shard N: <test name> ---`) to `.context/test-failures.log` (workspace-local, gitignored). On systems without a writable `.context/`, falls back to `/tmp/gbrain-test-failures.log`.
+1. Writes one block per failing test (source, error, Expected/Received diff, then `--- shard N: (fail) <test name>`) to the gitignored `.context/test-failures.log`, or to `/tmp/gbrain-test-failures.log` when `.context/` is not writable.
 2. Prints a loud stderr banner with the absolute log path, plus the last 30 lines of the failure log inlined. Banner survives `| head` / `| tail` / agent-side log truncation.
 3. Writes a one-line-per-shard summary to `.context/test-summary.txt` (`shard N/M: pass=X fail=Y skip=Z rc=W`).
 4. Exits non-zero. Empty failure log + non-zero exit = infrastructure problem (wedged shard, killed child); the banner says so.
@@ -1368,10 +1262,11 @@ Triage rule: a `warn-pass` EXIT-HANG line in `.context/test-summary.txt` is NOT 
 
 - `*.test.ts`: the parallel unit loop.
 - `*.slow.test.ts`: `bun run test:slow` only (intentional cold-path or long workloads that would dominate the fast loop). In CI they run in named slow jobs or inside the unit shards.
-- `*.serial.test.ts`: `bun run test:serial` after the parallel pass, one Bun process per file (`--max-concurrency=1` in a shared process still leaks `mock.module` through the module registry), with those processes pooled. Each file is listed with its class and reason in `scripts/serial-files.tsv` (see [When to quarantine](#when-to-quarantine-instead-of-fix)); machine-global files (launchd/cron) run on the sequential `EXCLUSIVE_FILES` lane, at most three. Do not put parallelism back on a serial file without fixing the contention root cause.
+- `*.serial.test.ts`: `bun run test:serial` after the parallel pass, one Bun process per file (`--max-concurrency=1` in a shared process still leaks `mock.module` through the module registry), with those processes pooled. Each file is listed with its class and reason in `scripts/serial-files.tsv` (see [When to quarantine](#when-to-quarantine-instead-of-fix)); machine-global or timing-bound files run on the sequential `EXCLUSIVE_FILES` lane, at most four. Do not put parallelism back on a serial file without fixing the contention root cause.
 - `test/e2e/*.test.ts`: real-Postgres E2E, skipped when `DATABASE_URL` is unset. `test/phantom-redirect-engine-parity.test.ts` also rides this lane (its PGLite arm lives in `test/`; its Postgres arm needs a `DATABASE_URL` lane). `run-e2e.sh` wraps each file in a hard outer timeout (default 180s, `GBRAIN_E2E_FILE_TIMEOUT=<seconds>` overrides) because a blocking PGLite WASM call can outlive Bun's timer-based `--timeout`; LLM-bound Tier 2 files get four times the cap.
 - `tests/heavy/*.sh`: ops-shape shell scripts (pg_upgrade matrix, RSS budget, read latency under sync, sync lock regression) costing minutes; `bun run test:heavy` or the nightly `heavy-tests.yml`. Files prefixed `_` are helpers the runner skips. `tests/heavy/README.md` says when a script belongs here instead of `*.slow.test.ts`.
 - `test/fuzz/*.test.ts`: property-based fuzzing in the default loop (about 3s). Targets in `pure-validators.test.ts` must pass `scripts/check-fuzz-purity.sh` (in `verify`), which bundles each target and rejects `node:fs`, `node:child_process` and engine imports; others live in `mixed-validators.test.ts` or `filesystem-validators.test.ts`.
+- `test/dtu/*.test.ts`: loopback HTTP digital twin E2E suites in the default parallel unit loop (no Docker/Postgres or paid API keys). Twins under `test/dtu/twins/` and contract validators under `test/dtu/contracts/` exercise real HTTP paths via `GBRAIN_GOOGLE_API_BASE_URL` (strict `http://127.0.0.1` / `http://[::1]` origin in `src/core/google/base-url.ts`) and `OPENAI_BASE_URL`; set `DTU_ARTIFACT_DIR` to emit repeatable JSON + Markdown run artifacts (`test/dtu/artifacts.ts`).
 
 The taxonomy above is LANE-based (where a test runs). A second, orthogonal axis is INTENT:
 
@@ -1437,9 +1332,10 @@ cross-subsystem duplicate entries, and byte caps for the entry docs and referenc
 | **R2** | `mock.module(...)` anywhere in the file | `*.serial.test.ts` |
 | **R3** | `new PGLiteEngine(` outside ~50 lines after a `beforeAll(` line | The canonical block (below) in `beforeAll(` |
 | **R4** | `new PGLiteEngine(` without `engine.disconnect(` in an `afterAll(` block | `afterAll(() => engine.disconnect())` |
-| **R5** | `configureGateway(` with no `resetGateway(` (comments ignored): the global gateway leaks to later files | `afterAll(() => resetGateway())`; a child-script-only call takes `isolation-lint: R5-subprocess-only` |
+| **R5** | `configureGateway(` with no `resetGateway(`: the gateway leaks to later files | `afterAll(() => resetGateway())`; a child-script-only call takes `isolation-lint: R5-subprocess-only` |
 | **R6** | `currentExitCode(` with no verdict reset outside an after-hook | `beforeEach(() => _resetCliExitVerdictForTests())` |
-| **R7** | `__unconfigureGatewayForTests(` or `_clearGatewayForTests(` with no `resetGateway(` in an `afterEach`/`afterAll` hook (comments ignored): an empty gateway leaks into the next file, and an inline restore does not survive a throw or a `-t` filter | `afterEach(() => resetGateway())` (#6514) |
+| **R7** | `__unconfigureGatewayForTests(` or `_clearGatewayForTests(` with no `resetGateway(` in an after-hook: an inline restore does not survive a throw or a `-t` filter | `afterEach(() => resetGateway())` (#6514) |
+| **R9** | A process-global hook (see the script) with no undo in an after-hook | Its undo in `afterEach` |
 
 Files that violated these rules at the lint baseline are listed in `scripts/check-test-isolation.allowlist`. **The allow-list MUST shrink over time**: never add entries.
 
@@ -1599,8 +1495,8 @@ tests never read or clobber the operator's `~/.gbrain`. `GBRAIN_HOME` is a
 parent directory and `.gbrain` is appended (`config.ts:configDir()`).
 Subprocess-spawning tests set both `HOME` and `GBRAIN_HOME` in the child env
 (`HOME` alone loses to the inherited preload value, and in-process `HOME`
-mutation loses to Bun's cached `os.homedir()`). The unit and slow wrappers
-strip an ambient `GBRAIN_HOME` at their boundary; the E2E wrapper sets its own.
+mutation loses to Bun's cached `os.homedir()`). Local unit/slow wrappers
+strip ambient `GBRAIN_HOME`; `test-shard.sh` (per-shard temp dir) and E2E set theirs.
 `GBRAIN_DEBUG_PRELOAD=1` prints the allocated home. Installer fixtures never
 delete `GBRAIN_HOME` to test a fallback against the operator's home: they spawn
 a disposable child with `HOME` set before Bun starts.
@@ -1656,6 +1552,13 @@ the keys and run them.
 When asked to "run all E2E tests" or "run tests", that means ALL tiers:
 - Tier 1: `bun run test:e2e` (mechanical, sync, upgrade — no API keys needed)
 - Tier 2: `test/e2e/skills.test.ts` (requires OpenAI + Anthropic + openclaw CLI)
+- OpenClaw skill resolver: `test/e2e/openclaw-skill-resolver-real.test.ts` (keyless; needs the
+  openclaw CLI, from `GBRAIN_TEST_OPENCLAW_SKILL_BIN` or PATH). It drives the resolver plugin through a
+  real gateway, Telegram channel turns and cron turns included. CI runs it in e2e.yml's
+  `openclaw-skill-resolver` job (full-corpus profile, one cell per OpenClaw version); the
+  labelled-set bench is `scripts/bench/openclaw-skill-resolver-real.ts`, run by hand
+  (workflow_dispatch) after a resolver change through `openclaw-skill-resolver-bench.yml`.
+  It has no schedule.
 - Always spin up the test DB, source zshrc, run everything, tear down.
 
 Real-agent door suites (`test/e2e/install-real-*.serial.test.ts`) run in
@@ -1705,9 +1608,9 @@ skipping with "DATABASE_URL unset" is a silent regression, not caution.
    docker run -d --name gbrain-test-pg \
      -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
      -e POSTGRES_DB=gbrain_test \
-     -p PORT:5432 pgvector/pgvector:pg16
+     -p 127.0.0.1:PORT:5432 pgvector/pgvector:pg16
    ```
-   Wait for ready: `docker exec gbrain-test-pg pg_isready -U postgres`
+   Ready check: `docker exec gbrain-test-pg pg_isready -U postgres`
 4. **Bootstrap the schema** (required — fresh containers have no `oauth_clients`,
    `mcp_request_log`, `pages` etc.; tests like `serve-http-oauth.test.ts` will fail
    with `relation "oauth_clients" does not exist` if you skip this):
@@ -1749,7 +1652,7 @@ existing fence and timeline suites.
 
 `test/guarded-http.test.ts` and `test/guarded-http-tls.serial.test.ts` cover DNS,
 TLS identity and ports, redirects, deadlines, body limits, and cleanup. CI runs
-these boundaries on Bun 1.4.0 and 1.4.3, audits root and admin dependencies, and
+these boundaries on Bun 1.4.4, audits root and admin dependencies, and
 executes `scripts/test-gitleaks-config.sh` to prove fixture exceptions still
 report an unrelated secret in the same file. `scripts/scan-worktree-secrets.sh`
 scans tracked files plus new files eligible for commit; tracked ignored files

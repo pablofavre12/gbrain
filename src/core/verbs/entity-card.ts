@@ -1,5 +1,4 @@
 import { pageAclFilter } from '../search/page-acl.ts';
-import { listOpenLoops } from '../loops/loops-store.ts';
 /**
  * MEMORY_VERBS v1 — `entity(name)` card builder (zero LLM, p99 < 100ms).
  *
@@ -14,48 +13,64 @@ import { listOpenLoops } from '../loops/loops-store.ts';
  * transcript/note containers; otherwise ties break on GREATEST(updated_at,
  * last_retrieved_at) — "last_touched" is the card's OUTPUT name, not a
  * column. Multi-hit → best match wins, runners-up land in `suggestions`.
- * Miss → `found: false` + keyword near-misses with create_safety hints. NEVER
- * throws for data reasons; each arm is guarded so a pre-page_aliases brain
- * still resolves via arm 2 (same posture as the shipped reflex).
+ * Miss → `found: false` + keyword near-misses with create_safety hints. A
+ * missing name never throws; a pre-page_aliases brain still resolves via arm 2
+ * (same posture as the shipped reflex). A lookup read that FAILS is never read
+ * as a miss: it reports `entity_lookup_failed` (a DegradedStageEntry, the
+ * shape search uses) beside whatever the remaining arms found, and the Rust
+ * engine's typed capability refusal passes through untouched.
  *
  * Privacy: `summary` runs through safeSynopsis (the get_page fence boundary);
  * facts respect visibility for remote callers (world-only).
  */
 
-import { annotateTemporalRow, temporalLinkJoinSql, TEMPORAL_LINK_SELECT_SQL, type TemporalAnnotation } from '../link-validity.ts';
+import { annotateTemporalRow, LIVENESS_EXEMPT_LINK_TYPES, temporalLinkJoinSql, TEMPORAL_LINK_SELECT_SQL, type TemporalAnnotation } from '../link-validity.ts';
 import type { BrainEngine, FactRow } from '../engine.ts';
 import type { TrustTier } from '../trust/tier.ts';
 import type { ReadEligibility } from '../eligibility/policy.ts';
-import { trustFields } from '../eligibility/labels.ts';
+import { trustFields, type TrustFields } from '../eligibility/labels.ts';
 import { isQuarantined } from '../quarantine.ts';
 import { loadPageTrust } from '../eligibility/stamp.ts';
+import { storedEdge, worldLinkContexts } from '../eligibility/fence-overlay.ts';
+import { projectionEligibleSql } from '../eligibility/sql.ts';
 import { loadRelationshipNotes, relationshipNoteKey } from '../link-relationship-notes.ts';
 import { pageReadFilter } from '../search/read-policy-sql.ts';
 import { normalizeAlias } from '../search/alias-normalize.ts';
-import { slugify } from '../entities/resolve.ts';
+import { isIdentityEntity, slugify } from '../entities/resolve.ts';
+import { lookupReadFailed, nameVariantsEnabled, readPossibleDuplicates, resolveNameVariant, type PossibleDuplicate } from './entity-variants.ts';
+import { readTextMentions, type TextMentions } from './entity-text-mentions.ts';
+import type { NameMatchKind } from '../entities/name-variants.ts';
+import { exactMatchPreference } from '../entities/exact-match-preference.ts';
 import { safeSynopsis } from '../context/retrieval-reflex.ts';
 import { stampEvidence, markKeywordHits } from '../search/evidence.ts';
-import type { Link, SearchResult } from '../types.ts';
+import type { DegradedStageEntry, Link, SearchResult } from '../types.ts';
+import { isMissingSchemaObject } from '../utils.ts';
 import type { NewerMentions } from '../mentions/newer-mentions.ts';
 import { linkableTypesFor, loadLinkableTypes, loadSourcePack, readMentionPolicy, type MentionPolicy, type PackTypes } from '../mentions/policy.ts';
 import { readMentionCoverage, type MentionCoverage } from '../mentions/coverage.ts';
 import { encodeCursor, readReferrerGroups, PAGE_DEFAULT_LIMIT, type ReferenceRow } from '../mentions/referrers.ts';
+import { readRowReferences, referencesUnavailableNotice, type RecordGroupView, type ReferencesUnavailable, type RowReferences } from './entity-references.ts';
+import type { Notice } from '../agent-output.ts';
 import { readCardIdentity, type CardIdentity } from './entity-card-identity.ts';
 import { factEntitySlugs } from '../mentions/siblings.ts';
-import { boundedPrefixSql, overlaidBoundedRows } from '../page-window/bounded-lead.ts';
+import { applySlotEnds } from '../search/slot-ends.ts';
+import { boundedBodyPrefixSql, overlaidBoundedRows } from '../page-window/bounded-lead.ts';
+import { rethrowCapabilityRefusal } from '../engine-capability-refusal.ts';
 
 const EDGE_CAP = 10;
 const OPEN_THREADS_CAP = 3;
 const OPEN_THREAD_TIMELINE_WINDOW_DAYS = 90;
 const SUGGESTION_CAP = 3;
+/** Keyword hits read for near-miss suggestions before keeping entity pages only. */
+const NEAR_MISS_POOL = 20;
 const FACT_FETCH_CAP = 100;
-const RECENT_FACTS_CAP = 5;
+export const RECENT_FACTS_CAP = 5;
 
 export interface EntityCardEdge {
   type: string;
   direction: 'out' | 'in';
   slug: string;
-  context: string | null;
+  context?: string | null;
   /** Relationship status today: live, ended, ended_unknown_date, event, reference, … */
   status?: string;
   /** Latest stint bounds (YYYY-MM-DD) when the relationship has dated evidence. */
@@ -80,10 +95,15 @@ export interface EntityOpenThread {
   /** #5575 A6 (additive): the trust tier and short origin of the fact or timeline row behind the thread. */
   trust_tier?: TrustTier;
   origin?: string;
+  /** Additive page identity on timeline-backed threads so lifted lists (context_pack.open_threads, delta.threads) keep page-level provenance and guest stamps. */
+  slug?: string;
+  source_id?: string;
+  guest?: TrustFields['guest'];
 }
 
 export interface EntityCard {
-  entity: { slug: string; title: string; type: string | null };
+  /** #6723: `source_id` is the source the page lives in; (source_id, slug) is the entity's identity. */
+  entity: { slug: string; title: string; type: string | null; source_id: string };
   /** page_aliases reverse lookup (normalized forms). Empty on pre-migration brains. */
   aka: string[];
   /** Privacy-safe synopsis — same fence boundary as get_page. */
@@ -109,12 +129,23 @@ export interface EntityCard {
    * a relationship that ended. Absent when there is nothing to say.
    */
   relationship_note?: string;
+  /** F3: this page's own frontmatter `status` (a string up to 40 characters), only when set. `context_pack` cards only. */
+  page_status?: string;
   /** Pages dated after this page that mention it, newest first, bounded. `context_pack` cards only (mentions/newer-mentions.ts). */
   newer_mentions?: NewerMentions;
   /** Distinct pages with any inbound link (every link source, mentions included). `entity` verb only. */
   referenced_by_count?: number;
   /** Those pages grouped by pack-canonical type, newest first; capped per group and per card. `entity` verb only. */
   referenced_by?: ReferenceGroupView[];
+  /**
+   * The referring pages of the enrolled record types (`entity.record_types`), one group per type, newest page date first
+   * (the order never says which record governs). `entity` and `context_pack` only, and only when types are enrolled.
+   */
+  records?: RecordGroupView[];
+  /** `context_pack` cards: the same reference fields for each identity sibling, side by side, never merged. */
+  sibling_records?: Array<{ slug: string; title: string } & RowReferences>;
+  /** The reference count and records could not be read (deadline or failure); unread, not empty. */
+  references_unavailable?: ReferencesUnavailable;
   /** Whether every page in this source has been scanned for this entity's names. `entity` verb only. */
   coverage?: MentionCoverage;
   /** Parallel to `aka`: each entry's origin (frontmatter, declared, subject) and the page that declares it. `entity` verb only. */
@@ -134,6 +165,12 @@ export interface EntityCard {
   quarantined?: true;
   /** #5575 CEO-20 (additive): the entity page carries an unconfirmed instruction-family write-gate flag. */
   unconfirmed?: true;
+  /** #7160 (additive): the card resolved through a name variant (nickname, initial, title, reordering, typo or surname), not an exact name. */
+  match?: EntityNameMatch;
+  /** #7160 (additive): title-prefixed person pages that likely name the same person (reported only, never merged). `entity` verb only. */
+  possible_duplicates?: PossibleDuplicate[];
+  /** #7161 (additive): on a card with no backlinks and no facts while mention coverage is incomplete, pages whose text contains the title (unlinked text matches, newest first). `entity` verb only. */
+  text_mentions?: TextMentions;
 }
 
 export interface ReferenceGroupView {
@@ -144,10 +181,19 @@ export interface ReferenceGroupView {
   next?: { tool: 'get_backlinks'; arguments: Record<string, unknown>; requires_surface?: 'starter' };
 }
 
+/** #7160: how a name-variant arm matched (absent on alias, exact and suffix hits). */
+export interface EntityNameMatch {
+  kind: NameMatchKind;
+  /** The name as asked. */
+  via: string;
+}
+
 export interface EntitySuggestion {
   slug: string;
   title: string;
   create_safety: string;
+  /** #6723: the source the suggested page lives in. */
+  source_id?: string;
 }
 
 export interface EntityCardResult {
@@ -156,18 +202,47 @@ export interface EntityCardResult {
   suggestions?: EntitySuggestion[];
   /** On a miss with `includeReferences`: the source's mention coverage (a miss may be a not-yet-indexed name). */
   coverage?: MentionCoverage;
+  /** #7161: on a miss with `includeReferences`, pages whose text contains the name (unlinked text matches, newest first). */
+  text_mentions?: TextMentions;
+  /** #7160: on a miss, the name matched several entity pages as a variant (listed in suggestions); pick one rather than create a page. */
+  ambiguous?: true;
+  /** Internal marker: exact matches existed but every one was quarantined/withheld; callers must not fall back to keyword search. */
+  withheld?: true;
+  /** #6723: the source of the resolved page (absent on a miss). */
+  source_id?: string;
+  /** A lookup read failed (`entity_lookup_failed`): a miss or a hit here is not proof the entity is absent or the best match. */
+  degraded?: DegradedStageEntry[];
+  /**
+   * #6724: the full fact rows the card read (newest first, visibility and
+   * eligibility already applied), for context_pack's `entity_facts`. Never part
+   * of the card: the `entity` verb does not return it.
+   */
+  factRows?: FactRow[];
 }
 
 export interface EntityCardOpts {
   aclSubjectIds?: string[];
   remote: boolean;
   /**
+   * GST-2957: the reader's OperationContext.remote, for the edges' stored link contexts (worldLinkContexts). context_pack
+   * builds cards with `remote` set for any caller without include_private; absent, `remote` stands for it.
+   */
+  readerRemote?: boolean;
+  /**
+   * #6723: the sources to resolve the name in, probed in this order (home
+   * first); the first source with a hit owns the card and every read behind
+   * it. Absent: the positional source alone.
+   */
+  sources?: readonly string[];
+  /**
    * Compute `referenced_by`, `referenced_by_count` and `coverage` (the `entity`
    * verb). Ambient callers (context_pack, delta) leave it off.
    */
   includeReferences?: boolean;
   /** The serving surface ceiling; on `verbs` a continuation names the starter surface. */
-  surfaceCeiling?: 'verbs' | 'starter' | 'full';
+  surfaceCeiling?: 'verbs' | 'core' | 'starter' | 'full';
+  /** Receives the degraded notice when the card's references or records could not be read. */
+  emitNotice?: (n: Notice) => void;
   /**
    * #5575 (ENG-8, CEO-20): the eligibility for the card's facts and timeline
    * rows. Always hides quarantined-page projections and rows awaiting
@@ -182,6 +257,12 @@ export interface EntityCardOpts {
    * the entity verb passes it for remote callers, like get_page.
    */
   omitQuarantined?: boolean;
+  /**
+   * #7160: run the name-variant arm after the precision arms miss. The
+   * `entity` verb and `entity names` ask for it; proactive cards
+   * (context_pack, delta) never resolve a guessed name.
+   */
+  variants?: boolean;
 }
 
 export interface CardPageRow {
@@ -197,6 +278,10 @@ export interface CardPageRow {
   updated_at: Date | string | null;
   last_retrieved_at: Date | string | null;
 }
+
+/** The card's page-row projection over `pages` (bounded body prefix, last retrieval). */
+const CARD_ROW_COLUMNS = `slug, source_id, title, type, frontmatter, ${boundedBodyPrefixSql('pages')} AS compiled_truth, updated_at,
+              GREATEST(last_retrieved_at, (SELECT r.last_retrieved_at FROM page_retrievals r WHERE r.page_id = pages.id)) AS last_retrieved_at`;
 
 /** Resolution arm rank: lower = higher confidence (frozen precedence ladder). */
 const ARM_ALIAS = 0;
@@ -234,22 +319,22 @@ export async function entityLookupScope(engine: BrainEngine, sourceId: string, r
  * page `omitQuarantined` leaves out (no suggestion names it).
  */
 export type EntityCandidates =
-  | { kind: 'hit'; row: CardPageRow; runnersUp: EntitySuggestion[] }
-  | { kind: 'miss'; suggestions: EntitySuggestion[] }
+  | { kind: 'hit'; row: CardPageRow; runnersUp: EntitySuggestion[]; match?: EntityNameMatch }
+  | { kind: 'miss'; suggestions: EntitySuggestion[]; ambiguous?: true }
   | { kind: 'withheld' };
 
-/** Resolve a trimmed, non-empty name to its candidates. Every arm is fail-soft. */
+/** Resolve a trimmed, non-empty name to its candidates. A failed read is reported through `opts.degraded`, never as a miss. */
 export async function selectEntityCandidates(
   engine: BrainEngine,
   sourceId: string,
   trimmed: string,
   scope: EntityLookupScope,
-  opts: { omitQuarantined?: boolean } = {},
+  opts: { omitQuarantined?: boolean; suggest?: boolean; variants?: boolean; degraded?: DegradedStageEntry[] } = {},
 ): Promise<EntityCandidates> {
-  const { privatePagesFilterFragment } = await import('../search/private-visibility.ts');
+  const { privatePagesFilterForCaller } = await import('../search/private-visibility.ts');
   // Predicate text lives ONCE (private-visibility.ts) — both card queries
   // below select `FROM pages` unaliased, so qualify with the table name.
-  const privatePredicate = scope.excludePrivate ? ` AND ${privatePagesFilterFragment('pages')}` : '';
+  const privatePredicate = scope.excludePrivate ? ` AND ${privatePagesFilterForCaller('pages')}` : '';
 
   const norm = normalizeAlias(trimmed);
   const titleLc = trimmed.toLowerCase();
@@ -272,8 +357,12 @@ export async function selectEntityCandidates(
     try {
       const aliasMap = await engine.resolveAliases([norm], { sourceId });
       for (const hit of aliasMap.get(norm) ?? []) consider(hit.slug, ARM_ALIAS);
-    } catch {
-      /* no page_aliases table — degrade to arm 2 [E3] */
+    } catch (err) {
+      // An engine that cannot serve the read refuses the lookup; degrading would print "not found".
+      rethrowCapabilityRefusal(err);
+      // Only the pre-migration brain (no page_aliases table yet) has an empty alias arm by design [E3]; any other
+      // failure leaves the alias arm unread and says so.
+      if (!isMissingSchemaObject(err, 'table', 'page_aliases')) lookupReadFailed(err, opts.degraded);
     }
   }
 
@@ -282,8 +371,7 @@ export async function selectEntityCandidates(
   let rows: CardPageRow[] = [];
   try {
     rows = await engine.executeRaw<CardPageRow>(
-      `SELECT slug, source_id, title, type, frontmatter, ${boundedPrefixSql('compiled_truth')} AS compiled_truth, updated_at,
-              GREATEST(last_retrieved_at, (SELECT r.last_retrieved_at FROM page_retrievals r WHERE r.page_id = pages.id)) AS last_retrieved_at
+      `SELECT ${CARD_ROW_COLUMNS}
          FROM pages
         WHERE deleted_at IS NULL
           AND source_id = $1
@@ -292,7 +380,9 @@ export async function selectEntityCandidates(
              OR slug LIKE $4 )${privatePredicate} AND ($5::text[] IS NULL OR ${pageAclFilter('pages', '$5')})`,
       [sourceId, titleLc, exactSlugs, `%/${slug || trimmed}`, scope.aclSubjectIds ?? null],
     );
-  } catch {
+  } catch (err) {
+    rethrowCapabilityRefusal(err);
+    lookupReadFailed(err, opts.degraded);
     rows = [];
   }
   const rowBySlug = new Map<string, CardPageRow>();
@@ -307,15 +397,16 @@ export async function selectEntityCandidates(
   if (missing.length) {
     try {
       const extra = await engine.executeRaw<CardPageRow>(
-        `SELECT slug, source_id, title, type, frontmatter, ${boundedPrefixSql('compiled_truth')} AS compiled_truth, updated_at,
-              GREATEST(last_retrieved_at, (SELECT r.last_retrieved_at FROM page_retrievals r WHERE r.page_id = pages.id)) AS last_retrieved_at
+        `SELECT ${CARD_ROW_COLUMNS}
            FROM pages
           WHERE deleted_at IS NULL AND source_id = $1 AND slug = ANY($2::text[])${privatePredicate} AND ($3::text[] IS NULL OR ${pageAclFilter('pages', '$3')})`,
         [sourceId, missing, scope.aclSubjectIds ?? null],
       );
       for (const r of extra) rowBySlug.set(r.slug, r);
-    } catch {
-      /* stale alias rows — drop */
+    } catch (err) {
+      rethrowCapabilityRefusal(err);
+      // A stale alias row hydrates to no page (zero rows, no error, dropped above); a read that throws is a failure.
+      lookupReadFailed(err, opts.degraded);
     }
   }
 
@@ -340,7 +431,28 @@ export async function selectEntityCandidates(
     if (live.length === 0) return { kind: 'withheld' };
     candidates.splice(0, candidates.length, ...live);
   }
-  if (candidates.length === 0) return { kind: 'miss', suggestions: await nearMissSuggestions(engine, sourceId, trimmed, scope.excludePrivate, scope.aclSubjectIds) };
+  if (candidates.length === 0) {
+    // #7160: the name-variant arm, after every precision arm missed.
+    const variants = opts.variants && await nameVariantsEnabled(engine)
+      ? await resolveNameVariant<CardPageRow>(engine, sourceId, trimmed, {
+        selectColumns: CARD_ROW_COLUMNS, privatePredicate, entityTypes: scope.entityTypes, omitQuarantined: opts.omitQuarantined,
+        retirementPrivacy: scope.excludePrivate ? 'caller' : 'none', degraded: opts.degraded, aclSubjectIds: scope.aclSubjectIds })
+      : { matches: [] };
+    const variantSuggestions = (matches: typeof variants.matches): EntitySuggestion[] => matches.map(m => ({
+      slug: m.row.slug, title: m.row.title ?? m.row.slug, create_safety: 'exists', source_id: sourceId }));
+    if (variants.hit) {
+      const hit = variants.hit;
+      const [row] = await overlaidBoundedRows(engine, [hit.row]);
+      return { kind: 'hit', row, match: { kind: hit.kind, via: trimmed },
+        runnersUp: variantSuggestions(variants.matches.filter(m => m.row.slug !== hit.row.slug)).slice(0, SUGGESTION_CAP) };
+    }
+    const ambiguous = variants.matches.length > 0 ? { ambiguous: true as const } : {};
+    if (opts.suggest === false) return { kind: 'miss', suggestions: [], ...ambiguous };
+    const seen = new Set<string>();
+    const suggestions = [...variantSuggestions(variants.matches), ...await nearMissSuggestions(engine, sourceId, trimmed, scope)]
+      .filter(x => !seen.has(x.slug) && (seen.add(x.slug), true));
+    return { kind: 'miss', suggestions: suggestions.slice(0, SUGGESTION_CAP), ...ambiguous };
+  }
 
   // Large pages: the hit carries a bounded, withdrawal-overlaid body prefix (its summary and lead read only that).
   const [row] = await overlaidBoundedRows(engine, [candidates[0].row]);
@@ -352,8 +464,47 @@ export async function selectEntityCandidates(
       title: c.row.title ?? c.slug,
       // A page that resolved through the precision arms exists by definition.
       create_safety: 'exists',
+      source_id: sourceId,
     })),
   };
+}
+
+/**
+ * #6723: resolve a name across sources in the given order (home first, then
+ * the rest of the caller's grant). The first source with a hit owns the
+ * result; a source is read with its own lookup scope (pack, linkable types).
+ * Without a hit anywhere, the first source's miss (its near-miss suggestions)
+ * or withheld result is returned. Sources outside the list are never read.
+ */
+export async function selectAcrossSources(
+  engine: BrainEngine,
+  sources: readonly string[],
+  trimmed: string,
+  remote: boolean,
+  opts: { omitQuarantined?: boolean; scopes?: Map<string, Promise<EntityLookupScope>>; variants?: boolean; degraded?: DegradedStageEntry[]; aclSubjectIds?: string[] } = {},
+): Promise<{ sourceId: string; scope: EntityLookupScope; selected: EntityCandidates; anyWithheld?: true }> {
+  let first: { sourceId: string; scope: EntityLookupScope; selected: EntityCandidates } | undefined;
+  let firstWithheld: { sourceId: string; scope: EntityLookupScope; selected: EntityCandidates } | undefined;
+  const variantHits: Array<{ sourceId: string; scope: EntityLookupScope; selected: Extract<EntityCandidates, { kind: 'hit' }> }> = [];
+  let variantAmbiguous = false;
+  for (const sourceId of sources) {
+    if (opts.scopes && !opts.scopes.has(sourceId)) opts.scopes.set(sourceId, entityLookupScope(engine, sourceId, remote, opts.aclSubjectIds));
+    const scope = await (opts.scopes?.get(sourceId) ?? entityLookupScope(engine, sourceId, remote, opts.aclSubjectIds));
+    const selected = await selectEntityCandidates(engine, sourceId, trimmed, scope, { omitQuarantined: opts.omitQuarantined, suggest: first === undefined, variants: opts.variants, degraded: opts.degraded });
+    // #7160: an exact hit in any source beats a name-variant guess, and a guess must be unique across every source read.
+    if (selected.kind === 'hit' && !selected.match) return { sourceId, scope, selected };
+    if (selected.kind === 'hit') variantHits.push({ sourceId, scope, selected });
+    if (selected.kind === 'miss' && selected.ambiguous) variantAmbiguous = true;
+    if (selected.kind === 'withheld') firstWithheld ??= { sourceId, scope, selected };
+    first ??= { sourceId, scope, selected };
+  }
+  if (variantHits.length === 1 && !variantAmbiguous) return variantHits[0]!;
+  if (variantHits.length && first) {
+    const hitSuggestions = variantHits.map(v => ({ slug: v.selected.row.slug, title: v.selected.row.title ?? v.selected.row.slug, create_safety: 'exists', source_id: v.sourceId }));
+    const rest = first.selected.kind === 'miss' ? first.selected.suggestions : [];
+    return { ...first, selected: { kind: 'miss', ambiguous: true, suggestions: [...hitSuggestions, ...rest].slice(0, SUGGESTION_CAP) } };
+  }
+  return firstWithheld ? { ...first!, anyWithheld: true } : first!;
 }
 
 export async function buildEntityCard(
@@ -366,32 +517,59 @@ export async function buildEntityCard(
   if (!trimmed) return { found: false, suggestions: [] };
 
   // Covers entity, context_pack, and delta (all route through buildEntityCard).
-  const scope = await entityLookupScope(engine, sourceId, opts.remote, opts.aclSubjectIds);
-  const selected = await selectEntityCandidates(engine, sourceId, trimmed, scope, { omitQuarantined: opts.omitQuarantined });
-  if (selected.kind === 'withheld') return { found: false, suggestions: [] };
+  // #6723: the source with the hit owns the card; every read below uses it.
+  const sources = opts.sources?.length ? opts.sources : [sourceId];
+  const lookupDegraded: DegradedStageEntry[] = [];
+  const { sourceId: hitSource, scope, selected, anyWithheld } = await selectAcrossSources(engine, sources, trimmed, opts.remote, { omitQuarantined: opts.omitQuarantined, variants: opts.variants, degraded: lookupDegraded, aclSubjectIds: opts.aclSubjectIds });
+  // A failed lookup read rides every outcome below: the caller must not read a miss (or the best of what was read) as final.
+  const degraded = lookupDegraded.length ? { degraded: lookupDegraded } : {};
+  const withheldFlag = anyWithheld ? { withheld: true as const } : {};
+  if (selected.kind === 'withheld') return { found: false, suggestions: [], withheld: true, ...degraded };
   if (selected.kind === 'miss') {
+    const ambiguous = selected.ambiguous ? { ambiguous: selected.ambiguous } : {};
+    if (!opts.includeReferences) return { found: false, suggestions: selected.suggestions, ...ambiguous, ...withheldFlag, ...degraded };
+    const textMentions = await readTextMentions(engine, sources, trimmed, { remote: opts.remote, excludePrivate: scope.excludePrivate, aclSubjectIds: scope.aclSubjectIds, omitQuarantined: opts.omitQuarantined });
     return {
       found: false, suggestions: selected.suggestions,
-      ...(opts.includeReferences ? { coverage: await readMentionCoverage(engine, [sourceId], { ...scope, sourceId, minTrust: opts.eligibility?.floor, suppressFlagged: opts.eligibility?.suppressFlagged }).catch(() => undefined) } : {}),
+      coverage: await readMentionCoverage(engine, [...sources], { excludePrivate: scope.excludePrivate, aclSubjectIds: scope.aclSubjectIds,
+        minTrust: opts.eligibility?.floor, suppressFlagged: opts.eligibility?.suppressFlagged }).catch(() => undefined),
+      ...(textMentions?.total || textMentions?.unread ? { text_mentions: textMentions } : {}),
+      ...ambiguous,
+      ...withheldFlag,
+      ...degraded,
     };
   }
 
-  const { row, runnersUp } = selected;
-  const card = await assembleCard(engine, sourceId, row, opts.remote, scope.excludePrivate, opts.eligibility ?? {}, scope.aclSubjectIds);
+  const { row, runnersUp, match } = selected;
+  const { card, facts: factRows } = await assembleCard(engine, hitSource, row, opts.remote, scope.excludePrivate, opts.eligibility ?? {}, opts.readerRemote ?? opts.remote, scope.aclSubjectIds);
+  if (match) card.match = match;
   if (opts.includeReferences) {
-    Object.assign(card, await cardReferences(engine, sourceId, row, opts, scope.excludePrivate, scope.entityTypes),
-      await readCardIdentity(engine, sourceId, row, { aclSubjectIds: scope.aclSubjectIds, excludePrivate: scope.excludePrivate, excludeQuarantined: opts.omitQuarantined === true, surfaceCeiling: opts.surfaceCeiling, aka: card.aka }));
+    Object.assign(card, await cardReferences(engine, hitSource, row, opts, scope.excludePrivate, scope.entityTypes),
+      await readCardIdentity(engine, hitSource, row, { aclSubjectIds: scope.aclSubjectIds, excludePrivate: scope.excludePrivate, excludeQuarantined: opts.omitQuarantined === true, surfaceCeiling: opts.surfaceCeiling, aka: card.aka, hideHeld: (await import('../search/private-visibility.ts')).worldOnlyFacts(opts.remote) }));
+    await attachCardRecords(engine, hitSource, card, opts, scope.excludePrivate);
+    if (await nameVariantsEnabled(engine)) {
+      const { privatePagesFilterForCaller } = await import('../search/private-visibility.ts');
+      const duplicates = await readPossibleDuplicates<CardPageRow>(engine, hitSource, row, {
+        selectColumns: CARD_ROW_COLUMNS, entityTypes: scope.entityTypes, omitQuarantined: opts.omitQuarantined,
+        privatePredicate: scope.excludePrivate ? ` AND ${privatePagesFilterForCaller('pages')}` : '',
+        retirementPrivacy: scope.excludePrivate ? 'caller' : 'none', aclSubjectIds: scope.aclSubjectIds });
+      if (duplicates.length) card.possible_duplicates = duplicates;
+    }
+    // #7161: a thin card while mentions are behind may be a stale stub; show where the name appears in text.
+    if (card.backlink_count === 0 && card.active_fact_count === 0 && card.coverage && card.coverage.state !== 'complete') {
+      const textMentions = await readTextMentions(engine, [hitSource], row.title || trimmed,
+        { remote: opts.remote, excludePrivate: scope.excludePrivate, aclSubjectIds: scope.aclSubjectIds, omitQuarantined: opts.omitQuarantined, exclude: [row.slug] });
+      if (textMentions?.total || textMentions?.unread) card.text_mentions = textMentions;
+    }
   }
   return {
     found: true,
     card,
+    source_id: hitSource,
+    factRows,
     ...(runnersUp.length ? { suggestions: runnersUp } : {}),
+    ...degraded,
   };
-}
-
-function exactMatchPreference(row: CardPageRow, exactSlugs: string[], entityTypes: ReadonlySet<string>): number {
-  if (exactSlugs.includes(row.slug)) return 0;
-  return entityTypes.has(row.type ?? '') ? 1 : 2;
 }
 
 /**
@@ -401,7 +579,7 @@ function exactMatchPreference(row: CardPageRow, exactSlugs: string[], entityType
  * read leaves the card without them rather than failing the lookup.
  */
 async function cardReferences(engine: BrainEngine, sourceId: string, row: CardPageRow, opts: EntityCardOpts, excludePrivate: boolean,
-  entityTypes: ReadonlySet<string>): Promise<Pick<EntityCard, 'referenced_by_count' | 'referenced_by' | 'coverage'>> {
+  entityTypes: ReadonlySet<string>): Promise<Pick<EntityCard, 'referenced_by_count' | 'referenced_by' | 'coverage' | 'references_unavailable'>> {
   try {
     const { pack } = await loadLinkableTypes(engine, sourceId);
     const { total, groups } = await readReferrerGroups(engine, { slug: row.slug, sourceId, referrerSources: [sourceId], aclSubjectIds: opts.remote ? opts.aclSubjectIds ?? [] : opts.aclSubjectIds, excludePrivate, pack,
@@ -420,8 +598,22 @@ async function cardReferences(engine: BrainEngine, sourceId: string, row: CardPa
     });
     return { referenced_by_count: total, referenced_by, coverage };
   } catch {
-    return {};
+    opts.emitNotice?.(referencesUnavailableNotice('read_failed'));
+    return { references_unavailable: 'read_failed' };
   }
+}
+
+/** The full card's record view for the page and each identity sibling (records only: the card has its own count). */
+async function attachCardRecords(engine: BrainEngine, sourceId: string, card: EntityCard, opts: EntityCardOpts, excludePrivate: boolean): Promise<void> {
+  const siblings = card.identity_siblings?.pages ?? [];
+  const refs = await readRowReferences(engine, sourceId, [card.entity.slug, ...siblings.map(p => p.slug)].map(slug => ({ slug, sourceId })),
+    { remote: opts.remote, aclSubjectIds: opts.aclSubjectIds, excludePrivate, surfaceCeiling: opts.surfaceCeiling, eligibility: opts.eligibility, surface: 'full_card', emitNotice: opts.emitNotice });
+  const [own, ...rest] = refs.rows;
+  if (own?.records) card.records = own.records;
+  siblings.forEach((p, i) => { if (rest[i]?.records) Object.assign(p, { records: rest[i]!.records }); });
+  if (!own?.references_unavailable || card.references_unavailable) return;
+  card.references_unavailable = own.references_unavailable;
+  if (refs.notice) opts.emitNotice?.(refs.notice);
 }
 
 async function assembleCard(
@@ -431,21 +623,24 @@ async function assembleCard(
   remote: boolean,
   excludePrivate: boolean,
   eligibility: ReadEligibility,
+  readerRemote: boolean,
   aclSubjectIds?: string[],
-): Promise<EntityCard> {
+): Promise<{ card: EntityCard; facts: FactRow[] }> {
   const pageSlug = row.slug;
   const readScope = { sourceId, aclSubjectIds, excludePrivate, minTrust: eligibility.floor, suppressFlagged: eligibility.suppressFlagged };
-  const visibility = remote ? (['world'] as ('private' | 'world')[]) : undefined;
+  const { privateLinkOriginFilterForCaller, privateFactFilterForReader, worldOnlyFacts } = await import('../search/private-visibility.ts');
+  const worldOnly = worldOnlyFacts(remote);
+  const visibility = worldOnly ? (['world'] as ('private' | 'world')[]) : undefined;
   // Facts saved about this entity may sit under a sibling page or the bare subject slug (siblings.ts).
   const factSlugs = await factEntitySlugs(engine, sourceId, pageSlug, { excludePrivate, aclSubjectIds }).catch(() => [pageSlug]);
-  const { privatePagesFilterFragment, privateProvenanceFilterFragment } = await import('../search/private-visibility.ts');
+  // Both endpoints and the edge's origin page pass the reader's whole policy (source, ACL, privacy, trust, liveness).
   const inboundParams: unknown[] = [pageSlug];
   const inboundFrom = pageReadFilter('f', readScope, inboundParams, true);
   const inboundTo = pageReadFilter('t', readScope, inboundParams, true);
   const inboundOrigin = pageReadFilter('origin', readScope, inboundParams, true);
   const inboundPolicy = `${inboundFrom} AND ${inboundTo}
     AND (l.origin_page_id IS NULL OR EXISTS (SELECT 1 FROM pages origin
-      WHERE origin.id = l.origin_page_id AND ${inboundOrigin}))`;
+      WHERE origin.id = l.origin_page_id AND ${inboundOrigin}))${excludePrivate ? ` AND ${privateLinkOriginFilterForCaller('l')}` : ''}`;
 
   const inboundTemporalParams = [...inboundParams];
   const inboundTemporalJoin = temporalLinkJoinSql('l', readScope, inboundTemporalParams);
@@ -466,7 +661,9 @@ async function assembleCard(
   // The referrer must also be live and, for an untrusted caller,
   // readable: the same private-page and private-origin predicates get_backlinks
   // applies, so a private or derived page never surfaces its slug, its
-  // links.context sentence, or a count.
+  // links.context sentence, or a count. An edge whose origin page is deleted
+  // (or, for an untrusted caller, in another source) is left out the same way.
+  let endedFacts = 0;
   const [aka, outLinks, inEdges, backlinkCount, timeline, facts, activeFactCount] = await Promise.all([
     readAka(engine, sourceId, pageSlug),
     engine.getLinks(pageSlug, { ...readScope, ...(remote ? { sourceIds: [sourceId] } : {}), temporal: { status: 'all' } }).catch(() => []),
@@ -478,7 +675,8 @@ async function assembleCard(
            JOIN pages t ON t.id = l.to_page_id
            ${inboundTemporalJoin}
           WHERE t.slug = $1 AND ${inboundPolicy}
-            AND COALESCE(l.link_source, '') <> 'mentions'`,
+            AND COALESCE(l.link_source, '') <> 'mentions'
+          ORDER BY l.id`,
         inboundTemporalParams,
       )
       .then(rs => rs.map(r => annotateTemporalRow(r)))
@@ -505,6 +703,13 @@ async function assembleCard(
       eligibility,
     })))
       .then(lists => lists.flat().sort((a, b) => factTime(b) - factTime(a)).slice(0, FACT_FETCH_CAP))
+      // GST-3170: a slot value a later one ended at read time is no longer current (slot-ends.ts).
+      .then(async rows => {
+        const current = await applySlotEnds(engine, { sourceId, worldOnly, excludePrivate, minTrust: eligibility.floor, suppressFlagged: eligibility.suppressFlagged }, rows,
+          { activeOnly: true, entities: [{ source_id: sourceId, slugs: factSlugs }] });
+        endedFacts = rows.length - current.length;
+        return current;
+      })
       .catch(() => [] as FactRow[]),
     // Exact active-fact count: the payload fetch above is capped at
     // FACT_FETCH_CAP, so facts.length silently reports the cap for bigger
@@ -516,7 +721,8 @@ async function assembleCard(
         `SELECT COUNT(*) AS n
            FROM facts
           WHERE source_id = $1 AND entity_slug = ANY($2::text[])
-            AND expired_at IS NULL${remote ? ` AND visibility = 'world'` : ''}${excludePrivate ? ` AND ${privateProvenanceFilterFragment('facts')}` : ''}
+            AND expired_at IS NULL${worldOnly ? ` AND visibility = 'world'` : ''}${excludePrivate ? ` AND ${privateFactFilterForReader('facts')}` : ''}
+            AND ${projectionEligibleSql('facts', 'facts', eligibility)}
             AND ($3::text[] IS NULL OR NOT EXISTS (SELECT 1 FROM pages acl_page
               WHERE acl_page.source_id=facts.source_id AND acl_page.slug IN (facts.source_markdown_slug,facts.entity_slug)
               AND NOT ${pageAclFilter('acl_page', '$3')}))`,
@@ -527,7 +733,8 @@ async function assembleCard(
   ]);
 
   // Live relationships first so ended ones never push a current edge past the cap.
-  const rank = (status?: string) => (status === 'live' || status === 'disputed' ? 0 : status === 'event' || status === 'reference' || !status ? 1 : 2);
+  const rank = ({ status, type }: EntityCardEdge) => (status === 'live' || status === 'disputed' ? 0
+    : status === 'event' || status === 'reference' || !status || LIVENESS_EXEMPT_LINK_TYPES.includes(type) ? 1 : 2);
   const edgeOf = (l: { link_type: string; context?: string | null } & Partial<TemporalAnnotation>, direction: 'out' | 'in', slug: string): EntityCardEdge => {
     const last = l.stints?.[l.stints.length - 1];
     return {
@@ -536,13 +743,14 @@ async function assembleCard(
       ...(last ? { since: last.from, until: last.until } : {}),
     };
   };
-  const outCandidates = (outLinks as Array<Link & Partial<TemporalAnnotation>>)
-    .filter(l => l.link_source !== 'mentions')
+  const outCandidates = (await worldLinkContexts(engine, readerRemote, (outLinks as Array<Link & Partial<TemporalAnnotation>>)
+    .filter(l => l.link_source !== 'mentions'), storedEdge))
     .map(l => edgeOf(l, 'out', l.to_slug));
-  const inCandidates = inEdges.map(l => edgeOf(l as typeof l & Partial<TemporalAnnotation>, 'in', l.from_slug));
+  const inCandidates = (await worldLinkContexts(engine, readerRemote, inEdges, l => ({ from: { sourceId, slug: l.from_slug }, to: { sourceId, slug: pageSlug }, linkType: l.link_type })))
+    .map(l => edgeOf(l as typeof l & Partial<TemporalAnnotation>, 'in', l.from_slug));
   const edges: EntityCardEdge[] = [
-    ...[...outCandidates].sort((a, b) => rank(a.status) - rank(b.status)),
-    ...[...inCandidates].sort((a, b) => rank(a.status) - rank(b.status)),
+    ...[...outCandidates].sort((a, b) => rank(a) - rank(b)),
+    ...[...inCandidates].sort((a, b) => rank(a) - rank(b)),
   ].slice(0, EDGE_CAP);
   const summary = safeSynopsis(row, { keepVisibility: remote ? ['world'] : ['private', 'world'] });
   const relationshipNote = await loadRelationshipNotes(engine, [{ slug: pageSlug, source_id: sourceId, summary }], readScope)
@@ -558,12 +766,26 @@ async function assembleCard(
     // belongs to this card when its counterparty page is THIS (source, slug):
     // a Gmail-source loop whose person page lives in `default` shows on the
     // default card, a pre-v236 row (NULL counterparty source) on its own
-    // source's card (#5504).
-    const loopRows = await listOpenLoops(engine, {
-      status: 'open', counterparty: pageSlug, counterpartySourceId: sourceId,
-      limit: OPEN_THREADS_CAP,
-      pagePolicy: remote ? { sourceId, aclSubjectIds, excludePrivate } : undefined,
-    });
+    // source's card (#5504). Loops carry no visibility or grant of their own
+    // (summaries derive from private mail, often another source), so a
+    // world-only card never reads them; open_loops serves remote callers
+    // inside their grant.
+    const loopRows = remote ? [] : await engine.executeRaw<{
+      id: number;
+      loop_type: string;
+      summary: string;
+      due_at: string | null;
+      last_activity_at: string;
+      fact_id: number | null;
+    }>(
+      `SELECT id, loop_type, summary, due_at, last_activity_at, fact_id
+       FROM open_loops
+       WHERE status = 'open' AND counterparty_slug = $1
+         AND COALESCE(counterparty_source_id, source_id) = $2
+       ORDER BY last_activity_at DESC
+       LIMIT ${OPEN_THREADS_CAP}`,
+      [pageSlug, sourceId],
+    );
     for (const l of loopRows) {
       if (l.fact_id !== null) loopFactIds.add(Number(l.fact_id));
       const direction: EntityOpenThread['direction'] =
@@ -589,11 +811,23 @@ async function assembleCard(
   } catch {
     /* pre-v144 brains have no open_loops table — facts path below covers it */
   }
+  const pageTrust = typeof engine.readPageTrustRows === 'function'
+    ? (await loadPageTrust(engine, [{ source_id: sourceId, slug: pageSlug }])).byKey.get(`${sourceId}\u0000${pageSlug}`)
+    : undefined;
   for (const f of facts) {
     if (openThreads.length >= OPEN_THREADS_CAP) break;
     if (f.kind !== 'commitment') continue;
     if (f.id !== undefined && loopFactIds.has(f.id)) continue; // already surfaced via its loop
-    openThreads.push({ kind: 'commitment', text: f.fact, date: f.valid_from?.toISOString() ?? null, ...trustFields(f.trust_tier, f.write_origin) });
+    openThreads.push({
+      kind: 'commitment',
+      text: f.fact,
+      date: (f.valid_from ?? f.created_at).toISOString(),
+      slug: pageSlug,
+      source_id: sourceId,
+      ...(pageTrust?.guest
+        ? { trust_tier: pageTrust.trust_tier, origin: pageTrust.origin, guest: pageTrust.guest }
+        : trustFields(f.trust_tier, f.write_origin)),
+    });
   }
   if (openThreads.length < OPEN_THREADS_CAP) {
     const cutoff = Date.now() - OPEN_THREAD_TIMELINE_WINDOW_DAYS * 24 * 60 * 60 * 1000;
@@ -605,14 +839,21 @@ async function assembleCard(
       const ts = date === null ? NaN : Date.parse(date);
       if (!Number.isFinite(ts) || ts < cutoff) continue;
       const raw = t as unknown as { trust_tier?: unknown; write_origin?: unknown };
-      openThreads.push({ kind: 'recent_event', text: t.summary, date, ...trustFields(raw.trust_tier, raw.write_origin) });
+      openThreads.push({
+        kind: 'recent_event',
+        text: t.summary,
+        date,
+        slug: pageSlug,
+        source_id: sourceId,
+        ...(pageTrust?.guest
+          ? { trust_tier: pageTrust.trust_tier, origin: pageTrust.origin, guest: pageTrust.guest }
+          : trustFields(raw.trust_tier, raw.write_origin)),
+      });
       if (openThreads.length >= OPEN_THREADS_CAP) break;
     }
   }
-
-  const pageTrust = (await loadPageTrust(engine, [{ source_id: sourceId, slug: pageSlug }]).catch(() => null))?.byKey.get(`${sourceId}\u0000${pageSlug}`);
-  return {
-    entity: { slug: pageSlug, title: row.title ?? pageSlug, type: row.type ?? null },
+  return { facts, card: {
+    entity: { slug: pageSlug, title: row.title ?? pageSlug, type: row.type ?? null, source_id: sourceId },
     ...(pageTrust ?? { trust_tier: 'unknown' as const, origin: 'unrecorded' }),
     ...(isQuarantined(row.frontmatter) ? { quarantined: true as const } : {}),
     aka,
@@ -627,13 +868,13 @@ async function assembleCard(
     open_threads: openThreads,
     edges,
     backlink_count: backlinkCount,
-    active_fact_count: activeFactCount ?? facts.length,
+    active_fact_count: activeFactCount === null ? facts.length : Math.max(0, activeFactCount - endedFacts),
     ...(relationshipNote ? { relationship_note: relationshipNote } : {}),
     ...(facts.length ? { recent_facts: facts.slice(0, RECENT_FACTS_CAP).map(f => ({
       id: String(f.id), fact: f.fact, kind: f.kind, valid_from: f.valid_from ? toIso(f.valid_from as Date | string) : null,
       ...(f.entity_slug && f.entity_slug !== pageSlug ? { entity_slug: f.entity_slug } : {}),
     })) } : {}),
-  };
+  } };
 }
 
 /** The card's `aka`: the page's normalized aliases (page_aliases reverse lookup); empty on a pre-migration brain. */
@@ -660,21 +901,26 @@ async function nearMissSuggestions(
   engine: BrainEngine,
   sourceId: string,
   name: string,
-  excludePrivate = false,
-  aclSubjectIds?: string[],
+  scope: Pick<EntityLookupScope, 'excludePrivate' | 'entityTypes' | 'aclSubjectIds'>,
 ): Promise<EntitySuggestion[]> {
   try {
-    const raw = await engine.searchKeyword(name, { limit: SUGGESTION_CAP, sourceId, excludePrivate, aclSubjectIds });
-    const results = raw as SearchResult[];
+    // #7160: over-fetch keyword hits and keep entity pages only; index, digest and note pages are never "did you mean".
+    const raw = await engine.searchKeyword(name, { limit: NEAR_MISS_POOL, sourceId, excludePrivate: scope.excludePrivate,
+      ...(scope.aclSubjectIds !== undefined ? { aclSubjectIds: scope.aclSubjectIds } : {}) });
+    const results = (raw as SearchResult[])
+      .filter((r, i, all) => (isIdentityEntity(r.slug, r.type) || scope.entityTypes.has(r.type ?? '')) && all.findIndex(o => o.slug === r.slug) === i)
+      .slice(0, SUGGESTION_CAP);
     // #3783 — direct FTS path: every row is a keyword hit by construction.
     markKeywordHits(results);
-    stampEvidence(results);
+    stampEvidence(results, { vectorRan: false });
     return results.map(r => ({
       slug: r.slug,
       title: r.title ?? r.slug,
       create_safety: r.create_safety ?? 'unknown',
+      source_id: r.source_id ?? sourceId,
     }));
-  } catch {
+  } catch (e) {
+    rethrowCapabilityRefusal(e);
     return [];
   }
 }

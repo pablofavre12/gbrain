@@ -20,8 +20,8 @@
  * receipt did not record is never replaced or removed.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, unlinkSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import { atomicWriteTextFile } from '../bootstrap/atomic-write.ts';
 import { ownedEntryFingerprint } from '../bootstrap/adopted-connections.ts';
 import { acquireBootstrapLock } from '../bootstrap/lock.ts';
@@ -37,6 +37,10 @@ import {
   type ClaudeHookEvent,
 } from '../bootstrap/host-specs.ts';
 import { stdioServeArgv } from '../mcp-registration.ts';
+import { withStdioMember } from '../stdio-member-flag.ts';
+import { isTurnRuleEntry } from './turn-hook.ts';
+import { isSkillResolverEntry } from './skill-resolver-lane.ts';
+import { ensureHookLauncher, hookLauncherPath, hookShellPath, launcherStdioCommand } from './hook-launcher.ts';
 import type { McpSurface } from '../../mcp/surface.ts';
 
 export type WiringScope = 'user' | 'project';
@@ -63,7 +67,11 @@ export interface ClaudeSetupReceipt {
   scope: WiringScope;
   project_dir?: string;
   source_id: string | null;
+  /** GST-4069: the brain the entry pins with GBRAIN_BRAIN_ID (absent: the session's directory picks it). */
+  brain_id?: string;
   surface: McpSurface;
+  /** The registration's `--advertise` (absent: tools/list shows the whole surface). */
+  advertise?: McpSurface;
   config_path: string;
   entry_hash: string | null;
   pending_entry_hash: string | null;
@@ -89,8 +97,14 @@ export interface ClaudeSetupPlan {
   /** GBRAIN_HOME as set in this environment, rendered into the entry and the hooks. */
   gbrainHomeEnv?: string;
   sourceId: string | null;
+  /** GST-4069: GBRAIN_BRAIN_ID in the entry, so its sessions open this brain wherever they start; unset leaves it to the session's directory. */
+  brainId?: string;
   surface: McpSurface;
+  /** `serve --advertise`; null lists the whole surface. */
+  advertise: McpSurface | null;
   events: ClaudeHookEvent[];
+  /** GST-363: `serve --stdio-member`: this entry's sessions read as that member. Only a named --stdio-member or the entry setup already wrote sets it. */
+  stdioMember?: string;
 }
 
 export interface SetupStep { step: 'brain' | 'receipt' | 'mcp' | 'hooks'; action: 'write' | 'keep' | 'skip' | 'remove' | 'preserve'; detail: string }
@@ -102,13 +116,37 @@ export interface ClaudeInspection {
   prior: ClaudeSetupReceipt | null;
   /** A hosted `gbrain connect --install` receipt sits at this name. */
   hostedReceipt: { mcp_url?: string } | null;
-  mcp: { state: 'absent' | 'current' | 'owned' | 'remote' | 'unowned'; url?: string };
+  /** stdioMember: the --stdio-member of an entry setup owns (current or owned), which a rewrite carries forward. adoptable: a plain `gbrain serve` entry of this install that another tool wrote (isPlainServeEntryOf). */
+  mcp: { state: 'absent' | 'current' | 'owned' | 'remote' | 'adoptable' | 'unowned'; url?: string; stdioMember?: string };
   /** Events wired by another gbrain lane in this settings file. */
   otherLaneEvents: string[];
   /** Owned events whose entry the user edited: preserved, never rewritten. */
   edited: HookHashes;
   /** True when the desired hooks are present and nothing owned is stale. */
   hooksCurrent: boolean;
+}
+
+/**
+ * A plain \`gbrain serve\` registration of this same install that another tool wrote: \`claude mcp add gbrain -- <gbrain> serve\`
+ * or \`codex mcp add gbrain -- <gbrain> serve\`, as an agent's setup skill does. It is stdio, starts this install's gbrain
+ * binary (the absolute path, or \`gbrain\` resolving to it on PATH) with \`serve\` and nothing else, and carries no env but
+ * this install's GBRAIN_HOME. \`gbrain setup\` adopts such an entry instead of refusing it as another owner's: it is the
+ * same server setup would register, which setup rewrites into its own form (started through the hook launcher, out of
+ * the session's directory) and records as adopted, so \`--remove\` keeps a working entry. Anything else stays unowned.
+ */
+const real = (path: string): string | null => { try { return realpathSync(path); } catch { return null; } };
+
+export function isPlainServeEntryOf(entry: unknown, install: { launcher: string; gbrainHomeEnv?: string }): boolean {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  const { type, command, args, env, ...rest } = entry as Record<string, unknown>;
+  if (Object.keys(rest).length || (type !== undefined && type !== 'stdio') || typeof command !== 'string') return false;
+  if (!Array.isArray(args) || args.length !== 1 || args[0] !== 'serve') return false;
+  const vars = env ?? {};
+  if (typeof vars !== 'object' || Array.isArray(vars) || Object.keys(vars).some((key) => key !== 'GBRAIN_HOME')) return false;
+  if ((vars as Record<string, unknown>).GBRAIN_HOME !== install.gbrainHomeEnv) return false;
+  const resolved = isAbsolute(command) ? command : command === 'gbrain' ? Bun.which('gbrain') : null;
+  const ours = real(install.launcher);
+  return !!resolved && !!ours && real(resolved) === ours;
 }
 
 export const entryHash = ownedEntryFingerprint;
@@ -169,17 +207,20 @@ function hookEnv(plan: ClaudeSetupPlan) {
   return { ...(plan.sourceId ? { GBRAIN_SOURCE: plan.sourceId } : {}), ...(plan.gbrainHomeEnv ? { GBRAIN_HOME: plan.gbrainHomeEnv } : {}), GBRAIN_SEAT: '' };
 }
 
-export function desiredMcpEntry(plan: ClaudeSetupPlan): Record<string, unknown> {
+export function desiredMcpEntry(plan: ClaudeSetupPlan, platform: NodeJS.Platform = process.platform, bash?: () => string | null): Record<string, unknown> {
   const env: Record<string, string> = {};
   if (plan.gbrainHomeEnv) env.GBRAIN_HOME = plan.gbrainHomeEnv;
   if (plan.sourceId) env.GBRAIN_SOURCE = plan.sourceId;
-  return { type: 'stdio', command: plan.launcher, args: stdioServeArgv(plan.launcher, plan.surface).slice(1), env };
+  if (plan.brainId) env.GBRAIN_BRAIN_ID = plan.brainId;
+  // The harness starts stdio servers in the session's directory, so serve starts through the launcher too (#8426).
+  const start = launcherStdioCommand(hookLauncherPath(plan.brainHome), platform, bash);
+  return { type: 'stdio', command: start.command, args: [...start.args, ...stdioServeArgv(plan.launcher, plan.surface, plan.advertise, plan.stdioMember)], env };
 }
 
 export function desiredHookHashes(plan: ClaudeSetupPlan): HookHashes {
   const out: HookHashes = {};
   for (const event of plan.events) {
-    out[event] = hookEntryHash({ type: 'command', command: buildClaudeHookCommand(plan.launcher, event, hookEnv(plan)), timeout: CLAUDE_HOOK_DEFAULT_TIMEOUT_SECS[event] })!;
+    out[event] = hookEntryHash({ type: 'command', command: buildClaudeHookCommand(hookShellPath(plan.launcher), event, hookEnv(plan), hookShellPath(hookLauncherPath(plan.brainHome))), timeout: CLAUDE_HOOK_DEFAULT_TIMEOUT_SECS[event] })!;
   }
   return out;
 }
@@ -203,6 +244,7 @@ function hookCensus(settingsPath: string): HookCensus {
       if (!Array.isArray(entries)) continue;
       for (const entry of entries) {
         const marker = (entry as Record<string, unknown> | null)?.[GBRAIN_HOOK_MARKER_KEY];
+        if (isTurnRuleEntry(entry) || isSkillResolverEntry(entry)) continue;
         if ((typeof marker === 'string' && marker !== GBRAIN_SETUP_MARKER_VALUE) || classifyHarnessHook(entry, event, 'any')) {
           if ((CLAUDE_HOOK_EVENTS as readonly string[]).includes(event)) otherLane.add(event);
           continue;
@@ -223,9 +265,10 @@ export function inspectClaudeSetup(plan: ClaudeSetupPlan): ClaudeInspection {
   const entry = servers?.[plan.name];
   const desired = entryHash(desiredMcpEntry(plan));
   const mcp: ClaudeInspection['mcp'] = entry === undefined ? { state: 'absent' }
-    : entryHash(entry) === desired ? { state: 'current' }
+    : entryHash(entry) === desired ? withStdioMember({ state: 'current' }, entry)
       : typeof (entry as Record<string, unknown>)?.url === 'string' ? { state: 'remote', url: (entry as Record<string, string>).url }
-        : prior && [prior.entry_hash, prior.pending_entry_hash].includes(entryHash(entry)) ? { state: 'owned' } : { state: 'unowned' };
+        : prior && [prior.entry_hash, prior.pending_entry_hash].includes(entryHash(entry)) ? withStdioMember({ state: 'owned' }, entry)
+          : !prior?.entry_hash && isPlainServeEntryOf(entry, plan) ? { state: 'adoptable' } : { state: 'unowned' };
 
   const census = hookCensus(paths.settingsPath);
   const want = desiredHookHashes(plan);
@@ -263,12 +306,17 @@ export interface ApplyResult { steps: SetupStep[]; receipt: ClaudeSetupReceipt; 
 export async function applyClaudeSetup(
   plan: ClaudeSetupPlan,
   consent: SetupConsent,
-  opts: { pluginOwner: string | null; brainCreated: boolean; beforeMcp?: () => Promise<void>; abortAfter?: string },
+  opts: { pluginOwner: string | null; brainCreated: boolean; beforeMcp?: () => Promise<void>; abortAfter?: string; refreshOf?: ClaudeSetupReceipt },
 ): Promise<ApplyResult> {
   const paths = claudeSetupPaths(plan);
   const lock = await acquireBootstrapLock(dirname(paths.configPath));
   try {
+    // The MCP entry and every hook command start gbrain through the launcher, so it goes down before anything names it (#8424, #8426).
+    ensureHookLauncher(hookLauncherPath(plan.brainHome));
     const found = inspectClaudeSetup(plan);
+    // post-upgrade's refresh: it rewrites only the install it planned from, and the MCP entry only while it is still setup's, both read again under the lock (#8426).
+    if (opts.refreshOf && JSON.stringify(found.prior) !== JSON.stringify(opts.refreshOf)) throw new Error(`the '${plan.name}' setup receipt changed before setup's entries were rewritten`);
+    if (opts.refreshOf && opts.pluginOwner === null && found.mcp.state !== 'current' && found.mcp.state !== 'owned') throw new Error(`the '${plan.name}' MCP entry changed before setup's entries were rewritten`);
     const now = new Date().toISOString();
     const desired = desiredMcpEntry(plan);
     const desiredHash = entryHash(desired);
@@ -276,9 +324,10 @@ export async function applyClaudeSetup(
     const writeEvents = plan.events.filter((e) => !found.edited[e]);
     const prior = found.prior;
     const consentSame = prior?.consent !== undefined && consentValues(prior.consent) === consentValues(consent);
+    const brainSame = (prior?.brain_id ?? null) === (opts.pluginOwner ? null : plan.brainId ?? null);
     const mcpDone = opts.pluginOwner !== null || found.mcp.state === 'current';
     const steps: SetupStep[] = [];
-    if (prior?.status === 'installed' && consentSame && mcpDone && found.hooksCurrent && !opts.brainCreated) {
+    if (prior?.status === 'installed' && consentSame && brainSame && mcpDone && found.hooksCurrent && !opts.brainCreated) {
       steps.push({ step: 'receipt', action: 'keep', detail: `${paths.receiptPath} already records this install` });
       steps.push({ step: 'mcp', action: opts.pluginOwner ? 'skip' : 'keep', detail: opts.pluginOwner ? `the '${opts.pluginOwner}' plugin serves '${plan.name}'` : `'${plan.name}' in ${paths.configPath} is current` });
       steps.push({ step: 'hooks', action: 'keep', detail: plan.events.length ? `${plan.events.join(', ')} in ${paths.settingsPath} are current` : 'no hooks wanted' });
@@ -288,9 +337,9 @@ export async function applyClaudeSetup(
       harness: 'claude-code', connection: 'local-stdio', setup_receipt_version: 1, status: 'prepared',
       name: plan.name, gbrain_home: plan.brainHome, launcher: plan.launcher, scope: plan.scope,
       ...(plan.projectDir ? { project_dir: plan.projectDir } : {}),
-      source_id: plan.sourceId, surface: plan.surface, config_path: paths.configPath,
+      source_id: plan.sourceId, ...(plan.brainId && !opts.pluginOwner ? { brain_id: plan.brainId } : {}), surface: plan.surface, ...(plan.advertise ? { advertise: plan.advertise } : {}), config_path: paths.configPath,
       entry_hash: prior?.entry_hash ?? null, pending_entry_hash: opts.pluginOwner ? null : desiredHash,
-      ...(prior?.mcp_adopted ? { mcp_adopted: true } : {}),
+      ...(prior?.mcp_adopted || found.mcp.state === 'adoptable' ? { mcp_adopted: true } : {}),
       ...(opts.pluginOwner ? { mcp_plugin: opts.pluginOwner } : {}),
       hooks: { settings_path: paths.settingsPath, owned: prior?.hooks.owned ?? {}, pending: Object.fromEntries(writeEvents.map((e) => [e, want[e]])), edited: found.edited },
       consent: { ...consent, recorded_at: now },
@@ -315,8 +364,8 @@ export async function applyClaudeSetup(
       mcpServers(config, plan, true)![plan.name] = desired;
       atomicWriteTextFile(paths.configPath, `${JSON.stringify(config, null, 2)}\n`, { freshMode: 0o600 });
       receipt.entry_hash = desiredHash;
-      delete receipt.mcp_adopted;
-      steps.push({ step: 'mcp', action: 'write', detail: `'${plan.name}' in ${paths.configPath}` });
+      if (found.mcp.state === 'adoptable') receipt.mcp_adopted = true; else if (found.mcp.state !== 'owned') delete receipt.mcp_adopted;
+      steps.push({ step: 'mcp', action: 'write', detail: `'${plan.name}' in ${paths.configPath}${found.mcp.state === 'adoptable' ? ' (adopted: it was a plain gbrain serve entry of this install, now started through the launcher; --remove keeps it)' : ''}` });
     }
     receipt.pending_entry_hash = null;
     save();
@@ -327,7 +376,7 @@ export async function applyClaudeSetup(
     } else {
       const ownedHashes = new Set([...values(prior?.hooks.owned), ...values(prior?.hooks.pending), ...values(receipt.hooks.pending)]);
       writeClaudeHooksAt(paths.settingsPath, {
-        gbrainBin: plan.launcher, env: hookEnv(plan), events: writeEvents, marker: GBRAIN_SETUP_MARKER_VALUE,
+        gbrainBin: hookShellPath(plan.launcher), hookLauncher: hookShellPath(hookLauncherPath(plan.brainHome)), env: hookEnv(plan), events: writeEvents, marker: GBRAIN_SETUP_MARKER_VALUE,
         ownedEntryHashes: ownedHashes, freshMode: 0o600,
       });
       steps.push({ step: 'hooks', action: 'write', detail: writeEvents.length ? `${writeEvents.join(', ')} in ${paths.settingsPath}` : `removed setup's hooks from ${paths.settingsPath}` });
@@ -363,7 +412,7 @@ export async function removeClaudeSetup(receipt: ClaudeSetupReceipt, receiptPath
       steps.push({ step: 'mcp', action: 'skip', detail: `the '${receipt.mcp_plugin}' plugin serves '${receipt.name}'; setup wrote no entry` });
     } else if (entry === undefined) {
       steps.push({ step: 'mcp', action: 'skip', detail: `no '${receipt.name}' entry in ${receipt.config_path}` });
-    } else if (receipt.mcp_adopted && entryHash(entry) === receipt.entry_hash) {
+    } else if (receipt.mcp_adopted && [receipt.entry_hash, receipt.pending_entry_hash].includes(entryHash(entry))) {
       steps.push({ step: 'mcp', action: 'preserve', detail: `'${receipt.name}' existed before setup ran; kept` });
       preserved.push({ kind: 'mcp', reason: 'adopted' });
     } else if ([receipt.entry_hash, receipt.pending_entry_hash].includes(entryHash(entry))) {

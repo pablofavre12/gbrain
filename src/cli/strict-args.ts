@@ -40,8 +40,8 @@ const PACK = { '--pack': null } as const;
 
 export const STRICT_SUBCOMMANDS: Readonly<Record<string, StrictSpec>> = {
   'pages purge-deleted': {
-    flags: ['--dry-run', '--json', '--yes'],
-    values: { '--older-than': { re: OLDER_THAN_RE, shape: 'hours (72 or 72h) or days (3d)' } },
+    flags: ['--dry-run', '--json', '--yes', '--retry-parked', '--allow-bulk-purge'],
+    values: { '--older-than': { re: OLDER_THAN_RE, shape: 'hours (72 or 72h) or days (3d)' }, '--approval-id': null },
     maxPositionals: 0,
     fix: { argv: ['pages', 'purge-deleted', '--dry-run', '--json'], why: 'Lists the soft-deleted pages a brain-wide purge would remove; changes nothing.' },
     refusedWhy: {
@@ -96,7 +96,7 @@ export const STRICT_SUBCOMMANDS: Readonly<Record<string, StrictSpec>> = {
  */
 export const STRICT_SELF_HELP_SUBCOMMANDS: Readonly<Record<string, StrictSpec>> = {
   'skillpack reference': {
-    flags: ['--all', '--apply-clean-hunks', '--dry-run', '--json'],
+    flags: ['--all', '--apply-clean-hunks', '--dry-run', '--json', '--update-untouched', '--no-diff', '--accept-historical', '--fail-on-skipped'],
     values: { '--workspace': null, '--since': null },
     maxPositionals: 1,
     when: args => !args.some(a => a === '--harness' || a.startsWith('--harness=')),
@@ -140,13 +140,19 @@ export function strictArgsProblem(spec: StrictSpec, args: readonly string[]): St
   return null;
 }
 
+/** The spec governing `gbrain <command> <sub> ...rest`, or null when the subcommand is not strict here. */
+export function strictSpecFor(command: string, subArgs: readonly string[]): StrictSpec | null {
+  const key = `${command} ${subArgs[0] ?? ''}`;
+  const spec = STRICT_SUBCOMMANDS[key] ?? STRICT_SELF_HELP_SUBCOMMANDS[key];
+  return spec && (!spec.when || spec.when(subArgs.slice(1))) ? spec : null;
+}
+
 /** The `invalid_params` refusal for `gbrain <command> <sub> ...rest`, or null when the subcommand is not strict or the arguments parse. */
 export function strictArgsRefusal(command: string, subArgs: readonly string[]): OperationError | null {
   const key = `${command} ${subArgs[0] ?? ''}`;
-  const spec = STRICT_SUBCOMMANDS[key] ?? STRICT_SELF_HELP_SUBCOMMANDS[key];
+  const spec = strictSpecFor(command, subArgs);
   if (!spec) return null;
   const rest = subArgs.slice(1);
-  if (spec.when && !spec.when(rest)) return null;
   const p = strictArgsProblem(spec, rest);
   if (!p) return null;
   const name = p.token.split('=')[0]!;

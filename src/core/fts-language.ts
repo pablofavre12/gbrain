@@ -22,6 +22,7 @@
  */
 
 import { CJK_SLUG_CHARS } from './cjk.ts';
+import { requireMaintainerPoliciesSql } from './derived-state-maintainers.ts';
 
 const VALID_CONFIG_NAME = /^[a-z][a-z0-9_]*$/;
 const DEFAULT_LANGUAGE = 'english';
@@ -110,6 +111,17 @@ export function applyFtsLanguagePolicy(sql: string): string {
 }
 
 /**
+ * The statement `matchHeadStems` sends (`$1` the name heads, `$2` the query terms): for each head, the 1-based indexes of
+ * the terms it matches after stemming under the configuration `lang`, which passed VALID_CONFIG_NAME. The text is the one
+ * search/saved-facts-match.ts headStems sent, word for word.
+ */
+export function headStemsSql(lang: string = getFtsLanguage()): string {
+  return `SELECT h, ARRAY(SELECT t.i FROM unnest($2::text[]) WITH ORDINALITY AS t(term, i)
+       WHERE to_tsvector('${lang}'::regconfig, h) @@ plainto_tsquery('${lang}'::regconfig, t.term)) AS i
+     FROM unnest($1::text[]) AS h`;
+}
+
+/**
  * The facts keyword document: fact text plus the entity slug's words, under
  * a literal text search configuration so `idx_facts_fts` can serve it (an
  * expression index matches only the same literal configuration, never a
@@ -140,7 +152,7 @@ const CJK_CLASS = `[${CJK_SLUG_CHARS}]`;
  * applies it.
  */
 export const FTS_INPUT_FUNCTION_SQL = `CREATE OR REPLACE FUNCTION gbrain_fts_input(t text) RETURNS text
-  LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE SET search_path = pg_catalog
+  LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE SET search_path = pg_catalog, pg_temp
 AS $fn$
   SELECT regexp_replace(regexp_replace(t, '(${CJK_CLASS})([A-Za-z0-9])', '\\1 \\2', 'g'), '([A-Za-z0-9])(${CJK_CLASS})', '\\1 \\2', 'g')
 $fn$;`;
@@ -187,23 +199,33 @@ export function chunkSearchVectorSql(lang: string, row = ''): string {
  * after a migration leaves the catalog unchanged. #2704: compiled_truth is not
  * indexed (it overflows the 1MB tsvector cap); the timeline and the joined
  * entries are cut to their FTS caps for the same reason, the entries in id
- * order so the cut is deterministic. `SET search_path = pg_catalog,
+ * order so the cut is deterministic. A segmented page (Wave B) has a NULL
+ * timeline and indexes its stored `timeline_lead` prefix instead, read only
+ * then because the column is migration-only (v248). `SET search_path = pg_catalog,
  * public` keeps the v120/#1647 hardening, which CREATE OR REPLACE would
  * otherwise reset.
  */
 export function pageSearchVectorTriggerFnSql(lang: string): string {
-  return `CREATE OR REPLACE FUNCTION update_page_search_vector() RETURNS trigger SET search_path = pg_catalog, public AS $$
+  return `CREATE OR REPLACE FUNCTION update_page_search_vector() RETURNS trigger SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   timeline_text TEXT;
+  timeline_lead_text TEXT;
 BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    ${requireMaintainerPoliciesSql('timeline_entries', ['SELECT'], '    ')}
+  END IF;
   SELECT coalesce(string_agg(summary || ' ' || detail, ' ' ORDER BY id), '')
   INTO timeline_text
   FROM timeline_entries
   WHERE page_id = NEW.id;
 
+  IF NEW.timeline IS NULL THEN
+    timeline_lead_text := NEW.timeline_lead;
+  END IF;
+
   NEW.search_vector :=
     setweight(to_tsvector('${lang}', gbrain_fts_input(coalesce(NEW.title, ''))), 'A') ||
-    setweight(to_tsvector('${lang}', gbrain_fts_input(left(coalesce(NEW.timeline, ''), ${PAGE_TIMELINE_FTS_MAX_CHARS}))), 'C') ||
+    setweight(to_tsvector('${lang}', gbrain_fts_input(left(coalesce(NEW.timeline, timeline_lead_text, ''), ${PAGE_TIMELINE_FTS_MAX_CHARS}))), 'C') ||
     setweight(to_tsvector('${lang}', gbrain_fts_input(left(coalesce(timeline_text, ''), ${PAGE_TIMELINE_ENTRIES_FTS_MAX_CHARS}))), 'C');
 
   RETURN NEW;
@@ -212,7 +234,7 @@ $$ LANGUAGE plpgsql;`;
 }
 
 export function chunkSearchVectorTriggerFnSql(lang: string): string {
-  return `CREATE OR REPLACE FUNCTION update_chunk_search_vector() RETURNS TRIGGER SET search_path = pg_catalog, public AS $fn$
+  return `CREATE OR REPLACE FUNCTION update_chunk_search_vector() RETURNS TRIGGER SET search_path = pg_catalog, public, pg_temp AS $fn$
 BEGIN
   NEW.search_vector :=
     ${chunkSearchVectorSql(lang, 'NEW.')};

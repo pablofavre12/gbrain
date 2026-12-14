@@ -16,7 +16,7 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import { __testing as agentTesting, runAgentRun } from '../src/commands/agent.ts';
 import { withEnv } from './helpers/with-env.ts';
-import { parseSince } from '../src/commands/agent-logs.ts';
+import { parseSince, runAgentLogs } from '../src/commands/agent-logs.ts';
 import { isProtectedJobName, PROTECTED_JOB_NAMES } from '../src/core/minions/protected-names.ts';
 
 let engine: PGLiteEngine;
@@ -88,6 +88,23 @@ describe('parseRunFlags', () => {
     expect(flags.detach).toBe(true);
     expect(flags.follow).toBe(false);
     expect(rest).toEqual(['summarize']);
+  });
+
+  // Value: protects=a value flag written after the prompt (or after a word parseRunFlags does not read, such as --json) refuses instead of becoming prompt text; fails_when=agent run "do X" --tools read submits a job with every tool; why_new=only the = spelling refused at the CLI entry (#7672 items 1 and 2); seam=none; no_claim=the job submit path
+  test('#7672: a value flag in the prompt throws with both escapes', () => {
+    for (const args of [['summarize X', '--tools', 'read'], ['fix', 'the', '--model', 'opus', 'bug'], ['--json', '--tools', 'read', 'go'], ['--model', 'm', 'go', '--source', 'source-a', '--detach'], ['go', '--max-turns', '2', '--', 'more']]) {
+      expect(() => agentTesting.parseRunFlags(args)).toThrow(/is in the prompt, so it and its value would be prompt text.*before the prompt.*or put -- before the prompt/);
+    }
+    expect(agentTesting.parseRunFlags(['--', 'explain', '--tools', 'read']).rest).toEqual(['explain', '--tools', 'read']);
+    expect(agentTesting.parseRunFlags(['explain', '--', '--tools', 'read']).rest).toEqual(['explain', '--', '--tools', 'read']);
+    expect(agentTesting.parseRunFlags(['explain the --tools read flag']).rest).toEqual(['explain the --tools read flag']);
+  });
+
+  test('#7672: --json=true ahead of a value flag refuses instead of dropping it', async () => {
+    const { cliOnlyFlagArgs } = await import('../src/cli/main.ts');
+    const r = await cliOnlyFlagArgs('agent', ['run', '--json=true', '--tools', 'read', 'go']);
+    if ('refusal' in r) throw new Error(r.refusal.message);
+    expect(() => agentTesting.parseRunFlags(r.args.slice(1))).toThrow(/--tools is in the prompt/);
   });
 
   test('#1738: a --switch mid-prompt (not trailing) stays verbatim', () => {
@@ -184,6 +201,13 @@ describe('parseSince', () => {
 
   test('throws on unparseable input', () => {
     expect(() => parseSince('not-a-date')).toThrow(/could not parse/);
+  });
+
+  test('runAgentLogs reports invalid or out-of-range --since as invalid_params', async () => {
+    for (const since of ['not-a-date', '2026-02-30', '99999999999999d', '800000d']) {
+      const err = await runAgentLogs(engine, 1, { since, write: () => {} }).then(() => null, (e: unknown) => e);
+      expect((err as { code?: string } | null)?.code).toBe('invalid_params');
+    }
   });
 });
 

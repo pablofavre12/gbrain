@@ -24,7 +24,6 @@ mutating: true
 writes_pages: true
 writes_to:
   - people/
-upstream: draft-in-voice@fc834ee
 when_to_use: "Use when the user asks: \"draft in voice\", \"write this as\", \"make this sound like\", \"ghostwrite\", \"draft a tweet as\"."
 ---
 
@@ -62,7 +61,8 @@ is worse than asking.
 1. **The validated voice profile** — `gbrain get people/<slug>-voice`. The
    fingerprint, quantitative stats (median length, diction, rhythm), and the
    "how to write as this person" directive block. **This is binding.** If the
-   page is missing, or its `status` is anything other than `validated`, STOP
+   page is missing, or its `status` is anything other than `validated` (a
+   `status: stub` page, such as the empty me/voice form setup writes, is missing), STOP
    drafting and go to the builder appendix.
 2. **First-party context** — the subject's main page (`gbrain get
    people/<slug>`) plus timeline and backlinks (`gbrain timeline <slug>`,
@@ -186,7 +186,7 @@ of the profile page:
 
 File at `people/<slug>-voice` (person-subject page per
 `_brain-filing-rules.md`), via `gbrain put people/<slug>-voice` with the page
-content on stdin. Required top-of-page metadata block:
+content on stdin. If the put is refused with `slug_in_other_source`, the voice page already lives in another source: run the retry the error names (`--source-id <holder>`). Required top-of-page metadata block:
 
 ````markdown
 # Alice Example — Voice Profile
@@ -260,8 +260,7 @@ This skill guarantees:
   approval-gated path.
 - The only brain write this skill performs is the voice-profile page (and
   its back-link) under `people/`, per `writes_to:`.
-- Privacy contract preserved: no real names in examples, no fork-specific
-  filesystem path literals, no upstream-fork references; drafts never
+- Examples use placeholder names and paths; drafts never
   surface private details the subject hasn't made public.
 
 ## Output Format

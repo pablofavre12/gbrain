@@ -25,9 +25,11 @@ import { opError } from '../ops/contract.ts';
 import type { Principal } from '../persistence/model.ts';
 import type { OwnerConfirmation } from './confirm.ts';
 import { tierRaiseFix } from './confirm.ts';
+import { releaseSuppressedFields, suppressedFields } from '../belief/purge.ts';
 import { decideTrustProposal } from './decide.ts';
+import { heldLabelsText } from './page-write.ts';
 import { resolveContestedFactOnConfirm } from './supersede-handlers.ts';
-import { getTrustProposal, pendingTrustProposalsFor, trustProposalRef, type TrustDecisionResult, type TrustProposalRow } from './proposals.ts';
+import { getTrustProposal, pendingTrustProposalsFor, SHARE_HELD_GUARD, trustProposalRef, type TrustDecisionResult, type TrustProposalRow } from './proposals.ts';
 import {
   confirmPage, latestPageVersionId, lowerPageState, readPageTrustState, readPageVersion, revertLoweredPage, revertPageToVersion,
   setRowTier, versionTier, type PageActionResult,
@@ -36,9 +38,13 @@ import { formatTrustRef, pageRef, parseTrustRef, resolvePageRef, type TrustRef }
 import { storedTrustTier, trustLabel, type TrustTier } from './tier.ts';
 import { isQuarantined } from '../quarantine.ts';
 import { getWriteGateHold, releaseWriteGateHold, type WriteGateHold } from '../write-gate-store.ts';
+import type { ParsedFact } from '../facts-fence.ts';
 import { withCoordinatedWrite, withTrustPromotion, withWriteAttribution, withWriteTrust } from '../persistence/context.ts';
 import { maintenanceAttribution } from '../persistence/attribution.ts';
 import { managedPersistenceEnabled } from '../persistence/ownership.ts';
+import { lockedBeliefBatch } from '../belief/writers.ts';
+import { claimColumns } from '../facts/typed-claim.ts';
+import { holdPage, releaseEntitySlug } from './hold-page.ts';
 import {
   addTrustAllowRule, getTrustAllowRule, normalizeTrustAllowRule, parseAllowRuleRef, principalLabel, removeTrustAllowRule, type TrustAllowRule,
 } from './allow-rules.ts';
@@ -101,8 +107,19 @@ export interface OwnerApplyOptions {
 const hash8 = (value: string): string => createHash('sha256').update(value).digest('hex').slice(0, 8);
 const bindingOf = (value: unknown): string => createHash('sha256')
   .update(JSON.stringify(value, (_key, v: unknown) => typeof v === 'bigint' ? v.toString() : v)).digest('hex');
+/** A hold's approved state; #7656: plus the fence cell fields an index-existing release raises (`releaseCellOf`). */
+const holdBinding = (hold: Pick<HoldRow, 'id' | 'status' | 'last_seen_at' | 'page_id'>, cellFields: Record<string, unknown> | null = null): string =>
+  bindingOf({ id: hold.id, status: hold.status, last_seen_at: hold.last_seen_at, ...(hold.page_id != null ? { page_id: hold.page_id } : {}), ...(cellFields ? { cell: cellFields } : {}) });
+/**
+ * One printable line: control, format and default-ignorable characters (terminal escapes, bidi overrides, Hangul fillers,
+ * the combining grapheme joiner) and the braille blank become one space, and runs of whitespace collapse to one.
+ */
+const printable = (text: unknown): string => String(text ?? '')
+  .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u2800\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, ' ').replace(/\s+/g, ' ').trim();
+/** A free-text value in the preview: quoted and escaped, so a quote or comma in it cannot close its field and fake another. */
+const quoted = (text: unknown): string => JSON.stringify(printable(text));
 const snippet = (text: unknown, max = 80): string => {
-  const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
+  const flat = printable(text);
   return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat;
 };
 const trustCommand = (...args: string[]): string[] => ['gbrain', 'trust', ...args];
@@ -136,22 +153,28 @@ async function readTakeTarget(engine: BrainEngine, id: number): Promise<RowTarge
 }
 
 // Held writes (write-gate-store.ts). Release publishes the held row at user_confirmed in the same transaction (CEO-9).
-export interface HoldRow { id: number; kind: 'fact' | 'take'; source_id: string; slug: string; status: string; tier: TrustTier; reason_families: string[]; payload: Record<string, unknown>; last_seen_at: string }
+export interface HoldRow { id: number; kind: 'fact' | 'take'; source_id: string; slug: string; page_id?: number | null; page_candidates?: number[] | null; status: string; tier: TrustTier; reason_families: string[]; payload: Record<string, unknown>; last_seen_at: string }
 export interface HoldStoreAdapter {
   get(engine: BrainEngine, id: number): Promise<HoldRow | null>;
   list(engine: BrainEngine, opts: { sourceId?: string; since?: Date }): Promise<HoldRow[]>;
-  /** Marks the hold released and publishes its payload at user_confirmed in `tx`; false when it was no longer held. */
-  release(tx: BrainEngine, id: number, by: string): Promise<boolean>;
+  /**
+   * Marks the hold released and publishes its payload at user_confirmed in `tx`; false when it was no longer held.
+   * #7657: `approved` re-checks the owner's preview binding on the locked hold and refuses `preview_changed` when it moved.
+   */
+  release(tx: BrainEngine, id: number, by: string, approved?: (hold: HoldRow) => Promise<boolean>): Promise<boolean>;
   drop(tx: BrainEngine, id: number, by: string): Promise<boolean>;
+  /** A managed release published through the page-mutation door (trust/release-publish.ts); null when the hold takes `release`. */
+  publish?(engine: BrainEngine, id: number, by: string, config?: GBrainConfig, approved?: string): Promise<boolean | null>;
 }
 async function holdTableExists(engine: BrainEngine): Promise<boolean> {
   const [row] = await engine.executeRaw<{ t: string | null }>(`SELECT to_regclass('write_gate_holds')::text AS t`);
   return !!row?.t;
 }
-const holdColumns = `id, kind, source_id, slug, status, tier, reason_families, payload, last_seen_at`;
+const holdColumns = `id, kind, source_id, slug, page_id::text AS page_id, page_candidates::text[] AS page_candidates, status, tier, reason_families, payload, last_seen_at`;
 function holdRow(r: Record<string, unknown>): HoldRow {
   const payload = typeof r.payload === 'string' ? JSON.parse(r.payload) as Record<string, unknown> : (r.payload as Record<string, unknown> | null) ?? {};
-  return { id: Number(r.id), kind: r.kind as HoldRow['kind'], source_id: String(r.source_id), slug: String(r.slug ?? ''), status: String(r.status),
+  return { id: Number(r.id), kind: r.kind as HoldRow['kind'], source_id: String(r.source_id), slug: String(r.slug ?? ''), page_id: r.page_id == null ? null : Number(r.page_id),
+    page_candidates: Array.isArray(r.page_candidates) ? (r.page_candidates as unknown[]).map(Number) : null, status: String(r.status),
     tier: storedTrustTier(r.tier), reason_families: (r.reason_families as string[] | null) ?? [], payload, last_seen_at: new Date(r.last_seen_at as string).toISOString() };
 }
 const decideHoldSql = (status: 'released' | 'dropped') =>
@@ -169,33 +192,74 @@ const defaultHoldStore: HoldStoreAdapter = {
          AND ($2::timestamptz IS NULL OR last_seen_at >= $2) ORDER BY id LIMIT 1000`, [opts.sourceId ?? null, opts.since?.toISOString() ?? null]);
     return rows.map(holdRow);
   },
-  async release(tx, id, by) {
+  async release(tx, id, by, approved) {
+    await tx.executeRaw('SELECT id FROM write_gate_holds WHERE id = $1 FOR UPDATE', [id]);
     const held = await getWriteGateHold(tx, id);
     if (held?.kind === 'take') {
       throw opError('unavailable', `h${id} is a held take; releasing takes is not supported yet, so nothing was changed.`,
         `Drop it with gbrain trust drop h${id}, or add the take yourself with gbrain takes add.`);
     }
+    if (approved && held?.status === 'held' && !(await approved((await defaultHoldStore.get(tx, id))!))) {
+      throw opError('preview_changed', `h${id} changed after you approved it; nothing was changed.`,
+        'Run the command again: it shows the current state and asks for a new confirmation.');
+    }
+    // A bound hold publishes for its page (by its current name) or is refused; never for whatever page took the old name.
+    const bound = held?.status === 'held' ? await holdPage(tx, held) : null;
     const hold = await releaseWriteGateHold(tx, id, by);
     if (!hold) return false;
-    await publishReleasedFact(tx, hold);
+    await publishReleasedFact(tx, hold, bound);
     return true;
   },
   async drop(tx, id, by) { return (await tx.executeRaw(decideHoldSql('dropped'), [id, by])).length === 1; },
+  async publish(engine, id, by, config, approved) {
+    const { submitTrustRelease, releaseCellFields } = await import('./release-publish.ts');
+    return submitTrustRelease(engine, id, by, config,
+      approved === undefined ? undefined : async (hold, cell) => {
+        const row = await defaultHoldStore.get(engine, hold.id);
+        return !!row && holdBinding(row, cell && releaseCellFields(cell)) === approved;
+      });
+  },
 };
-/**
- * The released fact enters memory as the owner's confirmed row: database-only (the hold kept no fence
- * position; its embedding is filled by the usual backfill), stamped user_confirmed under the promotion capability.
- */
-async function publishReleasedFact(tx: BrainEngine, hold: WriteGateHold): Promise<void> {
+/** #7656: the fence cell an index-existing release of this hold indexes, with the fields it raises; null for every other hold. */
+async function releaseCellOf(engine: BrainEngine, hold: HoldRow): Promise<{ cell: ParsedFact; fields: Record<string, unknown> } | null> {
+  if (hold.kind !== 'fact' || typeof hold.payload.row_num !== 'number') return null;
+  const { releaseCell, releaseCellFields } = await import('./release-publish.ts');
+  const cell = await releaseCell(engine, hold);
+  return cell ? { cell, fields: releaseCellFields(cell) } : null;
+}
+/** #7656: what a fact release raises besides its text, for the preview: the fence cell an index-existing release indexes, else the held payload. */
+function releasedFields(hold: HoldRow, cell: ParsedFact | null): string {
   const p = hold.payload;
+  const date = (v: unknown) => typeof v === 'string' && v ? v.slice(0, 10) : null;
+  const entries: Array<[string, unknown]> = cell
+    ? [['kind', cell.kind], ['visibility', cell.visibility], ['confidence', cell.confidence], ['notability', cell.notability], ['valid from', cell.validFrom],
+      ['valid until', cell.validUntil], ['metric', cell.claimMetric], ['value', cell.claimValue], ['unit', cell.claimUnit], ['period', cell.claimPeriod],
+      ['attributed to', cell.attributedTo], ['source', cell.source], ['context', cell.context]]
+    : [['kind', typeof p.kind === 'string' && p.kind ? p.kind : 'fact'], ['visibility', p.visibility === 'world' ? 'world' : 'private'], ['valid from', date(p.valid_from)],
+      ['valid until', date(p.valid_until)], ['source', p.source], ['context', p.context]];
+  const shown = entries.filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .map(([k, v]) => `${k} ${typeof v === 'number' && Number.isFinite(v) ? printable(v) : quoted(v)}`).join(', ');
+  return cell ? ` with fence row ${cell.rowNum} as it stands: ${shown}` : ` with ${shown}`;
+}
+/**
+ * The transactional release: the fact enters memory as the owner's confirmed row, database-only (its embedding is
+ * filled by the usual backfill), stamped user_confirmed under the promotion capability. A managed brain takes it only
+ * for a hold with no entity slug or whose page is missing; every other managed fact release publishes its fence row
+ * through the door (`submitTrustRelease`, trust/release-publish.ts).
+ */
+async function publishReleasedFact(tx: BrainEngine, hold: WriteGateHold, bound: { slug: string } | null): Promise<void> {
+  const p = hold.payload;
+  const entity = releaseEntitySlug(hold, bound);
   const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
   const trust = { tier: 'user_confirmed' as const, origin: { channel: 'trust_release', request_id: hold.request_id ?? undefined } };
-  const write = () => withTrustPromotion(tx, 'user_confirmed', () => withWriteTrust(tx, trust, () => tx.insertFact({ // gbrain-allow-direct-insert: owner release of a held fact (CEO-9), inside the owner's coordinated transaction
-    fact: String(p.fact ?? ''), kind: (str(p.kind) ?? 'fact') as never, entity_slug: str(p.entity_slug), visibility: (p.visibility === 'world' ? 'world' : 'private'),
+  // W1 #6783 §5.1: the released fact is recorded in its subject's stream, under that slug's page key.
+  const write = () => withTrustPromotion(tx, 'user_confirmed', () => withWriteTrust(tx, trust, () => lockedBeliefBatch(tx, { sourceId: hold.source_id,
+    slugs: entity ? [entity] : [], op: 'trust_release', remote: false, cause: { hold: `wh${hold.id}` } }, () => tx.insertFact({ // gbrain-allow-direct-insert: owner release of a held fact (CEO-9), inside the owner's coordinated transaction
+    fact: String(p.fact ?? ''), kind: (str(p.kind) ?? 'fact') as never, entity_slug: entity, visibility: (p.visibility === 'world' ? 'world' : 'private'),
     source: str(p.source) ?? `trust release h${hold.id}`, context: str(p.context), source_session: str(p.source_session), confidence: 1,
-    valid_from: str(p.valid_from) ? new Date(String(p.valid_from)) : new Date(), valid_until: str(p.valid_until) ? new Date(String(p.valid_until)) : null,
-    embedding: null, embedding_model: null,
-  }, { source_id: hold.source_id })));
+    valid_from: str(p.valid_from) ? new Date(String(p.valid_from)) : null, valid_until: str(p.valid_until) ? new Date(String(p.valid_until)) : null,
+    embedding: null, embedding_model: null, ...claimColumns(p as never),
+  }, { source_id: hold.source_id }))));
   if (await managedPersistenceEnabled(tx)) await withCoordinatedWrite(tx, [hold.source_id], write, await maintenanceAttribution(tx));
   else await withWriteAttribution(tx, await maintenanceAttribution(tx), write);
 }
@@ -254,13 +318,24 @@ function proposalSummary(p: TrustProposalRow, verb: 'Accept' | 'Dismiss' | 'Reve
   if (p.action === 'lower_page') {
     const s = lowerPageState(p);
     const page = pageRef(p.source_id, s.slug);
-    if (verb === 'Accept') return `Endorse the agent edit of ${page}: raise it from "${trustLabel(s.edited_tier)}" to "confirmed by you"`;
+    // GST-2518: the privacy labels the edit asked for and the page kept.
+    const labels = s.labels ? heldLabelsText(s.labels) : '';
+    // GST-2521: on an agent page, accept changes only the labels.
+    if (verb === 'Accept' && s.labels_only) return `Change the privacy labels of ${page}: ${labels}; the page stays "${trustLabel(s.edited_tier)}"`;
+    if (verb === 'Accept') return `Endorse the agent edit of ${page}: raise it from "${trustLabel(s.edited_tier)}" to "confirmed by you"${labels ? ` and change its privacy labels: ${labels}` : ''}`;
     if (verb === 'Revert') return `Revert the agent edit of ${page}: restore version ${s.version_id ?? '?'} and its tier "${trustLabel(s.prior_tier)}"`;
-    return `Dismiss ${trustProposalRef(p.id)}: ${page} stays "${trustLabel(s.edited_tier)}"`;
+    return `Dismiss ${trustProposalRef(p.id)}: ${page} stays "${trustLabel(s.edited_tier)}"${labels ? ' and keeps its privacy labels' : ''}`;
   }
-  const target = `${p.target_table === 'facts' ? 'f' : p.target_table === 'takes' ? 't' : ''}${p.target_id}`;
+  const target = `${p.target_table === 'facts' ? 'f' : p.target_table === 'takes' ? 't' : p.target_table === 'timeline_entries' ? 'timeline row ' : ''}${p.target_id}`;
+  // GST-2897 B: a member's share about another member, held private.
+  if (p.before_state.guard === SHARE_HELD_GUARD) {
+    return verb === 'Accept' ? `Accept ${trustProposalRef(p.id)}: share ${target}, a fact about member ${String(p.before_state.member)}, with every reader of source ${p.source_id} (its trust stays as written)`
+      : `Dismiss ${trustProposalRef(p.id)}: keep ${target} private`;
+  }
   const related = p.related_id === null ? '' : ` with ${p.related_table === 'facts' ? 'f' : p.related_table === 'takes' ? 't' : ''}${p.related_id}`;
-  const what = p.action === 'forget' ? `forget ${target}` : p.action.startsWith('supersede') ? `supersede ${target}${related}` : `${p.action.replace('_', ' ')} ${target}${related}`;
+  // W1 #6783 §12 (a): a held take or timeline row names what the lower-tier write asked for.
+  const held = p.action === 'forget' && p.target_table !== 'facts' ? ({ removed: 'remove', replaced: 'replace', deactivated: 'deactivate', detail_changed: 'rewrite' } as Record<string, string>)[String(p.before_state.change)] : undefined;
+  const what = held ? `${held} ${target} as the page now says` : p.action === 'forget' ? `forget ${target}` : p.action.startsWith('supersede') ? `supersede ${target}${related}` : `${p.action.replace('_', ' ')} ${target}${related}`;
   return verb === 'Accept' ? `Accept ${trustProposalRef(p.id)}: ${what} (raises trust over "${trustLabel(storedTrustTier(p.before_state.prior_tier ?? p.before_state.tier))}")`
     : `Dismiss ${trustProposalRef(p.id)}: do not ${what}`;
 }
@@ -276,8 +351,10 @@ async function previewConfirm(engine: BrainEngine, ref: TrustRef, input: OwnerAc
     const row = ref.kind === 'fact' ? await readFactTarget(engine, ref.id) : await readTakeTarget(engine, ref.id);
     if (!row) throw notFound(label, ref.kind);
     if (!row.live) throw opError('invalid_params', `${label} is no longer active (expired, superseded or forgotten); there is nothing to confirm.`, 'Confirm the row that replaced it instead; gbrain trust explain shows its history.');
-    return { action: 'confirm', ref: label, token: label, command: trustCommand('confirm', label), raises: row.tier !== 'user_confirmed', binding: row.binding,
-      tier: row.tier, target_tier: 'user_confirmed', summary: `Raise ${ref.kind} ${label} ("${snippet(row.text)}") from "${trustLabel(row.tier)}" to "confirmed by you"` };
+    const release = await suppressedFields(engine, row.table, row.id);
+    return { action: 'confirm', ref: label, token: label, command: trustCommand('confirm', label), raises: row.tier !== 'user_confirmed' || release.length > 0, binding: row.binding,
+      tier: row.tier, target_tier: 'user_confirmed', summary: `Raise ${ref.kind} ${label} (${JSON.stringify(snippet(row.text))}) from "${trustLabel(row.tier)}" to "confirmed by you"`
+        + (release.length ? ` and release its purge-redacted ${release.join(', ')} in recorded history` : '') };
   }
   if (ref.kind === 'page') {
     const { sourceId, slug } = await resolvePageRef(engine, ref, input.source);
@@ -306,12 +383,15 @@ async function previewHold(engine: BrainEngine, id: number, action: 'release' | 
   const hold = await holdStore.get(engine, id);
   if (!hold) throw notFound(label, 'held write');
   const text = hold.payload.fact ?? hold.payload.claim ?? '';
+  const entity = hold.kind === 'fact' && typeof hold.payload.entity_slug === 'string' && hold.payload.entity_slug ? ` for ${quoted(`${hold.source_id}/${hold.payload.entity_slug}`)}` : '';
+  const cell = action === 'release' ? await releaseCellOf(engine, hold) : null;
   return { action, ref: label, token: label, command: trustCommand(action, label), raises: action === 'release',
-    binding: bindingOf({ id: hold.id, status: hold.status, last_seen_at: hold.last_seen_at }), tier: hold.tier,
+    binding: holdBinding(hold, cell?.fields ?? null), tier: hold.tier,
     ...(action === 'release' ? { target_tier: 'user_confirmed' as TrustTier } : {}),
     summary: action === 'release'
-      ? `Release held ${hold.kind} ${label} ("${snippet(text)}", ${hold.reason_families.join(', ') || 'detector error'}) into memory as "confirmed by you"`
-      : `Drop held ${hold.kind} ${label} ("${snippet(text)}"); it stays out of memory` };
+      ? `Release held ${hold.kind} ${label} (${hold.kind === 'fact' ? quoted(text) : JSON.stringify(snippet(text))}, ${hold.reason_families.join(', ') || 'detector error'})${entity} into memory as "confirmed by you"`
+        + (hold.kind === 'fact' ? releasedFields(hold, cell?.cell ?? null) : '')
+      : `Drop held ${hold.kind} ${label} (${JSON.stringify(snippet(text))}); it stays out of memory` };
 }
 
 async function previewRevert(engine: BrainEngine, ref: TrustRef, input: OwnerActionInput): Promise<OwnerActionPreview> {
@@ -439,11 +519,14 @@ export async function applyOwnerAction(engine: BrainEngine, input: OwnerActionIn
         const resolved = ref.kind === 'fact' && row.binding === opts.binding ? await resolveContestedFactOnConfirm(engine, ref.id, decision) : null;
         if (resolved?.status === 'accepted') return { action: input.action, ref: preview.ref, status: 'confirmed', tier: 'user_confirmed', prior_tier: row.tier, detail: { resolved_proposal: resolved.ref } };
         if (!preview.raises) return { action: input.action, ref: preview.ref, status: 'unchanged', tier: 'user_confirmed', prior_tier: 'user_confirmed' };
+        // BELIEF_LEDGER.md 6.5: the release is part of the confirm's publication, which released_by names.
+        let released: string[] = [];
         const ok = await setRowTier(engine, { table: row.table, id: row.id, sourceId: row.sourceId, tier: 'user_confirmed', ceiling: 'user_confirmed', by,
           note: { via: confirmation.via, action: 'confirm', by: principalLabel(by) },
-          expect: async tx => (await read(tx, ref.id))?.binding === opts.binding });
+          expect: async tx => (await read(tx, ref.id))?.binding === opts.binding,
+          also: async (tx, publicationId) => { released = await releaseSuppressedFields(tx, row.table, row.id, publicationId); } });
         if (!ok) throw opError('preview_changed', `${preview.ref} changed after you approved it; nothing was changed.`, 'Run the command again.');
-        return { action: input.action, ref: preview.ref, status: 'confirmed', tier: 'user_confirmed', prior_tier: row.tier };
+        return { action: input.action, ref: preview.ref, status: 'confirmed', tier: 'user_confirmed', prior_tier: row.tier, ...(released.length ? { detail: { released_redactions: released } } : {}) };
       }
       if (ref?.kind === 'page') {
         const { sourceId, slug } = await resolvePageRef(engine, ref, input.source);
@@ -452,7 +535,9 @@ export async function applyOwnerAction(engine: BrainEngine, input: OwnerActionIn
       }
       if (ref?.kind === 'proposal') return fromDecision('confirm', await decideTrustProposal(engine, ref.id, 'accept', decision));
       if (ref?.kind === 'hold') {
-        const released = await engine.transaction(tx => holdStore.release(tx, ref.id, principalLabel(by)));
+        const released = await holdStore.publish?.(engine, ref.id, principalLabel(by), opts.config, opts.binding)
+          ?? await engine.transaction(tx => holdStore.release(tx, ref.id, principalLabel(by),
+            async row => holdBinding(row, (await releaseCellOf(tx, row))?.fields ?? null) === opts.binding));
         if (!released) throw opError('preview_changed', `h${ref.id} was decided meanwhile; nothing was changed.`, 'Run gbrain trust review.');
         return { action: 'release', ref: preview.ref, status: 'released', tier: 'user_confirmed', prior_tier: preview.tier };
       }

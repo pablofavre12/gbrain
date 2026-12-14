@@ -43,6 +43,7 @@ export function journeyEnv(home: string, extra: Record<string, string | undefine
   env.HOME = home;
   env.GBRAIN_HOME = home;
   env.GBRAIN_SKIP_STARTUP_HOOKS = '1';
+  env.GBRAIN_TEST_BLOCK_LIVE_TELEMETRY = '1';
   for (const [k, v] of Object.entries(extra)) {
     if (v === undefined) delete env[k];
     else env[k] = v;
@@ -155,7 +156,7 @@ export async function waitFor(pred: () => Promise<boolean> | boolean, ms = 30_00
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 const ISO = /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}(?::?\d{2})?)?/g;
 const DOCS = /https:\/\/github\.com\/garrytan\/gbrain\/blob\/[^/\s"]+/g;
-const VOLATILE_KEYS = new Set(['duration_s', 'root_identity', 'plan_hash', 'doctor_run_id']);
+const VOLATILE_KEYS = new Set(['duration_s', 'elapsed_ms', 'root_identity', 'plan_hash', 'doctor_run_id']);
 
 export interface GoldenVars { home: string; pids?: number[] }
 

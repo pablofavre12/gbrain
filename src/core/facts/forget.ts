@@ -10,19 +10,26 @@
  * A Markdown-only clone does not carry DB-only withdrawal records.
  */
 
-import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 
 import type { BrainEngine } from '../engine.ts';
 import { withPageLock } from '../page-lock.ts';
 import { assertSourceFilesystemActive, hasSourceFilesystemLock, withSourceFilesystemLock } from '../minions/source-filesystem.ts';
-import { resolvePageWriteTarget } from '../write-through.ts';
-import { parseFactsFence, renderFactsTable, type ParsedFact } from '../facts-fence.ts';
-import { parseMarkdown } from '../markdown.ts';
-import { sanitizeText } from '../batch-rows.ts';
+import { isWriteThroughDisabled, resolvePageWriteTarget } from '../write-through.ts';
+import { readOnlyCheckout } from '../persistence/mirror-read-only.ts';
+import { formatFenceDate, parseFactsFence, renderFactsTable, type ParsedFact } from '../facts-fence.ts';
 import { contentHash } from '../utils.ts';
+import { locateOutsideCode } from '../fence-scan.ts';
+import { isSegmentedPage } from '../page-body/page-shape.ts';
+import { rewriteLiveSegmentedFences } from '../page-body/segment-rewrite.ts';
+import type { BodyRegion } from '../page-body/types.ts';
 import { recordFactWithdrawal } from './withdrawal.ts';
 import { maintenanceTransaction } from '../persistence/attribution.ts';
+import { markBeliefCommits } from '../belief/append.ts';
+import { classifyItemFailure } from '../item-failure.ts';
 import { withdrawnFact } from './withdrawal-overlay.ts';
+import { bestEffortStoredBodyMirror, fileBodyMatchesStored, fileDatabaseDriftToken, mirrorFileBody, readStoredBody } from './file-body-guard.ts';
 
 export interface ForgetFactResult {
   /** True iff the row was found AND a forget was applied (fence or DB). */
@@ -31,6 +38,8 @@ export interface ForgetFactResult {
   path: 'fence' | 'legacy_db' | 'not_found' | 'already_expired';
   /** Human-readable reason captured in `context`; mirrors back what was written. */
   reason: string;
+  /** A held mirror does not undo the authoritative withdrawal or expiry. */
+  warning?: string;
 }
 
 interface FactDbRow {
@@ -61,10 +70,20 @@ const FENCE_END = '<!--- gbrain:facts:end -->';
 /**
  * A superseded row is struck like a forgotten one but carries the parser's
  * `superseded by #N` reference instead of the withdrawal marker, so the next
- * reconcile links it and it never becomes a durable withdrawal.
+ * reconcile links it and it never becomes a durable withdrawal. With `until`
+ * (supersede-interval.ts's rule as a fence date) the struck row ends there
+ * instead of today.
  */
-export function supersededFact(fact: ParsedFact, today: string, newRowNum: number | null): ParsedFact {
+export function supersededFact(fact: ParsedFact, today: string, newRowNum: number | null, until?: string): ParsedFact {
   const context = [newRowNum !== null ? `superseded by #${newRowNum}` : 'superseded', fact.context?.trim()].filter(Boolean).join(' | ');
+  if (until !== undefined) return { ...fact, active: false, validUntil: until, context };
+  const validUntil = fact.validUntil && /^\d{4}-\d{2}-\d{2}$/.test(fact.validUntil) && fact.validUntil < today ? fact.validUntil : today;
+  return { ...fact, active: false, validUntil, context };
+}
+
+/** A retired row: struck and dated like a superseded one, with the retirement reason instead of a withdrawal marker. */
+export function retiredFact(fact: ParsedFact, today: string, reason: string): ParsedFact {
+  const context = [`retired: ${reason}`, fact.context?.trim()].filter(Boolean).join(' | ');
   const validUntil = fact.validUntil && /^\d{4}-\d{2}-\d{2}$/.test(fact.validUntil) && fact.validUntil < today ? fact.validUntil : today;
   return { ...fact, active: false, validUntil, context };
 }
@@ -83,8 +102,8 @@ export function strikeFenceRow(body: string, rowNum: number, strike: (fact: Pars
   const target = parsed.facts.find(f => f.rowNum === rowNum);
   if (!target) return null;
   const updated: ParsedFact[] = parsed.facts.map(f => f.rowNum === rowNum ? strike(f) : f);
-  const begin = body.indexOf(FENCE_BEGIN);
-  const end = body.indexOf(FENCE_END, begin + 1);
+  // The splice uses the parser's own code-aware locator: a marker quoted in code (an inline span) above the fence is not it (#8059).
+  const { beginIdx: begin, endIdx: end } = locateOutsideCode(body, FENCE_BEGIN, FENCE_END);
   if (begin === -1 || end === -1) return null;
   return body.slice(0, begin) + renderFactsTable(updated) + body.slice(end + FENCE_END.length);
 }
@@ -125,17 +144,25 @@ export async function forgetFactInFence(
      * durable withdrawal is recorded, so the old claim can be remembered
      * again and no other page is invalidated.
      */
-    supersededBy?: { rowNum: number | null };
+    /** `validUntil`: where supersede-interval.ts's rule ends the row; absent (no replacement date) it ends at its own earlier end or now. */
+    supersededBy?: { rowNum: number | null; validUntil?: Date; factId?: number };
+    /**
+     * Retirement, not withdrawal: the source item the fact was extracted from
+     * changed or was deleted upstream. Expires and strikes the row with
+     * `retired: <reason>` in its context; no durable withdrawal is recorded, so a
+     * re-extraction of the current source may assert the claim again.
+     */
+    retired?: string;
   } = {},
 ): Promise<ForgetFactResult> {
   const reason = opts.reason ?? 'forgotten';
   const today = todayUtc();
   const supersession = opts.supersededBy;
   const strike = (fact: ParsedFact) => supersession
-    ? supersededFact(fact, today, supersession.rowNum)
-    : withdrawnFact(fact, today, reason);
+    ? supersededFact(fact, today, supersession.rowNum, supersession.validUntil && formatFenceDate(supersession.validUntil))
+    : opts.retired !== undefined ? retiredFact(fact, today, opts.retired) : withdrawnFact(fact, today, reason);
 
-  const rows = await engine.executeRaw<FactDbRow>(
+  const readFact = (db: BrainEngine) => db.executeRaw<FactDbRow>(
     `SELECT id, source_id, entity_slug, row_num, source_markdown_slug, expired_at, visibility
        FROM facts WHERE id = $1`,
     [factId],
@@ -143,44 +170,63 @@ export async function forgetFactInFence(
   // Trust-boundary scope check BEFORE any state inspection: a row outside the
   // caller's source (or private, for remote callers) is reported as not_found,
   // never distinguished from a missing id.
-  if (rows.length === 1) {
-    const r = rows[0];
-    const outOfScope =
-      (opts.sourceId !== undefined && r.source_id !== opts.sourceId) ||
-      (opts.worldOnly === true && r.visibility !== 'world');
-    if (outOfScope) {
-      return { ok: false, path: 'not_found', reason };
-    }
-  }
-  if (rows.length === 0) {
-    return { ok: false, path: 'not_found', reason };
-  }
-  const row = rows[0];
+  const inScope = (r: FactDbRow) => (opts.sourceId === undefined || r.source_id === opts.sourceId)
+    && (opts.worldOnly !== true || r.visibility === 'world');
+  const [row] = await readFact(engine);
+  if (!row || !inScope(row)) return { ok: false, path: 'not_found', reason };
 
   const { assertCoordinatedWrite } = await import('../persistence/context.ts');
   await assertCoordinatedWrite(engine, row.source_id);
 
   // A stale source file or rebuilt index must not silently restore an exact
   // withdrawn claim. Intent commits independently of filesystem availability.
-  // A supersession only expires the row.
-  if (supersession) {
-    await maintenanceTransaction(engine, tx => tx.executeRaw(`UPDATE facts SET valid_until = LEAST(COALESCE(valid_until, now()), now()), expired_at = now()
-      WHERE id = $1 AND expired_at IS NULL`, [factId]));
+  // A supersession or a retirement only expires the row; a supersession with a date ends it there (supersede-interval.ts).
+  if (supersession || opts.retired !== undefined) {
+    const outcome = await maintenanceTransaction(engine, async tx => {
+      const updated = await tx.executeRaw(`UPDATE facts SET valid_until = COALESCE($2::timestamptz, GREATEST(valid_from, LEAST(COALESCE(valid_until, now()), now()))), expired_at = now()
+        WHERE id = $1 AND source_id = $3 AND ($4::boolean = false OR visibility = 'world') AND expired_at IS NULL RETURNING id`,
+      [factId, supersession?.validUntil?.toISOString() ?? null, opts.sourceId ?? row.source_id, opts.worldOnly === true]);
+      if (updated.length) {
+        if (supersession?.factId !== undefined) await tx.linkSupersededFact(factId, supersession.factId);
+        return 'expired';
+      }
+      const [current] = await readFact(tx);
+      return !current || !inScope(current) ? 'not_found' : 'already_expired';
+    });
+    if (outcome !== 'expired') return { ok: false, path: outcome, reason };
   } else {
-    await maintenanceTransaction(engine, tx => recordFactWithdrawal(tx, factId, row.source_id, opts.worldOnly === true));
-  }
-
-  if (row.expired_at !== null) {
-    return { ok: false, path: 'already_expired', reason };
+    // W1 #6783 §5.1: the withdrawal's ledger publication is marked committed once its transaction commits.
+    const publicationId = randomUUID();
+    const beliefReport = { appended: 0 };
+    const commitMeta: { found?: boolean; expiredIds?: number[] } = {};
+    await maintenanceTransaction(engine, tx => recordFactWithdrawal(tx, factId, row.source_id, opts.worldOnly === true, { publicationId, beliefReport, commitMeta }));
+    if (beliefReport.appended) await markBeliefCommits(engine, [publicationId]).catch(() => undefined);
+    if (!commitMeta.found) return { ok: false, path: 'not_found', reason };
+    if (!(commitMeta.expiredIds ?? []).includes(Number(factId))) return { ok: false, path: 'already_expired', reason };
   }
 
   // Mirror the retraction in the page body. The withdrawal record protects
   // active facts even if this best-effort mirror fails or a stale file returns.
+  // Wave B (spec 11): a segmented page's row is struck in the segment holding its fence (a new generation; only the
+  // rewritten occurrences' chunks are replaced), never by loading the body. As `strikeFenceRow` on the whole string,
+  // only the first facts fence is a candidate: of the compiled truth for the DB body, of truth then timeline for the
+  // file mirror (the file holds both); a first fence without the row strikes nothing.
+  const strikeSegments = async (pageId: number, regions: readonly BodyRegion[], strikeRow = strike): Promise<void> => {
+    let first = true;
+    await maintenanceTransaction(engine, tx => rewriteLiveSegmentedFences(tx, pageId, async (fence, at) => {
+      if (!first || !regions.includes(at.region) || !fence.includes(FENCE_BEGIN)) return fence;
+      first = false;
+      return strikeFenceRow(fence, row.row_num!, strikeRow) ?? fence;
+    }));
+  };
+  let mirrorWarning: string | undefined;
   const strikeDbBody = async (): Promise<void> => {
     if (row.row_num === null || row.source_markdown_slug === null) return;
     const slug = row.source_markdown_slug;
+    const expected = await readStoredBody(engine, row.source_id, slug);
     const page = await engine.getPage(slug, { sourceId: row.source_id });
     if (!page) return;
+    if (isSegmentedPage(page)) return strikeSegments(page.id, ['truth']);
     const struck = strikeFenceRow(page.compiled_truth ?? '', row.row_num, strike);
     if (struck === null) return;
     // The FILE was not rewritten on this tier, so the row must NOT keep the
@@ -188,8 +234,16 @@ export async function forgetFactInFence(
     // content_chunks with the live claim for good. A row-shaped hash over the
     // struck body can never equal the unchanged file's, so the next sync
     // re-imports + re-chunks through the withdrawal overlay.
-    await maintenanceTransaction(engine, tx => tx.refreshPageBody(slug, row.source_id, struck, page.timeline ?? '',
-      contentHash({ ...page, compiled_truth: struck })));
+    await maintenanceTransaction(engine, async tx => {
+      const current = await readStoredBody(tx, row.source_id, slug, true);
+      if (!current || !expected || current.compiled_truth !== expected.compiled_truth || current.timeline !== expected.timeline) {
+        mirrorWarning = `${slug} (revision_conflict: the database body changed while the withdrawal mirror ran; the withdrawal or supersession remains authoritative. Read the current page and re-save it to refresh the physical mirror)`;
+        console.warn(`[facts.forget] ${mirrorWarning}`);
+        return;
+      }
+      await tx.createVersion(slug, { sourceId: row.source_id });
+      await tx.refreshPageBody(slug, row.source_id, struck, page.timeline ?? '', contentHash({ ...page, compiled_truth: struck }));
+    });
   };
 
   // DB-only path: the withdrawal remains authoritative during reimport.
@@ -197,13 +251,12 @@ export async function forgetFactInFence(
   // holds the same per-page lock the fence writers do (`locked` = the fence
   // tier is calling from inside its own withPageLock).
   const legacyExpire = async (locked = false): Promise<ForgetFactResult> => {
-    const ok = row.expired_at === null; // the expiry already committed above.
-    if (ok && row.source_markdown_slug !== null) {
+    if (row.source_markdown_slug !== null) {
       const slug = row.source_markdown_slug;
       await (locked ? strikeDbBody() : withPageLock(slug, strikeDbBody, { timeoutMs: 5_000 }))
-        .catch(() => { /* best-effort, see above */ });
+        .catch(err => { if (classifyItemFailure(err).scope === 'run') throw err; });
     }
-    return { ok, path: 'legacy_db', reason };
+    return { ok: true, path: 'legacy_db', reason, ...(mirrorWarning ? { warning: mirrorWarning } : {}) };
   };
 
   // Fence path requires: v51 columns set + source.local_path set.
@@ -213,13 +266,10 @@ export async function forgetFactInFence(
     row.entity_slug !== null;
 
   if (!canFence) return legacyExpire();
+  if (await isWriteThroughDisabled(engine) || await readOnlyCheckout(engine, row.source_id)) return legacyExpire();
 
   // Look up source.local_path.
-  const sources = await engine.executeRaw<SourceRow>(
-    `SELECT id, local_path FROM sources WHERE id = $1 LIMIT 1`,
-    [row.source_id],
-  );
-  const localPath = sources[0]?.local_path ?? null;
+  const localPath = await engine.readSourceLocalPath(row.source_id);
   if (!localPath) return legacyExpire();
 
   const slug = row.source_markdown_slug!;
@@ -247,6 +297,15 @@ export async function forgetFactInFence(
 
     return withPageLock(slug, async () => {
       const body = readFileSync(filePath, 'utf-8');
+      const page = await engine.getPage(slug, { sourceId: row.source_id });
+      const segmented = page && isSegmentedPage(page);
+      const stored = segmented ? null : await readStoredBody(engine, row.source_id, slug);
+      const held = (when: 'before' | 'during'): ForgetFactResult => {
+        const warning = fileDatabaseDriftToken(slug, row.source_id, when, 'the withdrawal or supersession remains authoritative; only its page mirror is held');
+        console.warn(`[facts.forget] ${warning}`);
+        return { ok: true, path: 'legacy_db', reason, warning };
+      };
+      if (!segmented && (stored ? !fileBodyMatchesStored(body, slug, stored) : page !== null)) return held('before');
       // Fence missing the row (DB drifted from markdown) or its markers (race /
       // corruption): fall through to legacy expire so the user's intent
       // succeeds; doctor surfaces the drift separately.
@@ -263,17 +322,29 @@ export async function forgetFactInFence(
         // DB expire so the user's forget intent still succeeds.
         return legacyExpire(true);
       }
+      if (!segmented) {
+        const written = await maintenanceTransaction(engine, async tx => {
+          if (!existsSync(filePath) || readFileSync(filePath, 'utf-8') !== body) return false;
+          if (stored ? !await bestEffortStoredBodyMirror(tx, row.source_id, slug, stored,
+            savepoint => mirrorFileBody(savepoint, row.source_id, slug, tmpBody, stored), err => {
+              mirrorWarning = `FACTS_PAGE_MIRROR_FAILED: ${slug} (source ${row.source_id}): ${err instanceof Error ? err.message : String(err)}; page cache stale until gbrain sync --source ${row.source_id}`;
+              console.warn(`[facts.forget] ${mirrorWarning}`);
+            }) : await readStoredBody(tx, row.source_id, slug, true)) return false;
+          if (!existsSync(filePath) || readFileSync(filePath, 'utf-8') !== body) throw new WithdrawalFileChanged();
+          assertSourceFilesystemActive();
+          renameSync(tmpPath, filePath);
+          return true;
+        }).catch(err => {
+          if (err instanceof WithdrawalFileChanged) return false;
+          throw err;
+        });
+        if (!written) {
+          rmSync(tmpPath, { force: true });
+          return held('during');
+        }
+        return { ok: true, path: 'fence', reason, ...(mirrorWarning ? { warning: mirrorWarning } : {}) };
+      }
       renameSync(tmpPath, filePath);
-
-      // Stamp the DB to match: valid_until = today, expired_at = now().
-      // This keeps DB query patterns (active facts WHERE expired_at IS NULL)
-      // accurate the moment the forget commits, without waiting for the
-      // next extract_facts cycle phase to reconcile.
-      await maintenanceTransaction(engine, tx => tx.executeRaw(
-        `UPDATE facts SET valid_until = $1, expired_at = now()
-         WHERE id = $2 AND expired_at IS NULL`,
-        [today, factId],
-      ));
 
       // #4696: mirror the rewritten file into the DB body, or the reconcile
       // (which reads pages.compiled_truth) resurrects the claim before the
@@ -287,13 +358,11 @@ export async function forgetFactInFence(
       // hash of its pre-mirror content, which the rewritten file can't match.
       // Best-effort — file + facts row are already correct.
       try {
-        const reparsed = parseMarkdown(tmpBody, `${slug}.md`);
         const page = await engine.getPage(slug, { sourceId: row.source_id });
-        if (page) {
-          await maintenanceTransaction(engine, tx => tx.refreshPageBody(slug, row.source_id,
-            sanitizeText(reparsed.compiled_truth), sanitizeText(reparsed.timeline),
-            page.content_hash || contentHash(page)));
-        }
+        // The withdrawal already struck the segmented row with the overlay's reason; it takes the file's row, as the
+        // inline body takes the file's text, so the caller's reason reaches the stored body.
+        const fileRow = parseFactsFence(tmpBody).facts.find(f => f.rowNum === targetRowNum);
+        if (page && isSegmentedPage(page)) await strikeSegments(page.id, ['truth', 'timeline'], fileRow ? () => fileRow : strike);
       } catch { /* degrades to the pre-#4696 window (stale until the next sync) */ }
 
       return { ok: true, path: 'fence', reason };
@@ -303,3 +372,5 @@ export async function forgetFactInFence(
     ? mirrorWithdrawal()
     : withSourceFilesystemLock(engine, resolved.writeRoot, mirrorWithdrawal);
 }
+
+class WithdrawalFileChanged extends Error {}

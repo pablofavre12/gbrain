@@ -44,6 +44,14 @@ files, credentials or database URLs into a public report.
 
 ### Upgrade and rollback ordering
 
+If a container's process manager or another external launcher runs
+`gbrain jobs work` and starts it again when it exits, declare that with
+`gbrain config set self_upgrade.worker_launcher external`. During an upgrade,
+gbrain sends SIGTERM so that worker drains its jobs, then waits up to six
+minutes for the launcher to start a worker on the installed build for the same
+brain. Leave the key unset for a hand-started worker. See
+[upgrade restarts](upgrades-auto-update.md#restart) to preview the handoff.
+
 Upgrading while an older owner (0.59.0.0 or earlier) is still running keeps
 working: that owner respawns the upgraded worker, which processes jobs without
 publishing readiness status. Restart the owner when convenient to get readiness
@@ -427,8 +435,8 @@ It's idempotent. On an install that already migrated it's a cheap no-op.
 ## Context
 
 The Minions schema, queue, worker, and migration skill ship together, and
-the migration fires automatically on `gbrain upgrade` and via the
-`postinstall` hook. An install is half-migrated when the schema is present
+the migration fires automatically on `gbrain upgrade` (and on
+`gbrain apply-migrations --yes`). An install is half-migrated when the schema is present
 but the migration never completed: no `~/.gbrain/preferences.json`,
 autopilot still runs inline, cron jobs still call `agentTurn`. This guide
 covers detecting that state and finishing the migration.
@@ -453,8 +461,12 @@ is pending again, and doctor warns that it has not run yet with the plain
 a host migration that a newer one already ran past, so it never ran:
 
 ```
-[WARN] minions_migration: 1 host migration(s) not run yet: 0.53.0. Run: gbrain apply-migrations --yes
+[WARN] minions_migration: 1 host migration(s) not run yet: 0.46.3. Run: gbrain apply-migrations --yes
 ```
+
+`gbrain doctor --fast` has no database connection, so it cannot read the
+brain config that declines an opt-out migration (v0.53.0) and leaves such a
+version out of that list; the full `gbrain doctor` reports it.
 
 (Missing `~/.gbrain/preferences.json` on a fresh install is a valid
 pre-`apply-migrations` state — doctor deliberately does NOT fail on that

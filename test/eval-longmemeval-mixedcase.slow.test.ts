@@ -38,6 +38,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { runEvalLongMemEval } from '../src/commands/eval-longmemeval.ts';
+import { KNOBS_HASH_VERSION } from '../src/core/search/mode.ts';
 import { createBenchmarkBrain } from '../src/eval/longmemeval/harness.ts';
 import { redactSecrets, retrievalConfigHash, type KnobsFingerprint, type RetrievalPins } from '../src/eval/longmemeval/run-config.ts';
 import { makeStubClient } from './helpers/longmemeval-stub.ts';
@@ -48,6 +49,7 @@ import { rerankerReadiness } from '../src/core/ai/reranker-readiness.ts';
 import { __setEmbedTransportForTests, configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
 import { fnv1a } from '../src/eval/deterministic-embed.ts';
 import type { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
 
 const FIXTURE = join(import.meta.dir, 'fixtures', 'longmemeval-mixedcase.jsonl');
 const BASE = ['--keyword-only', '--retrieval-only', '--no-trajectory', '--by-type', '--top-k', '5'];
@@ -196,7 +198,7 @@ describe('mixed-case fixture — raw-id join + strict/lenient recall', () => {
     expect(rc.retrieval_config_hash).toBe(rows[0].retrieval_config_hash);
     expect(rc.knobs_hash).toMatch(/^[0-9a-f]{16}$/);
     baseKnobsHash = rc.knobs_hash;
-    expect(rc.knobs_hash_version).toBe(31);
+    expect(rc.knobs_hash_version).toBe(KNOBS_HASH_VERSION);
     expect(rc.cache).toBeNull();
     expect(rc.cache_skipped).toBe('keyword_only');
     expect(rc.reranker_skipped_rows).toBe(0);
@@ -538,7 +540,7 @@ describe('silent vector-arm / expansion degradation is a gate (mirrors --reranke
 
 describe('reranker preflight keys on the RESOLVED pin', () => {
   const NON_KW = [FIXTURE, '--retrieval-only', '--no-trajectory', '--by-type', '--top-k', '5'];
-  const notReady = async (_engine: PGLiteEngine, model: string) => ({ plane: 'config' as const, readiness: rerankerReadiness(model, {}) }); // no provider key → not ready
+  const notReady = async (_engine: BrainEngine, model: string) => ({ plane: 'config' as const, readiness: rerankerReadiness(model, {}) }); // no provider key → not ready
 
   test('--reranker on + a not-ready reranker exits 2 with the fix text before any question runs', async () => {
     const out = join(tmp, 'preflight.jsonl');
@@ -550,7 +552,7 @@ describe('reranker preflight keys on the RESOLVED pin', () => {
   test('NO --reranker flag: the balanced bundle turns the reranker on → the same preflight fires (exit 2); --reranker off skips it', async () => {
     const out = join(tmp, 'preflight-bundle.jsonl');
     let probes = 0;
-    const probe = async (e: PGLiteEngine, model: string) => { probes++; return notReady(e, model); };
+    const probe = async (e: BrainEngine, model: string) => { probes++; return notReady(e, model); };
     const code = await runCapturingExit([...NON_KW, '--mode', 'balanced', '--output', out], { engine, rerankerReadiness: probe });
     expect(code).toBe(2);
     expect(probes).toBe(1);

@@ -17,8 +17,26 @@
  * gets cached.
  */
 
+import { atomicRedactionSplit } from './output-redaction.ts';
+import { safeSplitIndex } from '../text-safe.ts';
+
 /** Default snippet budget (chars) for subagent callers when config is unset. */
 export const DEFAULT_AGENT_SNIPPET_CHARS = 300;
+
+/**
+ * #7164: the most chunk text one search/query row returns when the caller set
+ * no snippet cap. The chunker stores at most a few thousand characters per
+ * chunk; a chunk written before that cap can hold tens of thousands, which a
+ * caller asking for ten rows never budgeted for. The marker names the window read
+ * that returns the rest; `snippet_chars: 0` returns full text.
+ */
+export const RESULT_CHUNK_CHARS = 8000;
+
+/** The cap for one call: an explicit `snippet_chars` (0 = full text) wins, then the resolved snippet cap, then RESULT_CHUNK_CHARS. */
+export function resultChunkCap(snippetChars: unknown, snippetCap: number): number {
+  if (typeof snippetChars === 'number' && Number.isFinite(snippetChars)) return snippetCap;
+  return snippetCap > 0 ? snippetCap : RESULT_CHUNK_CHARS;
+}
 
 export function buildSnippetMarker(slug: string | undefined, droppedChars: number, followUp?: { op: string; args: Record<string, string> }, chunkId?: number): string {
   // Large pages: a hit past the first chunk points at its own window (get_page around_chunk_id), not at the whole page.
@@ -44,11 +62,13 @@ export function applySnippetCap<T extends { chunk_text?: unknown; slug?: unknown
   const out = results.map((r) => {
     const text = r.chunk_text;
     if (typeof text !== 'string' || text.length <= chars) return r;
+    const keep = safeSplitIndex(text, atomicRedactionSplit(text, chars, { keepLeading: true }));
+    if (keep >= text.length) return r;
     anyTruncated = true;
     const slug = typeof r.slug === 'string' ? r.slug : undefined;
     return {
       ...r,
-      chunk_text: text.slice(0, chars) + buildSnippetMarker(slug, text.length - chars, r.follow_up,
+      chunk_text: text.slice(0, keep) + buildSnippetMarker(slug, text.length - keep, r.follow_up,
         typeof r.chunk_index === 'number' && r.chunk_index > 0 && typeof r.chunk_id === 'number' ? r.chunk_id : undefined),
     };
   });

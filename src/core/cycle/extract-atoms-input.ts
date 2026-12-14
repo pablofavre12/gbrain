@@ -19,8 +19,14 @@
 import type { BrainEngine } from '../engine.ts';
 import type { SqlEngine } from '../persistence/model.ts';
 import { truncateUtf8 } from '../text-safe.ts';
-import { corpusTextForExtraction } from '../context/corpus-segments.ts';
+import { extractableCorpusText } from '../context/ambient-recall-strip.ts';
 import { AtomPageStateError, type AtomPageInput } from './extract-atoms-page-state.ts';
+import { EXTRACTION_PIPELINE_VERSION, planExtraction, type ExtractionPlan, type StoredWatermark } from '../extraction-watermark.ts';
+import { PROTECTED_PAIRS, renderFactsRegion, sanitizeRemoteBody } from '../remote-body.ts';
+import { sanitizeText } from '../batch-rows.ts';
+import { stripMaterializedMarkers } from '../timeline-marker.ts';
+import { protectedRegions } from '../fence-scan.ts';
+import { createHash } from 'node:crypto';
 
 export const DEFAULT_EXTRACT_MAX_INPUT_CHARS = 50_000;
 export const EXTRACT_MAX_INPUT_CHARS_KEY = 'cycle.extract_atoms.max_input_chars';
@@ -43,31 +49,252 @@ export async function resolveExtractAtomsInputCap(engine: BrainEngine): Promise<
 }
 
 export type ExtractAtomsItem =
-  | { kind: 'transcript'; filePath: string; content: string; contentHash: string }
+  | { kind: 'transcript'; filePath: string; content: string; contentHash: string; transcriptKey?: string }
   | ({ kind: 'page' } & AtomPageInput);
 
 export interface ExtractAtomsInput {
   /** Exactly the text the model receives; quote provenance verifies against it. */
   promptContent: string;
-  /** The text was longer than the cap: the model does not read its tail. */
+  /** The model does not read the whole item (a head, an appended tail or its newest window): partial disposition. */
   truncated: boolean;
   /** Characters of the text the cap applied to (post paste-strip for a transcript). */
   inputChars: number;
+  /** A page's watermark plan (extraction-watermark.ts), stored once the item's extraction succeeded. */
+  plan?: ExtractionPlan;
+  /** A page's whole model input under this extractor version, stored with a complete scan (GST-4020: an edit that leaves it unchanged reuses the atoms). */
+  inputSha256?: string;
+  /** Pre-#10886 digests (both stripped and unstripped under the v1 prefix), matched read-only against existing checkpoints on upgrade. */
+  legacyInputSha256s?: string[];
+}
+
+const EMPTY_FENCE_HEADING_LINE_RE = [
+  /^ {0,3}##[ \t]+facts[ \t]*$/i,
+  /^ {0,3}##[ \t]+takes[ \t]*$/i,
+] as const;
+const SECTION_END_HEADING_RE = /^ {0,3}#{1,2}(?:[ \t]|$)/;
+
+function trimTrailingNewlines(s: string): string {
+  let end = s.length;
+  while (end > 0) {
+    const ch = s.charCodeAt(end - 1);
+    if (ch === 10 || ch === 13) end--;
+    else break;
+  }
+  return end === s.length ? s : s.slice(0, end);
+}
+
+function replaceLeadingNewlines(s: string, replacement: string): string {
+  let start = 0;
+  while (start < s.length) {
+    const ch = s.charCodeAt(start);
+    if (ch === 10 || ch === 13) start++;
+    else break;
+  }
+  return start === 0 ? s : replacement + s.slice(start);
+}
+
+/** Whether a gap text introduces visible content before the next level-1/2 ATX heading (or defers to what follows). */
+function gapHasVisibleInSection(gap: string, visibleAfter: boolean): boolean {
+  let i = 0;
+  while (i < gap.length) {
+    const ch = gap.charCodeAt(i);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) i++;
+    else break;
+  }
+  if (i === gap.length) return visibleAfter;
+  const lineStart = gap.lastIndexOf('\n', i) + 1;
+  const nextNl = gap.indexOf('\n', i);
+  let lineEnd = nextNl === -1 ? gap.length : nextNl;
+  if (lineEnd > lineStart && gap.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+  return !SECTION_END_HEADING_RE.test(gap.slice(lineStart, lineEnd));
+}
+
+interface DigestChunk {
+  text: string;
+  hasNonWs: boolean;
+  prevNonWsIdx: number;
+  endNewline: boolean;
+  candidate: { pair: 0 | 1; offset: number } | null;
+}
+
+/**
+ * Normalize a page body for atom-input digesting as a world reader sees it, while dropping
+ * any `## Facts` / `## Takes` heading whose fence rendered empty AND whose remaining Markdown
+ * section contains no visible prose or rows (e.g. when accepting the first take appends
+ * `## Takes\n\n<takes fence>`). Uses a chunk array with cached per-chunk metadata and linear
+ * newline trimming so every pathological input shape stays strictly O(n).
+ */
+function sanitizeAtomPageBody(raw: string, omitRows?: ReadonlySet<number>): string {
+  if (typeof raw !== 'string') return '';
+  const body = stripMaterializedMarkers(sanitizeText(raw));
+  const { regions, truncatedAt } = protectedRegions(body, PROTECTED_PAIRS);
+  const gaps: string[] = [];
+  const repls: string[] = [];
+  let cursor = 0;
+  for (const region of regions) {
+    gaps.push(body.slice(cursor, region.start));
+    cursor = region.end;
+    const text = body.slice(region.start, region.end);
+    repls.push(region.pair === 0 ? renderFactsRegion(text, false, omitRows) : '');
+  }
+  gaps.push(truncatedAt === -1 ? body.slice(cursor) : body.slice(cursor, truncatedAt));
+
+  const sectionEmptyAfter = new Array<boolean>(regions.length);
+  let visible = false;
+  for (let k = regions.length - 1; k >= 0; k--) {
+    visible = gapHasVisibleInSection(gaps[k + 1]!, visible);
+    sectionEmptyAfter[k] = !visible;
+    if (repls[k]!.trim().length > 0) visible = true;
+  }
+
+  const chunks: DigestChunk[] = [];
+  let lastNonWsIdx = -1;
+  let trailingNewline = false;
+
+  const analyzeChunk = (text: string, prevIdx: number, prevNewline: boolean): DigestChunk => {
+    let end = text.length;
+    let sawNewline = false;
+    while (end > 0) {
+      const ch = text.charCodeAt(end - 1);
+      if (ch === 10 || ch === 13) { sawNewline = true; end--; }
+      else if (ch === 32 || ch === 9) end--;
+      else break;
+    }
+    if (end === 0) {
+      return { text, hasNonWs: false, prevNonWsIdx: prevIdx, endNewline: prevNewline || sawNewline, candidate: null };
+    }
+    let candidate: { pair: 0 | 1; offset: number } | null = null;
+    const nl = text.lastIndexOf('\n', end - 1);
+    if (nl >= 0 || prevIdx === -1 || prevNewline) {
+      const offset = nl + 1;
+      const line = text.slice(offset, end);
+      if (EMPTY_FENCE_HEADING_LINE_RE[0].test(line)) candidate = { pair: 0, offset };
+      else if (EMPTY_FENCE_HEADING_LINE_RE[1].test(line)) candidate = { pair: 1, offset };
+    }
+    return { text, hasNonWs: true, prevNonWsIdx: prevIdx, endNewline: sawNewline, candidate };
+  };
+
+  const pushChunk = (text: string) => {
+    if (!text.length) return;
+    const entry = analyzeChunk(text, lastNonWsIdx, trailingNewline);
+    chunks.push(entry);
+    if (entry.hasNonWs) lastNonWsIdx = chunks.length - 1;
+    trailingNewline = entry.endNewline;
+  };
+
+  const syncTailState = () => {
+    if (!chunks.length) {
+      lastNonWsIdx = -1;
+      trailingNewline = false;
+      return;
+    }
+    const top = chunks[chunks.length - 1]!;
+    lastNonWsIdx = top.hasNonWs ? chunks.length - 1 : top.prevNonWsIdx;
+    trailingNewline = top.endNewline;
+  };
+
+  let strippedHeading = false;
+  for (let k = 0; k < regions.length; k++) {
+    let before = gaps[k]!;
+    if (strippedHeading) {
+      before = replaceLeadingNewlines(before, chunks.length > 0 ? '\n\n' : '');
+      strippedHeading = false;
+    }
+    pushChunk(before);
+    const replacement = repls[k]!;
+    if (replacement === '') {
+      if (sectionEmptyAfter[k] && lastNonWsIdx >= 0 && trailingNewline) {
+        const cand = chunks[lastNonWsIdx]!.candidate;
+        if (cand && cand.pair === regions[k]!.pair) {
+          chunks.length = lastNonWsIdx + 1;
+          const popped = chunks.pop()!;
+          const prefix = trimTrailingNewlines(popped.text.slice(0, cand.offset));
+          if (prefix.length === 0) {
+            while (chunks.length > 0) {
+              const top = chunks[chunks.length - 1]!;
+              const trimmed = trimTrailingNewlines(top.text);
+              if (trimmed.length === 0) {
+                chunks.pop();
+                continue;
+              }
+              if (trimmed.length !== top.text.length) {
+                const baseIdx = top.prevNonWsIdx;
+                const baseNl = baseIdx >= 0 ? chunks[baseIdx]!.endNewline : false;
+                chunks[chunks.length - 1] = analyzeChunk(trimmed, baseIdx, baseNl);
+              }
+              break;
+            }
+            syncTailState();
+          } else {
+            syncTailState();
+            pushChunk(prefix);
+          }
+          strippedHeading = true;
+          continue;
+        }
+      }
+    } else {
+      pushChunk(replacement);
+    }
+  }
+  let tail = gaps[regions.length]!;
+  if (strippedHeading) {
+    tail = tail.trim() === '' ? '' : replaceLeadingNewlines(tail, chunks.length > 0 ? '\n\n' : '');
+  }
+  if (tail.length > 0) pushChunk(tail);
+  return trimTrailingNewlines(chunks.map(c => c.text).join(''));
 }
 
 /**
  * Bind the cut once. Pastes are stripped from a transcript first (#5812), the
  * cap is applied UTF-8-safely (#4529/#4540: a bare slice can split a
  * surrogate pair), and `truncated` is measured on the text the cap applied to.
+ * Large pages A7: a page whose stored watermark still matches its body reads
+ * the text appended since (`watermark`); a tail read is partial input too, so
+ * the #6503 disposition holds (no completion stamp, nothing retired).
+ * A page is read as a world reader sees it (`sanitizeRemoteBody` over its
+ * canonical body: the takes fence, facts rows other than world, withdrawn rows
+ * and `omitRows`, the world rows held from world readers (GST-2891), removed),
+ * so neither the prompt, the atoms nor a verified quote can carry a row a
+ * remote read of the page hides; the cap and the watermark stay bound to that
+ * exact text while `inputSha256` normalizes empty `## Facts` / `## Takes`
+ * sections (`sanitizeAtomPageBody`) so adding or editing hidden fences reuses
+ * unchanged atoms without invalidating stored watermarks.
  */
-export function extractAtomsInput(item: ExtractAtomsItem, maxInputChars: number): ExtractAtomsInput {
-  const text = item.kind === 'transcript' ? corpusTextForExtraction(item.filePath, item.content) : item.content;
+export function extractAtomsInput(item: ExtractAtomsItem, maxInputChars: number, watermark: StoredWatermark | null = null,
+  omitRows?: ReadonlySet<number>): ExtractAtomsInput {
+  if (item.kind === 'page') {
+    const rawSanitized = sanitizeRemoteBody(item.content, { omitRows });
+    const plan = planExtraction(rawSanitized, watermark, { cap: maxInputChars, pipeline: 'extract_atoms', emptyTail: 'head' });
+    const digestBody = sanitizeAtomPageBody(item.content, omitRows);
+    const inputSha256 = atomInputDigest(digestBody);
+    const legacySet = new Set([legacyAtomInputDigest(digestBody), legacyAtomInputDigest(`${digestBody}\n`), legacyAtomInputDigest(rawSanitized)]);
+    const legacyInputSha256s = [...legacySet];
+    return { promptContent: plan.text, truncated: plan.mode !== 'full', inputChars: rawSanitized.length, plan, inputSha256, legacyInputSha256s };
+  }
+  const text = extractableCorpusText(item.filePath, item.content);
   const promptContent = truncateUtf8(text, maxInputChars);
   return { promptContent, truncated: promptContent.length < text.length, inputChars: text.length };
 }
 
-/** The one stderr line per cut item; names the knob that raises the cap. */
-export function inputTruncatedLine(originLabel: string, input: ExtractAtomsInput, maxInputChars: number): string {
+/** The digest of a page's model input, domain-separated from pre-#10886 unstripped digests. */
+export function atomInputDigest(body: string): string {
+  return createHash('sha256').update(`extract_atoms:${EXTRACTION_PIPELINE_VERSION.extract_atoms}:v2\0${body}`).digest('hex');
+}
+
+/** Pre-#10886 digest (over raw sanitizeRemoteBody), matched read-only against existing checkpoints on upgrade. */
+export function legacyAtomInputDigest(body: string): string {
+  return createHash('sha256').update(`extract_atoms:${EXTRACTION_PIPELINE_VERSION.extract_atoms}\0${body}`).digest('hex');
+}
+
+/** The one stderr line per cut item; names the knob that raises the cap. Null for a complete appended-tail read. */
+export function inputTruncatedLine(originLabel: string, input: ExtractAtomsInput, maxInputChars: number): string | null {
+  const cut = input.plan?.truncated;
+  if (input.plan && !cut) return null;
+  if (cut?.kind === 'tail_window') {
+    return `[extract_atoms] ${originLabel}: ${cut.total_chars} chars were appended since the last extraction; the model read the newest ${cut.processed_chars}. `
+      + `Atoms are kept, the item is not marked complete, and doctor's extraction_input_truncated lists it: gbrain config set ${EXTRACT_MAX_INPUT_CHARS_KEY} <n>`;
+  }
   return `[extract_atoms] ${originLabel}: input truncated to ${maxInputChars} of ${input.inputChars} chars; the model did not read the tail. ` +
     `Atoms from the head are kept, the item is not marked complete and is skipped until the cap rises: gbrain config set ${EXTRACT_MAX_INPUT_CHARS_KEY} <n>`;
 }
@@ -134,15 +361,15 @@ export async function recordPartialDisposition(engine: SqlEngine, sourceId: stri
   if (!item.identity) throw new AtomPageStateError('unpinned');
   const rows = await engine.executeRaw(
     `INSERT INTO extract_atoms_page_state (source_incarnation, page_id, content_hash, fail_count, tombstoned, partial_input_chars)
-      SELECT s.incarnation, p.id, p.content_hash, 0, false, $8::integer
+      SELECT s.incarnation, p.id, p.content_hash, 0, false, $7::integer
       FROM pages p JOIN sources s ON s.id=p.source_id
       WHERE p.id=$1 AND s.incarnation=$2::uuid AND p.source_id=$3 AND p.slug=$4
-        AND p.content_hash=$5 AND p.knowledge_revision=$6::uuid AND p.compiled_truth=$7 AND p.deleted_at IS NULL
+        AND p.content_hash=$5 AND p.knowledge_revision=$6::uuid AND p.deleted_at IS NULL
       FOR SHARE OF p, s
       ON CONFLICT (source_incarnation, page_id, content_hash) DO UPDATE
         SET partial_input_chars=EXCLUDED.partial_input_chars, updated_at=now()
       RETURNING page_id`,
-    [item.identity.pageId, item.identity.sourceIncarnation, sourceId, item.slug, item.contentHash, item.identity.revision, item.content, maxInputChars])
+    [item.identity.pageId, item.identity.sourceIncarnation, sourceId, item.slug, item.contentHash, item.identity.revision, maxInputChars])
     .catch((error: unknown) => {
       const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
       throw new AtomPageStateError(code === '42P01' ? 'schema' : code === '42501' ? 'denied' : 'storage');

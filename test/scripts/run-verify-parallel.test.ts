@@ -70,12 +70,14 @@ describe("guard registration ⇒ execution coverage", () => {
   // (via a package.json script that invokes its file), or be explicitly
   // exempted HERE with the reason it runs elsewhere / deliberately not.
   const EXECUTION_EXEMPT: Record<string, string> = {
+    "check-master-preserved.ts":
+      "runs directly in rust-master-preserved-base.yml against committed PR history; not a worktree verify check",
     "check-bun-test-timeout.sh":
       "runs directly as a test.yml verify-job step (not via CHECKS — avoids a package.json edit)",
-    "check-admin-embedded.sh":
-      "duplicates check:admin-build's vite+tsc build; embed freshness covered there",
     "check-bash32.sh":
       "needs Docker or a native bash 3.2: runs as a test.yml verify-job step (bash:3.2 image) and in macos-validation.yml (/bin/bash), never in verify",
+    "check-bytecode-parity.ts":
+      "builds two release binaries (about 40 s): runs directly as a test.yml verify-job step, not via CHECKS",
     "check-test-discriminates.sh":
       "manual per-PR discrimination helper (#3665): reverts named source files and re-runs bun test to prove the test fails without the fix — cannot know which hunk is 'the fix' on an arbitrary diff, so deliberately not in verify/CI (manifest row says the same)",
   };
@@ -348,6 +350,25 @@ exit 0
       expect(kept).toBeDefined();
       expect(readFileSync(join(kept!, "check_jsonb.log"), "utf8")).toContain("stub check failing: check:jsonb");
       rmSync(kept!, { recursive: true, force: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("#9316: creates its default temp log directory under TMPDIR", () => {
+    const { root, env } = makeFallbackHarness();
+    const { GBRAIN_VERIFY_LOG_DIR: _unused, ...defaults } = env;
+    const tmp = join(root, "tmp");
+    mkdirSync(tmp);
+    try {
+      const r = spawnSync("bash", [join(root, "scripts", "run-verify-parallel.sh")], {
+        encoding: "utf8",
+        env: { ...defaults, TMPDIR: tmp, STUB_FAIL_CHECK: "check:jsonb" },
+      });
+      expect(r.status).toBe(1);
+      const kept = /per-check logs kept in (\S+)/.exec(r.stderr)?.[1];
+      if (kept && !kept.startsWith(`${tmp}/`)) rmSync(kept, { recursive: true, force: true });
+      expect(kept?.startsWith(`${tmp}/gbrain-verify-`)).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

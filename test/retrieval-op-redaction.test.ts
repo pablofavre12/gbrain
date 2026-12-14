@@ -25,6 +25,7 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { installFixtureChunks } from './helpers/page-projection.ts';
 import { emptyHome, withEnv } from './helpers/with-env.ts';
 import { extractStaleFromDB } from '../src/commands/extract.ts';
+import { asOwner } from './helpers/owner-tier.ts';
 import { operations, operationsByName, type Operation, type OperationContext } from '../src/core/operations.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
 import { estimateTokens } from '../src/core/search/token-budget.ts';
@@ -75,7 +76,7 @@ beforeAll(async () => {
     timeline: `- ${TODAY}: ${planted('timeline')}`, frontmatter: { summary: planted('summary') },
   }, { sourceId: SRC });
   await engine.putPage('notes/n1', {
-    type: 'note', title: planted('note'), compiled_truth: `${planted('note body')}\nGITHUB_TOKEN=${rand(31)}7\nSee [[${WANTED_TARGET}]].`,
+    type: 'note', title: planted('note'), compiled_truth: `${planted('note body')}\n${planted('link')}\nGITHUB_TOKEN=${rand(31)}7\nSee [[${WANTED_TARGET}]].`,
     timeline: `- ${TODAY}: ${planted('note timeline')}`, frontmatter: {},
   }, { sourceId: SRC });
   await engine.putPage('misc/orphan', { type: 'note', title: planted('orphan'), compiled_truth: planted('orphan body'), frontmatter: {} }, { sourceId: SRC });
@@ -143,14 +144,24 @@ const SWEEP: Record<string, Row> = {
   entity: { args: { name: 'people/alice-example' } },
   synthesize: { skip: 'LLM-backed; keyless test env returns no composition. Wrapper coverage is the registration test below.' },
   list_pages: { args: { limit: 100 } },
+  find_pages: { args: { pattern: '*', limit: 100 } },
+  storage_find: { skip: 'Cards refuse secret-shaped values when written (storage_record_secret) and the shelf is not federated, so this fixture has no card a remote caller can read; test/storage-manifest.test.ts covers both.' },
+  storage_get: { skip: 'Cards refuse secret-shaped values when written (storage_record_secret) and the shelf is not federated, so this fixture has no card a remote caller can read; test/storage-manifest.test.ts covers both.' },
+  storage_list: { skip: 'Cards refuse secret-shaped values when written (storage_record_secret) and the shelf is not federated, so this fixture has no card a remote caller can read; test/storage-manifest.test.ts covers both.' },
   search: { args: { query: 'PLANTMARK note body', limit: 20 } },
   query: { args: { query: 'PLANTMARK note body', limit: 20 } },
+  search_exact: { args: { phrase: 'PLANTMARK' } },
+  whois: { args: { query: planted('person') } },
+  known_names: { args: {} },
   assemble_evidence: { args: { hits: [{ source_id: SRC, slug: 'notes/n1', chunk_id: 0 }], return_unit: 'page' } },
   search_by_image: { skip: 'needs image-embedding infra; cross-modal suites own it. Wrapper coverage is the registration test below.' },
   get_links: { args: { slug: 'notes/n1' } },
   get_backlinks: { args: { slug: 'people/alice-example' } },
   traverse_graph: { args: { slug: 'notes/n1', depth: 2 } },
+  rank_entities: { args: {} },
   get_timeline: { args: { slug: 'people/alice-example' } },
+  entity_timeline: { args: { slug: 'people/alice-example' } },
+  find_conflicts: { args: { slug: 'people/alice-example' }, content: false },
   advisor: { skip: 'aggregate advisory over the installed skill stack; advisor suites own it' },
   get_ingest_log: { args: { limit: 50 } },
   find_orphans: { args: {} },
@@ -177,6 +188,7 @@ const SWEEP: Record<string, Row> = {
   find_contradictions: { args: {}, content: false },
   find_experts: { args: { topic: 'PLANTMARK', limit: 10 } },
   find_trajectory: { args: { entity_slug: 'people/alice-example' } },
+  learned: { args: { since: '2000-01-01' }, content: false },
   code_callers: { skip: 'code-index fixture pipeline; code-intel suites own it' },
   code_callees: { skip: 'code-index fixture pipeline; code-intel suites own it' },
   code_def: { skip: 'code-index fixture pipeline; code-intel suites own it' },
@@ -184,6 +196,9 @@ const SWEEP: Record<string, Row> = {
   code_blast: { skip: 'code-index fixture pipeline; code-intel suites own it' },
   code_flow: { skip: 'code-index fixture pipeline; code-intel suites own it' },
   open_loops: { args: {}, content: false },
+  check_claims: { args: { text: 'PLANTMARK has 3 widgets.' }, content: false },
+  household_due: { args: {}, content: false },
+  at_risk: { args: {}, content: false },
   // retrieval — write/admin/agent (add_timeline_entry echoes the stored entry in its receipt)
   add_timeline_entry: { args: { slug: 'notes/n1', date: TODAY, summary: planted('new timeline'), request_id: randomUUID() } },
   ontology_propose: { skip: 'write op; returns the merged ontology row, covered by the wrapper registration test' },
@@ -203,8 +218,12 @@ const SWEEP: Record<string, Row> = {
   takes_scorecard: { args: {} },
   takes_calibration: { args: {} },
   whoami: { args: {} },
+  capabilities: { args: {} },
+  onboarding_status: { args: {} },
+  propose_jobs: { args: { days: 7 } },
   sources_list: { args: {} },
   sources_status: { args: { id: SRC } },
+  sources_resolve_path: { skip: 'needs a Git checkout of the source; returns paths, slugs, states and counts, never page text; test/sources-resolve-path.test.ts owns it' },
   sources_inspect: { skip: 'local-only inspection of a committed Git repository directory; returns repo metadata, owned by the sources suites' },
   request_tools: { args: { tools: ['get_page'] } },
   connectors_status: { args: {}, remote: false },
@@ -218,6 +237,7 @@ const SWEEP: Record<string, Row> = {
   schema_explain_type: { args: { type: 'note' } },
   schema_review_orphans: { args: { limit: 50 } },
   list_write_conflicts: { args: {} },
+  get_memory_settings: { args: {} },
   // no_stored_text — write receipts (the planted content is the caller's own
   // input here; the receipt must not echo it)
   remember: { args: { fact: planted('remembered'), provenance: 'test:sweep', request_id: randomUUID() } },
@@ -298,13 +318,13 @@ describe('memory verbs redact query-arm text for everyone and facts for remote c
     }, { sourceId: SRC });
     const p = await engine.getPage('notes/verb-page', { sourceId: SRC });
     await installFixtureChunks(engine, 'notes/verb-page', [{ chunk_index: 0, chunk_text: p!.compiled_truth, chunk_source: 'compiled_truth', token_count: 12 }], { sourceId: SRC });
-    await engine.insertFact({ fact: `verbfact key ${factKey}`, entity_slug: 'companies/acme-example', source: `test:${factKey}`, visibility: 'world', embedding: null } as never, { source_id: SRC });
+    await asOwner(engine, tx => tx.insertFact({ fact: `verbfact key ${factKey}`, entity_slug: 'companies/acme-example', source: `test:${factKey}`, visibility: 'world', embedding: null } as never, { source_id: SRC }));
   });
 
   test('recall over MCP: no page token, assignment value or fact key; identities byte-identical', async () => {
     const { text } = await call('recall', { query: 'verbmark rollout', entity: 'companies/acme-example' });
     for (const secret of [pageToken, assigned, factKey]) expect(text.includes(secret)).toBe(false);
-    const body = JSON.parse(text);
+    const body = JSON.parse(text.split('\n')[0]!);
     const hit = body.results.find((r: { slug: string }) => r.slug === 'notes/verb-page');
     expect(hit.provenance).toBe('notes/verb-page');
     expect(hit.chunk).toContain('<REDACTED:github_token>');

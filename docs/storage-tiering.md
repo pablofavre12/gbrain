@@ -35,6 +35,7 @@ storage:
 Path requirements:
 
 - Each directory must end with `/` for canonical form. The validator auto-normalizes missing trailing slashes (one-time info note shows what changed).
+- A tier may also be a one-line flow list, `db_only: [media/x/, 'media/articles/']`. A flow list split over several lines, a nested list, an unquoted value holding a space (a missing comma: `[a/ b/]`), or a `db_only` key outside `storage:`, resolves no directory (a refused `db_only` or `supabase_only` line counts even when another key resolves): `gbrain storage status` names it, and until it is fixed a managed sync keeps every live page whose file is gone (held as `file_drift` with reason `storage_invalid`) instead of deleting it, because it cannot tell which pages are database-only (#8007). A tier overlap holds them the same way. A deprecated `supabase_only` list next to canonical keys is ignored (canonical keys win), so the pages under its directories that `db_only` does not also list are held the same way until you move those directories under `db_only`; `gbrain storage status` names them. `gbrain repair file-drift --prefer file` and `sync.apply_held_deletions` skip these pages while the config stays invalid. Fix `gbrain.yml`, commit it and sync again; the holds clear and each page is decided under the fixed config.
 - A directory cannot appear in both tiers — that's a tier-overlap error and `loadStorageConfig` throws `StorageConfigError`. Edit `gbrain.yml` to remove the overlap and try again.
 - Any other key under `storage:` is ignored with a warning naming it (a typo such as `kep_db` used to be ignored silently).
 
@@ -53,7 +54,8 @@ storage:
 When storage configuration is present, `gbrain sync` automatically manages `.gitignore` entries on every successful sync:
 
 - Adds missing `db_only` directory patterns to `.gitignore`.
-- A file under a `db_only` directory that git already tracked before the declaration stays tracked and shows as modified once the database updates it; untrack it with `git rm --cached <path>`.
+- A file under a `db_only` directory that git already tracked before the declaration stays tracked and shows as modified once the database updates it; untrack it with `gbrain git commit-push --untrack -m "<msg>" -- <dir>`, which keeps the files on disk ([untrack](guides/shared-checkout-git.md#untrack)). While it stays tracked, a label repair on its page sticks, and a commit to the file never widens the page: a privacy label the row holds and the file does not state is kept (a label the file states applies). A managed sync never soft-deletes a live page under a declared `db_only` directory because its file left Git (untracked, ignored or gone): the database copy is canonical (#7324).
+- Re-importing (`gbrain import`) or syncing (`gbrain sync`, managed or unmanaged) an inline Markdown file under a declared `storage.db_only` path preserves omitted DB-managed fences (`## Takes`, `## Facts`, `## Links`) and omitted stored privacy labels from the stored database page (#11182). Incoming content is compared outside omitted managed fences, so an unchanged file skips as a no-op (preserving `content_hash`, `knowledge_revision`, and active rows with zero `generation_held`) and a genuine edit outside those fences carries the stored fences onto the updated database page without writing DB-managed fences back to disk. If the incoming file supplies any marker for a fence kind outside Markdown code (including an explicit empty fence to retire rows), that kind is owned by the incoming file; if an omitted stored fence is unbalanced or malformed, the import fails closed with `invalid_fence` (`unparseable`) so the stored fence is not overwritten. File imports resolve `storage.db_only` from the destination source's configured checkout root (`sources.local_path` or `sync.repo_path`) first, consulting an external import directory's `gbrain.yml` only when the destination source has no configured root.
 - Idempotent — re-running adds no duplicate entries.
 - Stable comment header so the managed block is grep-able.
 - Skipped on `--dry-run` (don't mutate disk in preview mode).
@@ -69,8 +71,8 @@ When storage configuration is present, `gbrain sync` automatically manages `.git
 
 Related doctor coverage: `undeclared_db_only_pages` warns about DB pages with no
 backing file that sit outside every declared `db_only` path. The engine's own
-derive-phase output prefixes (`life/events/`, `atoms/`, `extracts/`,
-`dream-cycle-summaries/`) count as implicitly declared for that check, so healthy
+derive-phase output prefixes (`life/events/`, `atoms/`, `concepts/`, `extracts/`,
+`dream-cycle-summaries/`, and the drift phase's `reports/drift-<date>` report) count as implicitly declared for that check, so healthy
 brains stay quiet without adding them to `gbrain.yml`. They are NOT auto-added to
 `.gitignore` — only explicitly declared `db_only` dirs are. Google and GitHub
 connector sources running under managed persistence without a worktree binding
@@ -86,7 +88,13 @@ Example `.gitignore` addition:
 media/x/
 media/articles/
 meetings/transcripts/
+/decisions/
 ```
+
+A single-folder entry such as `decisions/` is written as `/decisions/`, so it
+ignores only the folder at the repository root and never a tracked folder of the
+same name deeper down (`docs/decisions/`). An older unanchored line gbrain wrote
+stays as it is; change it to the anchored form by hand and commit it.
 
 ### 2. `gbrain export --restore-only` — repopulate missing db_only files
 
@@ -189,6 +197,47 @@ then counts the pages of the active source that owns the repo path (its
 `.gbrain-source` or the longest registered `local_path` containing it), or
 every source's pages when no active source owns it.
 
+## Restoring a page whose file is gone
+
+On a classic brain (no managed persistence) sync keys a page on the file it
+recorded (`source_path`). When that file leaves the checkout (`git rm
+--cached`, an ignore rule, a deletion), sync soft-deletes the page. Restoring
+it with `gbrain restore <slug> --force` while the restore writes no file
+(`sync.write_through` off, a sandboxed agent, a database-only source) used to
+bring the page back still recording the missing file, so the next
+`gbrain sync --full` soft-deleted it again.
+
+Since #6609 such a restore refuses with `source_changed` / detail
+`canonical_file_absent`, restores nothing, and asks you to choose:
+
+- **Keep it file-backed:** put the file back at its recorded path, commit it
+  and run `gbrain sync --source <id>`. Sync restores the page from its file.
+- **Keep it database-only:** `gbrain restore <slug> --source-id <id> --detach`
+  (MCP `restore_page` with `detach: true`). The page is restored without its
+  recorded file and stamped `pages.database_only_reason='detached'`, so no
+  sync removes it. A file synced later at its path binds the page to it again
+  and clears the stamp.
+
+A file that is only missing on this host (an unpulled checkout, another
+machine) never makes a page database-only by itself: detaching is always an
+explicit choice. `--detach` is refused (`invalid_params`) when there is
+nothing to detach (the page is not soft-deleted, its file is in place, or the
+restore re-creates it).
+
+A page under a declared `db_only` directory is canonical in the database, so
+its `--detach` restore publishes database-only even on a managed checkout with
+`sync.write_through` on (#7324): it keeps its page id, content and history,
+forgets its recorded file, writes no file and leaves an ignored cache file
+untouched. Its recorded file must still be gone from the syncable tree. A plain
+restore of such a page keeps its recorded file and its cache file as before;
+sync no longer deletes it either way.
+
+Doctor `missing_recorded_files` warns about live pages whose recorded file is
+not among the files `gbrain sync --full` enumerates (for example a page
+restored the old way), so that sync would soft-delete them; it inspects at most
+50,000 pages per source and asks you which of the choices above each page
+gets. Managed sources are covered by `ghost_pages` instead.
+
 ## Validation
 
 `loadStorageConfig` runs `normalizeAndValidateStorageConfig` after parsing:
@@ -280,6 +329,29 @@ snapshot is reflected. A later withdrawal does not rewrite an already-created
 historical export. Re-import is still subject to the current withdrawal ledger;
 do not restore an old database over committed withdrawal intent.
 
+Export writes no signed storage link it recognizes. A link whose query carries
+an expiring token or signature (a Supabase `/object/sign/` or image-transform
+link, absolute or relative, an S3, R2 or B2 presigned URL, a native B2
+`?Authorization=` link, a Google Cloud Storage, Azure SAS or CDN signed URL) is
+written as the object's stable reference instead: `supabase://<bucket>/<path>`,
+`s3://<bucket>/<key>` or `gs://<bucket>/<key>` (with its `versionId`,
+`generation` or Azure `snapshot` when the link pinned one), the form
+`gbrain files upload` records, or the link without its query string when no
+bucket can be read from it. A link that carries a percent-encoded signed link in
+its own query (an image proxy's `?url=`) loses its query too. A link ends at
+whitespace, a quote, an angle bracket, a bracket, `|` or `,`, and a trailing
+`.`, `,`, `;`, `:` or `!` stays outside it, so table cells and sentences keep
+their shape. Where a link has no clean end (a relative link, a parenthesis,
+bracket or backslash escape inside it, a JSON `\u0026`), only the value of each
+credential parameter is replaced, with `REDACTED`, and the rest stays as
+written. This covers page bodies, titles, tags, timelines, fact claims,
+frontmatter, `.raw` sidecar values and keys (two keys that come out the same
+get `~2`, `~3` and so on), and `gbrain profile export`. Export prints how many links it replaced. When someone
+needs to open the object, `gbrain files signed-url <path>` makes a fresh link.
+A fact claim rewritten this way reads differently from the stored claim, so if
+you forget that fact after exporting, importing that older export brings it
+back; export again after forgetting facts.
+
 All planned paths are staged privately before destination publication. Duplicate
 slugs across sources, same-source aliases, case/Unicode aliases, page/sidecar and
 file-prefix conflicts refuse without publishing files. Export sources separately
@@ -311,7 +383,13 @@ completed run prints `Exported N pages` (or `Restored N pages`).
 
 Enumeration uses 256-key batches, not OFFSET or a total-page cap. Private on-disk
 SQLite staging is bounded to 8 GiB, individual payloads/withdrawal ledgers to 32 MiB,
-and snapshot collection to ten minutes with a 60-second statement timeout. Reaching
+and snapshot collection to ten minutes with a 60-second statement timeout. A page
+stored in segments (over 1 MiB, see
+[segmented page storage](guides/memory-boundaries.md#segmented-page-storage)) is
+streamed to a staged file instead: its limit is the page ceiling plus 8 MiB of
+metadata (256 MiB on Postgres, 128 MiB on PGLite), it needs that much free space
+plus 512 MiB on the staging filesystem, and each MiB of it adds a second to the
+collection limit. Reaching
 a bound is failure, not truncation or success. Use `--source`, `--type` or
 `--slug-prefix` to make smaller snapshots. These are fixed safety limits, not a
 promise about export duration or a paid-work budget. No model provider is called.

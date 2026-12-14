@@ -22,6 +22,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ensureCorpusSpoolDir, sessionCorpusFileName } from '../src/core/context/corpus-segments.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { ALL_PHASES, runCycle, type CycleOpts, type CyclePhase, type PhaseResult } from '../src/core/cycle.ts';
@@ -33,6 +34,7 @@ import { claimWorktree } from '../src/core/persistence/ownership.ts';
 import { submitPageMutation } from '../src/core/persistence/page-mutations.ts';
 import { claimPersistenceEffect } from '../src/core/persistence/effect-journal.ts';
 import { dispatchFactsBackstopEffect } from '../src/core/persistence/effect-facts.ts';
+import { __resetFactsDrainNoticesForTests } from '../src/core/facts/drain.ts';
 import { localHostId } from '../src/core/persistence/identity.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import type { ChatOpts, ChatResult } from '../src/core/ai/gateway.ts';
@@ -41,6 +43,7 @@ import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import { getPin, insertPin } from '../src/core/questions/store.ts';
 import { questionSlug } from '../src/core/questions/identity.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { recordPeopleLabelConsent } from '../src/core/people/synthesize.ts';
 import { testBackends } from './helpers/test-backends.ts';
 
 const backends = testBackends();
@@ -67,7 +70,7 @@ beforeAll(async () => {
 }, 120_000);
 afterAll(async () => {
   for (const engine of engines) { await disposePersistenceConsumer(engine); await engine.disconnect(); }
-  await closePostgres?.(); __setEmbedTransportForTests(null); __setChatTransportForTests(null); resetGateway();
+  await closePostgres?.(); __setEmbedTransportForTests(null); __setChatTransportForTests(null); __resetFactsDrainNoticesForTests(); resetGateway();
   rmSync(dataDir, { recursive: true, force: true });
   console.log(`[phase-matrix] ${backends.join('+')} timings (ms):\n${timings.join('\n')}\n[phase-matrix] total ${Date.now() - matrixStart} ms`);
   expect(Date.now() - matrixStart).toBeLessThan(300_000);
@@ -183,10 +186,27 @@ const MATRIX: Record<CyclePhase, Entry> = {
       expect(result.details).toMatchObject({ mode: 'apply', kinds: ['slug-conflicts'] });
     },
   },
+  unindexed_files: {
+    // #6865: a file the source's last synced commit holds with no page and no hold (an older gbrain's unrecorded refusal) is
+    // found and scheduled for a re-screen on the next sync; the phase writes no page.
+    seed: async ({ engine, sourceId, root }) => {
+      git(root, 'init', '-q');
+      mkdirSync(join(root, 'notes'));
+      writeFileSync(join(root, 'notes/unindexed-example.md'), page('note', 'Unindexed example', 'Never imported.\n'));
+      git(root, 'add', '.');
+      git(root, '-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'commit', '-qm', 'seed');
+      await engine.executeRaw('UPDATE sources SET last_commit=$2 WHERE id=$1', [sourceId, git(root, 'rev-parse', 'HEAD').trim()]);
+    },
+    assert: async ({ engine, result }) => {
+      expect(result.status).toBe('ok');
+      expect(result.details).toMatchObject({ mode: 'apply', scanned: 1, unindexed: 1, scheduled_now: 1, complete: true });
+      expect(await engine.executeRaw("SELECT 1 FROM pages WHERE slug='notes/unindexed-example'")).toEqual([]);
+    },
+  },
   synthesize: {
     seed: async ({ engine, sourceId, root }) => {
       await put(engine, sourceId, 'people/example', page('note', 'Example', 'Example evidence.'));
-      writeFileSync(join(root, '2026-09-20-session.txt'), `User: we charge for durability because reliable memories should survive every tool.\n${'Assistant: Discuss the long term roadmap.\n'.repeat(15)}`);
+      writeFileSync(join(ensureCorpusSpoolDir(root), sessionCorpusFileName('2026-09-20-session', sourceId)), `User: we charge for durability because reliable memories should survive every tool.\n${'Assistant: Discuss the long term roadmap.\n'.repeat(15)}`);
     },
     config: { 'dream.synthesize.enabled': 'true', 'dream.synthesize.cooldown_hours': '0', 'dream.synthesize.min_chars': '100',
       'dream.synthesize.link_manifest': 'false', 'dream.synthesize.mode': 'oneshot', 'models.dream.synthesize': 'anthropic:claude-sonnet-4-6',
@@ -375,6 +395,35 @@ const MATRIX: Record<CyclePhase, Entry> = {
       expect(await engine.executeRaw("SELECT state FROM chronicle_page_state WHERE source_id=$1", [sourceId])).toEqual([{ state: 'extracted' }]);
     },
   },
+  claim_conflicts: {
+    config: { 'dream.claim_conflicts.mode': 'propose' },
+    seed: async ({ engine, sourceId }) => {
+      for (const [value, at] of [[40000, '2026-03-02'], [45000, '2026-03-20']] as const) {
+        await engine.executeRaw(`INSERT INTO facts(source_id,entity_slug,fact,kind,source,visibility,confidence,valid_from,claim_metric,claim_value,claim_unit,claim_period)
+          VALUES($1,'companies/acme-example',$2,'fact','test','world',1,$3::timestamptz,'mrr',$4,'USD','monthly')`, [sourceId, `Acme MRR is ${value}`, at, value]);
+      }
+    },
+    assert: async ({ engine, sourceId, result }) => {
+      expect(result.details).toMatchObject({ pairs_found: 1, proposals_written: 1, deferred: 0 });
+      expect(await engine.executeRaw("SELECT status FROM decide_proposals WHERE source_id=$1 AND sweep_id LIKE 'claim_conflicts:%'", [sourceId])).toEqual([{ status: 'pending' }]);
+    },
+  },
+  synthesize_people: {
+    config: { 'cycle.synthesize_people.enabled': 'true' },
+    seed: async ({ engine, sourceId }) => {
+      for (const [i, at] of [daysAgo(12), daysAgo(12), daysAgo(8), daysAgo(8), daysAgo(2)].entries()) {
+        await engine.executeRaw(`INSERT INTO facts(source_id,entity_slug,fact,kind,source,visibility,confidence,source_markdown_slug,created_at)
+          VALUES($1,'alice-example',$2,'fact','cli:extract-conversation-facts','private',0.9,$3,$4::timestamptz)`,
+          [sourceId, `Alice Example note ${i}`, `conversations/${at}/chat-example`, at]);
+      }
+      await recordPeopleLabelConsent(engine);
+    },
+    reply: () => JSON.stringify({ label: 'person', aliases: ['Alice'] }),
+    assert: async ({ engine, sourceId, result }) => {
+      expect(result.details).toMatchObject({ labelled: 1 });
+      expect(await engine.executeRaw("SELECT label FROM people_candidate_labels WHERE source_id=$1", [sourceId])).toEqual([{ label: 'person' }]);
+    },
+  },
   facts_drain: {
     config: { embedding_disabled: 'true' },
     seed: async ({ engine, sourceId }) => {
@@ -446,6 +495,15 @@ const MATRIX: Record<CyclePhase, Entry> = {
   'schema-suggest': {
     seed: async ({ engine, sourceId }) => put(engine, sourceId, 'notes/schema-example', page('note', 'Schema', 'A plain note.')),
   },
+  learning_derive: {
+    seed: async ({ engine, sourceId }) => {
+      await engine.executeRaw("INSERT INTO facts (source_id, fact, kind, visibility, source) VALUES ($1, 'Alice moved to Lisbon', 'fact', 'private', 'mcp:extract_facts')", [sourceId]);
+    },
+    assert: async ({ engine, sourceId, result }) => {
+      expect((result.details.recorded as Record<string, number>).fact_added).toBe(1);
+      expect(await engine.executeRaw("SELECT kind FROM learning_items WHERE source_id=$1", [sourceId])).toEqual([{ kind: 'fact_added' }]);
+    },
+  },
   purge: {
     seed: async ({ engine, sourceId }) => {
       await put(engine, sourceId, 'notes/expired', page('note', 'Expired', 'Gone soon.'));
@@ -460,12 +518,29 @@ const MATRIX: Record<CyclePhase, Entry> = {
       expect((await committed(engine, sourceId, 'notes/expired')).at(-1)?.outcome?.status).toBe('purged');
     },
   },
+  bookkeeping_gc: {
+    seed: async ({ engine, sourceId }) => {
+      await put(engine, sourceId, 'notes/kept-deleted', page('note', 'Kept', 'Deleted, but GC never purges pages.'));
+      await engine.executeRaw("UPDATE pages SET deleted_at=now() - interval '100 hours' WHERE source_id=$1 AND slug='notes/kept-deleted'", [sourceId]);
+      await engine.executeRaw("INSERT INTO op_checkpoints (op, fingerprint, completed_keys, updated_at) VALUES ('matrix-gc', $1, '[]'::jsonb, now() - interval '8 days')", [sourceId]);
+    },
+    assert: async ({ engine, sourceId, result }) => {
+      expect(result.details.purged_checkpoints_count).toBeGreaterThanOrEqual(1);
+      expect(await engine.executeRaw("SELECT 1 FROM op_checkpoints WHERE op='matrix-gc' AND fingerprint=$1", [sourceId])).toEqual([]);
+      expect(await engine.readPageSnapshot('notes/kept-deleted', { sourceId, includeDeleted: true })).not.toBeNull();
+    },
+  },
 };
 
 test('every cycle phase is classified for managed brains, with no extra keys', () => {
   expect(Object.keys(MANAGED_PHASE_TABLE).sort()).toEqual([...ALL_PHASES].sort());
   expect(Object.keys(MATRIX).sort()).toEqual([...ALL_PHASES].sort());
   for (const entry of Object.values(MANAGED_PHASE_TABLE)) expect(entry.reason.length).toBeGreaterThan(0);
+});
+
+test('every cycle phase carries a tier (GBRA-438)', () => {
+  const missing = ALL_PHASES.filter(phase => !['free', 'paid', 'deletes', 'filesystem'].includes((MANAGED_PHASE_TABLE[phase] as { tier?: string } | undefined)?.tier ?? ''));
+  expect(missing).toEqual([]);
 });
 
 const REFUSALS = ['writer_coordinator_required', 'owner_unavailable'];
@@ -512,6 +587,7 @@ async function runPhase(engine: BrainEngine, phase: CyclePhase, entry: Entry, ch
     });
   } finally {
     __setChatTransportForTests(null);
+    __resetFactsDrainNoticesForTests();
     await disposePersistenceConsumer(engine);
     await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
     for (const key of Object.keys(entry.config ?? {})) await engine.executeRaw('DELETE FROM config WHERE key=$1', [key]);

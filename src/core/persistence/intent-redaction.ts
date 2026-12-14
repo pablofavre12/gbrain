@@ -26,13 +26,19 @@
  * pending rows, so a carrying request admitted or settled after the scan is
  * still redacted. `findRequestsCarrying` (one needle, one statement) stays
  * the fact purge's planning read.
+ *
+ * #6884: `sweepRequestsForGroups` runs that census once for several needle
+ * groups (the queued purges of a batch), reading and lowering each journal
+ * row once and attributing every hit to the groups whose needles it carries;
+ * `after` starts a sweep past an earlier sweep's ceiling, so a purge whose
+ * claims an earlier batch sweep already covered scans only the tail.
  */
 
 import { opError } from '../ops/contract.ts';
 import type { BrainEngine } from '../engine.ts';
 import { enterClaimStep, type ClaimPhaseClock } from './claim-phase.ts';
 import { EFFECT_BYTES_SQL, retainedReceiptBytes } from './receipt-bytes.ts';
-import { lockCounters } from './journal.ts';
+import { completeWrite, lockCounters } from './journal.ts';
 import { isTerminal, principalKey, requestPrincipal, type WriteRequest } from './model.ts';
 
 export interface IntentRedactionTarget { id: string; principal_kind: string; principal_id: string }
@@ -48,32 +54,36 @@ export function carryingNeedles(claims: readonly string[]): string[] {
   return [...new Set(forms.filter(Boolean))];
 }
 
-interface SweepRow extends IntentRedactionTarget { sequence: string; pending: boolean; matched: boolean; chunk_rows: string; chunk_last: string | null }
+interface SweepRow extends IntentRedactionTarget { sequence: string; pending: boolean; hits: number[] | null; chunk_rows: string; chunk_last: string | null }
+type ChunkRow = IntentRedactionTarget & { sequence: string; pending: boolean; matched: boolean; hits: number[] };
 /**
  * One chunk of the carrying predicate: the rows of `sourceId` with `after < sequence <= ceiling` (`ceiling` null: no upper
  * bound), in sequence order, at most `limit`. The chunk is materialised once and each text column lowered once per row;
- * only the rows that match a needle or are still pending come back, plus the chunk's row count and last scanned
- * sequence (as text: bigint) so the caller continues past a chunk that matched nothing.
+ * only the rows that match a needle or are still pending come back, with the 0-based indexes of the needles each carries
+ * (`hits`), plus the chunk's row count and last scanned sequence (as text: bigint) so the caller continues past a chunk
+ * that matched nothing.
  */
 async function sweepChunk(engine: Pick<BrainEngine, 'executeRaw'>, sourceId: string, needles: readonly string[], after: string, ceiling: string | null, limit: number,
-  ids: readonly string[] | null = null, exclude: string | null = null): Promise<{ rows: Array<IntentRedactionTarget & { sequence: string; pending: boolean; matched: boolean }>; scanned: number; last: string | null }> {
+  ids: readonly string[] | null = null, exclude: string | null = null): Promise<{ rows: ChunkRow[]; scanned: number; last: string | null }> {
   const rows = await engine.executeRaw<SweepRow>(`WITH chunk AS MATERIALIZED (
       SELECT id,principal_kind,principal_id,sequence,
-        (state IN ('queued','running','recovering') OR recovery IS NOT NULL) AS pending,
+        (state IN ('queued','deferred','running','recovering') OR recovery IS NOT NULL) AS pending,
         lower(COALESCE(intent::text,'')) AS i,lower(COALESCE(outcome::text,'')) AS o,lower(COALESCE(error_detail::text,'')) AS d,lower(COALESCE(error_message,'')) AS m
       FROM persistence_requests WHERE source_id=$1 AND sequence>$2::bigint AND ($3::bigint IS NULL OR sequence<=$3::bigint)
         AND ($6::uuid[] IS NULL OR id=ANY($6::uuid[])) AND ($7::uuid IS NULL OR id<>$7::uuid)
       ORDER BY sequence LIMIT $5),
     stats AS (SELECT count(*)::text AS chunk_rows,max(sequence)::text AS chunk_last FROM chunk),
     tested AS (SELECT id,principal_kind,principal_id,sequence,pending,
-        EXISTS (SELECT 1 FROM unnest($4::text[]) AS n WHERE strpos(i,n)>0 OR strpos(o,n)>0 OR strpos(d,n)>0 OR strpos(m,n)>0) AS matched FROM chunk)
-    SELECT t.id::text AS id,t.principal_kind,t.principal_id,t.sequence::text AS sequence,t.pending,t.matched,s.chunk_rows,s.chunk_last
-      FROM tested t CROSS JOIN stats s WHERE t.matched OR t.pending
-    UNION ALL SELECT NULL,NULL,NULL,NULL,false,false,s.chunk_rows,s.chunk_last FROM stats s`,
+        ARRAY(SELECT (n.ord-1)::int FROM unnest($4::text[]) WITH ORDINALITY AS n(v,ord)
+          WHERE strpos(i,n.v)>0 OR strpos(o,n.v)>0 OR strpos(d,n.v)>0 OR strpos(m,n.v)>0 ORDER BY n.ord) AS hits FROM chunk)
+    SELECT t.id::text AS id,t.principal_kind,t.principal_id,t.sequence::text AS sequence,t.pending,t.hits,s.chunk_rows,s.chunk_last
+      FROM tested t CROSS JOIN stats s WHERE cardinality(t.hits)>0 OR t.pending
+    UNION ALL SELECT NULL,NULL,NULL,NULL,false,NULL::int[],s.chunk_rows,s.chunk_last FROM stats s`,
   [sourceId, after, ceiling, [...needles], limit, ids ? [...ids] : null, exclude]);
   // Every row carries the chunk statistics; the sentinel row guarantees at least one.
   const stats = rows[0]!;
-  return { rows: rows.filter(row => row.id !== null).map(({ id, principal_kind, principal_id, sequence, pending, matched }) => ({ id, principal_kind, principal_id, sequence, pending, matched })),
+  return { rows: rows.filter(row => row.id !== null).map(({ id, principal_kind, principal_id, sequence, pending, hits }) => ({ id, principal_kind, principal_id, sequence, pending,
+    matched: (hits?.length ?? 0) > 0, hits: (hits ?? []).map(Number) })),
     scanned: Number(stats.chunk_rows), last: stats.chunk_last };
 }
 
@@ -87,6 +97,10 @@ export interface JournalSweep {
   scanned: number;
   /** False when the match cap was hit: rows past it were not tested. */
   complete: boolean;
+  /** #6884: the sequence this sweep started past (an earlier batch sweep's ceiling); null when it scanned from the start. */
+  watermark?: string | null;
+  /** #6884: how many purges the journal sweep this result comes from covered (1: this purge alone). */
+  batch?: number;
 }
 /**
  * The preparation-time census (#6511): every request of `sourceId` up to the sequence ceiling read at the start, in
@@ -96,26 +110,63 @@ export interface JournalSweep {
  * `boundedReads` ends the chunk statement at the same bound. Needles stay in memory; no text is returned.
  */
 export async function sweepRequestsCarrying(engine: Pick<BrainEngine, 'executeRaw'>, sourceId: string, claims: readonly string[],
-  opts: { clock?: ClaimPhaseClock; chunkRows?: number; matchCap?: number; onChunk?: () => Promise<void> | void; now?: () => number;
-    /** The purge's own request row (running while it scans): never a target, never pending. */ exclude?: string } = {}): Promise<JournalSweep> {
-  const needles = carryingNeedles(claims);
+  opts: SweepOptions = {}): Promise<JournalSweep> {
+  return (await sweepRequestsForGroups(engine, sourceId, [{ key: '', claims }], opts)).get('')!;
+}
+
+export interface SweepOptions {
+  clock?: ClaimPhaseClock; chunkRows?: number; matchCap?: number; onChunk?: () => Promise<void> | void; now?: () => number;
+  /** The purge's own request row (running while it scans): never a target, never pending. */ exclude?: string;
+  /** #6884: start past this sequence (an earlier sweep's ceiling): only the tail is read. */ after?: string;
+}
+/**
+ * #6884: one census for several needle groups. Each journal row is read and lowered once and tested against the union of
+ * the groups' needles; a hit counts for every group carrying that needle, and a pending row is pending for every group.
+ * The match cap applies per group: a group that reaches it stops collecting (`complete: false`) and the sweep ends once
+ * no group is collecting.
+ */
+export async function sweepRequestsForGroups(engine: Pick<BrainEngine, 'executeRaw'>, sourceId: string, groups: ReadonlyArray<{ key: string; claims: readonly string[] }>,
+  opts: SweepOptions = {}): Promise<Map<string, JournalSweep>> {
   const chunkRows = opts.chunkRows ?? JOURNAL_SWEEP_CHUNK_ROWS, matchCap = opts.matchCap ?? JOURNAL_SWEEP_MATCH_CAP, now = opts.now ?? Date.now;
+  const needles: string[] = [], owners: Array<Set<string>> = [];
+  for (const group of groups) for (const needle of carryingNeedles(group.claims)) {
+    let at = needles.indexOf(needle);
+    if (at < 0) { at = needles.push(needle) - 1; owners.push(new Set()); }
+    owners[at]!.add(group.key);
+  }
   const [top] = await engine.executeRaw<{ ceiling: string | null }>('SELECT max(sequence)::text AS ceiling FROM persistence_requests WHERE source_id=$1', [sourceId]);
   const ceiling = top?.ceiling ?? null;
-  const sweep: JournalSweep = { targets: [], pendingAtScan: [], ceiling, scanned: 0, complete: true };
-  if (ceiling === null || !needles.length) return sweep;
-  for (let after = '0'; ;) {
+  let scanned = 0;
+  const sweeps = new Map(groups.map(group => [group.key, { targets: [] as IntentRedactionTarget[], pendingAtScan: [] as string[], ceiling, scanned: 0, complete: true,
+    ...(opts.after !== undefined ? { watermark: opts.after } : {}) }]));
+  const collecting = new Set(groups.filter(group => carryingNeedles(group.claims).length).map(group => group.key));
+  const stopped = new Set<string>();
+  const finish = () => { for (const [key, sweep] of sweeps) if (!stopped.has(key)) sweep.scanned = scanned; return sweeps; };
+  if (ceiling === null || !needles.length || (opts.after !== undefined && BigInt(opts.after) >= BigInt(ceiling))) return finish();
+  for (let after = opts.after ?? '0'; ;) {
     enterClaimStep(opts.clock, 'purge_journal_sweep', undefined, 'db');
     if (opts.clock?.deadlineAt !== undefined && now() >= opts.clock.deadlineAt) throw journalSweepDeadline(opts.clock);
     await opts.onChunk?.();
     const chunk = await sweepChunk(engine, sourceId, needles, after, ceiling, chunkRows, null, opts.exclude ?? null);
-    sweep.scanned += chunk.scanned;
+    scanned += chunk.scanned;
     for (const row of chunk.rows) {
-      if (row.pending) sweep.pendingAtScan.push(row.id);
-      else if (row.matched) sweep.targets.push({ id: row.id, principal_kind: row.principal_kind, principal_id: row.principal_id });
+      const target = { id: row.id, principal_kind: row.principal_kind, principal_id: row.principal_id };
+      const hit = new Set(row.hits.flatMap(i => [...owners[i] ?? []]));
+      for (const key of collecting) {
+        if (row.pending) sweeps.get(key)!.pendingAtScan.push(row.id);
+        else if (hit.has(key)) sweeps.get(key)!.targets.push(target);
+      }
     }
-    if (sweep.targets.length >= matchCap) { sweep.targets.length = matchCap; sweep.complete = false; return sweep; }
-    if (chunk.scanned < chunkRows || chunk.last === null) return sweep;
+    for (const key of [...collecting]) {
+      const sweep = sweeps.get(key)!;
+      if (sweep.targets.length < matchCap) continue;
+      sweep.targets.length = matchCap;
+      sweep.complete = false;
+      sweep.scanned = scanned;
+      collecting.delete(key);
+      stopped.add(key);
+    }
+    if (!collecting.size || chunk.scanned < chunkRows || chunk.last === null) return finish();
     after = chunk.last;
   }
 }
@@ -146,32 +197,69 @@ export async function recheckRequestsCarrying(tx: Pick<BrainEngine, 'executeRaw'
 }
 
 /**
- * Requests in `sourceId` whose stored intent, outcome or error text carries `claim`, bounded, compacted
- * ones included (compaction keeps the outcome). Owner-only; never returns the text.
+ * Requests in `sourceId` whose stored intent, outcome or error text carries `claim`, or `reason` (the claim folded
+ * as a stored change reason is), bounded, compacted ones included (compaction keeps the outcome). Owner-only; never
+ * returns the text.
  */
-export async function findRequestsCarrying(engine: BrainEngine, sourceId: string, claim: string, limit = 10_000): Promise<IntentRedactionTarget[]> {
+export async function findRequestsCarrying(engine: BrainEngine, sourceId: string, claim: string, reason = claim, limit = 10_000): Promise<IntentRedactionTarget[]> {
   const needle = claim.toLowerCase();
   // The claim as it appears inside a JSON string (quotes and backslashes escaped), lowercased.
   const jsonNeedle = JSON.stringify(claim).slice(1, -1).toLowerCase();
-  const carries = (column: string) => `(${column} IS NOT NULL AND (strpos(lower(${column}::text),$2)>0 OR strpos(lower(${column}::text),$3)>0))`;
+  const carries = (column: string) => `(${column} IS NOT NULL AND (strpos(lower(${column}::text),$2)>0 OR strpos(lower(${column}::text),$3)>0 OR strpos(lower(${column}::text),$4)>0))`;
   return engine.executeRaw<IntentRedactionTarget>(`SELECT id::text AS id,principal_kind,principal_id FROM persistence_requests
     WHERE source_id=$1 AND (${carries('intent')} OR ${carries('outcome')} OR ${carries('error_detail')} OR ${carries('error_message')})
-    ORDER BY sequence LIMIT $4`, [sourceId, needle, jsonNeedle, limit]);
+    ORDER BY sequence LIMIT $5`, [sourceId, needle, jsonNeedle, JSON.stringify(reason).slice(1, -1).toLowerCase(), limit]);
 }
 
 /** Replace every JSON string that carries one of `needles` (case-insensitive) with "[purged]"; structure and other values stay. */
-export function redactJson<T>(value: T, needles: readonly string[]): T {
+export function redactJson<T>(value: T, needles: readonly string[], exact?: ReadonlySet<string>): T {
   const lowered = needles.map(n => n.toLowerCase()).filter(Boolean);
-  if (!lowered.length || value === null || value === undefined) return value;
-  const walk = (v: unknown): unknown => typeof v === 'string' ? (lowered.some(n => v.toLowerCase().includes(n)) ? '[purged]' : v)
+  if ((!lowered.length && !exact?.size) || value === null || value === undefined) return value;
+  const hit = (v: string) => { if (exact?.has(v.trim())) return true; const low = v.toLowerCase(); return lowered.some(n => low.includes(n)); };
+  const walk = (v: unknown): unknown => typeof v === 'string' ? (hit(v) ? '[purged]' : v)
     : Array.isArray(v) ? v.map(walk) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)])) : v;
   return walk(value) as T;
 }
 
-/** Requests in `sourceId` that target one of `slugs` and still hold an intent (page purge). */
-export async function findRequestsForSlugs(engine: BrainEngine, sourceId: string, slugs: readonly string[], limit = 10_000): Promise<IntentRedactionTarget[]> {
+/** Requests in `sourceId` that target one of `slugs` and still hold an intent (page purge), in sequence order after `after`. */
+export async function findRequestsForSlugs(engine: BrainEngine, sourceId: string, slugs: readonly string[], limit = 10_000, after = '0'): Promise<Array<IntentRedactionTarget & { sequence: string }>> {
+  return engine.executeRaw<IntentRedactionTarget & { sequence: string }>(`SELECT id::text AS id,principal_kind,principal_id,sequence::text AS sequence FROM persistence_requests
+    WHERE source_id=$1 AND slug=ANY($2::text[]) AND NOT compacted AND intent IS NOT NULL AND sequence > $4::bigint ORDER BY persistence_requests.sequence LIMIT $3`, [sourceId, [...slugs], limit, after]);
+}
+
+/**
+ * Wave B (spec 11): unfinished requests of `sourceId` whose intent references one of `stagingIds` by
+ * `body_ref` (the request publishes that staged body, so its text lives in the staging, not the intent).
+ */
+export async function findRequestsHoldingStagings(engine: Pick<BrainEngine, 'executeRaw'>, sourceId: string, stagingIds: readonly string[]): Promise<IntentRedactionTarget[]> {
+  if (!stagingIds.length) return [];
   return engine.executeRaw<IntentRedactionTarget>(`SELECT id::text AS id,principal_kind,principal_id FROM persistence_requests
-    WHERE source_id=$1 AND slug=ANY($2::text[]) AND NOT compacted AND intent IS NOT NULL ORDER BY sequence LIMIT $3`, [sourceId, [...slugs], limit]);
+    WHERE source_id=$1 AND state IN ('queued','deferred','running','recovering') AND intent->'body_ref'->>'staging_id'=ANY($2::text[]) ORDER BY sequence`, [sourceId, [...stagingIds]]);
+}
+
+/**
+ * Cancel the unclaimed (queued, or deferred behind a refresh: GST-1602) requests of `targets` with `purged_content` inside the
+ * purge's transaction (the caller holds their counter locks): the staged body they would publish is being purged. A request
+ * already claimed (running, recovering, or with a recovery record) refuses the purge with retryable `purge_blocked_pending_recovery`.
+ */
+export async function cancelRequestsHoldingStagings(tx: BrainEngine, targets: readonly IntentRedactionTarget[], exclude?: string): Promise<number> {
+  const ids = targets.map(t => t.id).filter(id => id !== exclude);
+  if (!ids.length) return 0;
+  const rows = await tx.executeRaw<WriteRequest>('SELECT * FROM persistence_requests WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE', [ids]);
+  const blocked = rows.find(row => (!isTerminal(row) && row.state !== 'queued' && row.state !== 'deferred') || row.recovery);
+  if (blocked) {
+    throw opError('purge_blocked_pending_recovery', 'A pending write is publishing a staged body that holds this content, so nothing was purged.',
+      `Request ${blocked.request_id} (${blocked.operation} on ${blocked.slug}, state ${blocked.state}) is publishing the staged body. Wait for it to finish, then retry the purge with the same request id.`,
+      { fix: { argv: ['gbrain', 'write-request', '--', blocked.request_id], consent: [], actor: 'agent', requires_exclusive: false,
+        why: 'Shows the blocking write\'s state, read-only; retry the purge once it is final.' } });
+  }
+  let cancelled = 0;
+  for (const row of rows) {
+    if (isTerminal(row)) continue;
+    await completeWrite(tx, row, 'cancelled', {}, { code: 'purged_content', message: 'Cancelled: the staged body this request would publish held purged content.' });
+    cancelled++;
+  }
+  return cancelled;
 }
 
 /** The counter keys an affected request set touches; lock them before admitting the purge's own request. */
@@ -185,7 +273,7 @@ export function redactionCounterKeys(targets: readonly IntentRedactionTarget[]):
  * `exclude` is the purge's own request id. Returns the number redacted.
  */
 export async function redactRequestIntents(tx: BrainEngine, targets: readonly IntentRedactionTarget[], exclude?: string,
-  opts: { skipPending?: boolean; needles?: readonly string[] } = {}): Promise<number> {
+  opts: { skipPending?: boolean; needles?: readonly string[]; exact?: ReadonlySet<string> } = {}): Promise<number> {
   const ids = targets.map(t => t.id).filter(id => id !== exclude);
   if (!ids.length) return 0;
   await lockCounters(tx, ['brain', ...redactionCounterKeys(targets)]);
@@ -203,8 +291,8 @@ export async function redactRequestIntents(tx: BrainEngine, targets: readonly In
   for (const current of rows) {
     if (!isTerminal(current) || current.recovery) continue;
     // The stored outcome stays the replay answer, with every string carrying the claim replaced by "[purged]".
-    const outcome = redactJson(current.outcome, opts.needles ?? []);
-    const detail = redactJson(current.error_detail, opts.needles ?? []);
+    const outcome = redactJson(current.outcome, opts.needles ?? [], opts.exact);
+    const detail = redactJson(current.error_detail, opts.needles ?? [], opts.exact);
     if (current.compacted && JSON.stringify(outcome) === JSON.stringify(current.outcome) && JSON.stringify(detail) === JSON.stringify(current.error_detail)
       && current.error_message === null) continue;
     const [effects] = await tx.executeRaw<{ bytes: string }>(`SELECT COALESCE(SUM(${EFFECT_BYTES_SQL}),0)::text AS bytes

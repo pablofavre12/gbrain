@@ -9,7 +9,7 @@
  * defined once and imported cannot.
  */
 
-import type { Operation } from './operations.ts';
+import type { OperationMeta } from './ops/contract.ts';
 
 /**
  * #4602: the ONE definition of "a literal true/false value token" — parseOpArgs
@@ -18,6 +18,13 @@ import type { Operation } from './operations.ts';
  */
 export const isBooleanLiteral = (tok: string | undefined): boolean =>
   tok === 'true' || tok === 'false';
+
+export function hasDryRunFlag(args: readonly string[]): boolean {
+  return args.some((arg, i) => {
+    const flag = /^--dry[-_]?run(?:=(.*))?$/is.exec(arg);
+    return flag !== null && (flag[1] ?? args[i + 1]) !== 'false';
+  });
+}
 
 /**
  * #5700: the ONE definition of "a flag this command knows" — an op-contract
@@ -37,7 +44,7 @@ export const isBooleanLiteral = (tok: string | undefined): boolean =>
  * markdown body opening with an em-dash, say) is not a known flag and stays a
  * value.
  */
-export const isKnownOpFlag = (op: Operation, tok: string | undefined): boolean => {
+export const isKnownOpFlag = (op: OperationMeta, tok: string | undefined): boolean => {
   if (!tok || !tok.startsWith('--') || tok === '--') return false;
   const eq = tok.indexOf('=');
   if (eq >= 0 && eq <= 2) return false; // `--=x` is junk, not a flag
@@ -47,6 +54,7 @@ export const isKnownOpFlag = (op: Operation, tok: string | undefined): boolean =
     return true;
   }
   if (raw === 'allowed_subject_id' && op.params.allowed_subject_ids) return true;
+  if (op.name === 'edit_page' && (raw === 'edits_file' || raw === 'section_file')) return true;
   if (op.params[raw]) return true;
   if (raw.startsWith('no_') && op.params[raw.slice(3)]?.type === 'boolean') return true;
   return false;

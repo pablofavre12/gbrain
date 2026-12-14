@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import type { BrainEngine } from '../src/core/engine.ts';
+import * as searchVector from '../src/core/engine-sql/search-vector.ts';
 import { runReindexSearchVector } from '../src/commands/reindex-search-vector.ts';
 import { resetFtsLanguageCache } from '../src/core/fts-language.ts';
 import { KNOWN_CONFIG_KEYS } from '../src/core/config.ts';
@@ -34,6 +35,8 @@ function makeMockEngine(state: MockState): BrainEngine {
       }
       return [];
     },
+    // The inventory member as both engines build it, over this mock's executeRaw (engine-sql/search-vector.ts).
+    countSearchVectorRows: () => searchVector.countSearchVectorRows(engine),
     runMigration: async (_version: number, sql: string) => {
       state.calls.push(sql);
       order.push(sql);
@@ -52,19 +55,24 @@ function makeMockEngine(state: MockState): BrainEngine {
   return engine;
 }
 
-/** The facts keyword index swap the command ends with (facts/fts-index.ts on a non-Postgres engine with no index yet): 8 statements. */
+/**
+ * The facts keyword index swap the command ends with (facts/fts-index.ts on a non-Postgres engine with no index yet): 10
+ * statements, including buildIndexOnline's row estimate for its notice and its ANALYZE of facts after the build.
+ */
 function expectFactsSwap(calls: string[], lang: string): void {
   expect(calls.map(sql => sql.trim().split(/\s+/).slice(0, 6).join(' '))).toEqual([
     'SELECT i.indisvalid AS valid, pg_get_indexdef(i.indexrelid) AS',
     'SELECT i.indisvalid AS valid, pg_get_indexdef(i.indexrelid) AS',
     'SELECT to_regclass($1) IS NOT NULL AS',
+    'SELECT GREATEST(reltuples, 0)::bigint AS rows FROM',
     'CREATE INDEX IF NOT EXISTS idx_facts_fts_next',
+    'ANALYZE facts',
     'DROP INDEX IF EXISTS idx_facts_fts_old',
     'ALTER INDEX IF EXISTS idx_facts_fts RENAME',
     'ALTER INDEX idx_facts_fts_next RENAME TO idx_facts_fts',
     'DROP INDEX IF EXISTS idx_facts_fts_old',
   ]);
-  expect(calls[3]).toContain(`USING gin (to_tsvector('${lang}'::regconfig`);
+  expect(calls[4]).toContain(`USING gin (to_tsvector('${lang}'::regconfig`);
 }
 
 const MARKER = 'fts.reindex_in_progress';
@@ -143,20 +151,21 @@ describe('runReindexSearchVector', () => {
 
     // 1 inventory + 2 CREATE + 2 backfill batches (mock returns no rows, so
     // the keyset loop terminates after the first batch per table) + the facts
-    // keyword index swap (8) = 13 calls
-    expect(state.calls.length).toBe(13);
+    // keyword index swap (10) + putting pg_temp back on the recreated functions' search_path (#7632) = 16 calls
+    expect(state.calls.length).toBe(16);
+    expect(state.calls[3]).toContain('ALTER FUNCTION %s SET search_path');
     expect(state.calls[1]).toContain('CREATE OR REPLACE FUNCTION update_page_search_vector');
     expect(state.calls[1]).toContain("to_tsvector('pt_br'");
     expect(state.calls[2]).toContain('CREATE OR REPLACE FUNCTION update_chunk_search_vector');
     expect(state.calls[2]).toContain("to_tsvector('pt_br'");
-    expect(state.calls[3]).toMatch(/UPDATE pages/);
-    expect(state.calls[4]).toMatch(/UPDATE content_chunks/);
-    expect(state.calls[4]).toContain("to_tsvector('pt_br'");
+    expect(state.calls[4]).toMatch(/UPDATE pages/);
+    expect(state.calls[5]).toMatch(/UPDATE content_chunks/);
+    expect(state.calls[5]).toContain("to_tsvector('pt_br'");
     // v120/#1647 hardening must survive the CREATE OR REPLACE (which resets
     // proconfig): both recreated bodies pin search_path.
     expect(state.calls[1]).toContain('SET search_path = pg_catalog, public');
     expect(state.calls[2]).toContain('SET search_path = pg_catalog, public');
-    expectFactsSwap(state.calls.slice(5), 'pt_br');
+    expectFactsSwap(state.calls.slice(6), 'pt_br');
   });
 
   test('default english language still recreates + backfills (no shortcut here)', async () => {
@@ -171,17 +180,17 @@ describe('runReindexSearchVector', () => {
 
     expect(result.status).toBe('ok');
     expect(result.language).toBe('english');
-    expect(state.calls.length).toBe(13);
+    expect(state.calls.length).toBe(16);
 
-    // Trigger recreates (calls 1, 2) and chunks backfill (call 4) embed the
-    // language literal. Pages backfill (call 3) is UPDATE-to-self that
+    // Trigger recreates (calls 1, 2) and chunks backfill (call 5) embed the
+    // language literal. Pages backfill (call 4) is UPDATE-to-self that
     // re-fires the trigger, so the language literal lives in the trigger
     // function body — not in the UPDATE statement.
     expect(state.calls[1]).toContain("'english'");
     expect(state.calls[2]).toContain("'english'");
-    expect(state.calls[3]).toMatch(/UPDATE pages/);
-    expect(state.calls[4]).toContain("'english'");
-    expectFactsSwap(state.calls.slice(5), 'english');
+    expect(state.calls[4]).toMatch(/UPDATE pages/);
+    expect(state.calls[5]).toContain("'english'");
+    expectFactsSwap(state.calls.slice(6), 'english');
   });
 
   test('SQL injection attempt falls back to english', async () => {
@@ -303,7 +312,7 @@ describe('runReindexSearchVector', () => {
       expect([...state.config!.keys()]).toEqual([]);
       // The existing executeRaw shape is untouched (config goes through
       // get/set/unsetConfig, not executeRaw).
-      expect(state.calls.length).toBe(13);
+      expect(state.calls.length).toBe(16);
     });
 
     test('resumes the chunks backfill from the persisted checkpoint when the marker matches the language', async () => {

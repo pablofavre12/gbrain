@@ -11,7 +11,7 @@ import {
   lockEmbeddingSources,
   splitEmbeddingSignature,
   currentSpaceChunkPredicate,
-  countRestampOnlyChunks,
+  measureRestampOnlyChunks,
 } from './embedding-invalidation.ts';
 import { DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_DIMENSIONS } from './ai/defaults.ts';
 import { readPrimaryEmbeddingStores, readStoredEmbeddingIdentity } from './stored-embedding-identity.ts';
@@ -21,6 +21,7 @@ import { AUDIT_ROW_SOURCES } from './facts/audit-sources.ts';
 import { countStaleFactEmbeddings } from './facts/embedding-identity.ts';
 import { prepareEmbeddingProjections } from './embedding-readiness.ts';
 import { assertRetainedEmbeddingRebuildability } from './embedding-migration-retention.ts';
+import { withMigrationLeaseTransaction, type MigrationLeaseAssert } from './embedding-migration-budget.ts';
 import { annIndexValidity, canonicalChunkAnnIndex, mergeDeferredAnnIndexes, parseDeferredAnnIndexes, type DeferredAnnIndex } from './embedding-ann-build.ts';
 import { SMOKE_QUERY_CHUNK_UNITS, SMOKE_QUERY_TITLE_UNITS } from './embedding-migration-worst-case.ts';
 
@@ -114,7 +115,7 @@ const ifNotExists = (def: string) => def.replace(/^CREATE (UNIQUE )?INDEX /, 'CR
  * IF NOT EXISTS on CREATE INDEX makes the operation safe to re-run during
  * `--resume`.
  */
-export async function runSchemaTransition(engine: BrainEngine, targetDim: number, assertOwned?: (tx: BrainEngine) => Promise<void>): Promise<DeferredAnnIndex[]> {
+export async function runSchemaTransition(engine: BrainEngine, targetDim: number, assertOwned?: MigrationLeaseAssert): Promise<DeferredAnnIndex[]> {
   // Sink-side guard: targetDim is interpolated into DDL below. Every current
   // caller validates upstream, but a future programmatic caller passing an
   // unvalidated value must fail HERE, not become SQL in an admin DDL path
@@ -123,8 +124,9 @@ export async function runSchemaTransition(engine: BrainEngine, targetDim: number
     throw new Error(`runSchemaTransition: targetDim must be a positive integer, got ${String(targetDim)}`);
   }
   const deferred = await engine.transaction(async (tx) => {
-    await assertOwned?.(tx);
+    await assertOwned?.(tx, { rowLock: false }); // #9864: lock the lease rows after the census, right before the DDL (#6587)
     await assertRetainedEmbeddingRebuildability(tx, targetDim);
+    await assertOwned?.(tx);
     // #4252: capture every index the DROP COLUMN below will cascade-drop.
     // pg_depend holds the exact column→index dependency edges the cascade
     // follows, so this also catches indexes that reference the column only
@@ -630,7 +632,9 @@ export async function planEmbeddingMigration(
     // counts what the stamp hides. No overlap — the stale predicates skip
     // exactly the target-stamped pages' EMBEDDED chunks counted here.
     falseStamped = await countFalseStampedChunks(engine, toModel, toDims);
-    if (!schemaRebuildNeeded(col.dims, toDims)) restamp = await countRestampOnlyChunks(engine, { signature: sig, includeNullSignature: true });
+    const kept = schemaRebuildNeeded(col.dims, toDims) ? { chunks: 0, chars: 0 } : await measureRestampOnlyChunks(engine, { signature: sig, includeNullSignature: true });
+    restamp = kept.chunks;
+    totalChars = Math.max(0, totalChars - kept.chars);
   } else {
     // Column ABSENT: the stale predicates reference cc.embedding and would
     // throw. Every chunk needs embedding once the column is (re)built.
@@ -1028,6 +1032,7 @@ export interface MigrationVerify {
      *  must never silently hide them. */
     embed_skip_null_chunks: number;
     marker: 'none' | 'same_target' | 'different_target' | 'corrupt';
+    db_plane_ok: boolean;
     file_plane_ok: boolean;
   };
 }
@@ -1155,6 +1160,11 @@ export async function verifyMigrationComplete(
     // blocker for THIS target; readMigrationStatus surfaces it.
   }
 
+  // #10231: a database label other than the target (an older release stored it without its provider) is not converged; a run rewrites only the label.
+  const dbModel = await engine.getConfig('embedding_model'), dbDims = await engine.getConfig('embedding_dimensions');
+  const dbPlaneOk = dbModel === target.toModel && Number(dbDims) === target.toDims;
+  if (!dbPlaneOk) blockers.push(`database config records ${dbModel ?? '(no model)'} at ${dbDims ?? '(no dimensions)'}d, target is ${target.toModel} at ${target.toDims}d`);
+
   const fp = opts.filePlane;
   const filePlaneOk = fp
     ? fp.model === target.toModel && Number(fp.dims) === target.toDims
@@ -1178,6 +1188,7 @@ export async function verifyMigrationComplete(
       chunkless_pages: chunkless,
       embed_skip_null_chunks: embedSkipNull,
       marker: markerState,
+      db_plane_ok: dbPlaneOk,
       file_plane_ok: filePlaneOk,
     },
   };
@@ -1197,7 +1208,7 @@ export async function applyEmbeddingMigration(
     ignoreEnvOverride?: boolean;
     /** Persist target model+dims to the file plane + reconfigure the gateway. */
     persistConfig?: (toModel: string, toDims: number, tx: BrainEngine) => void | Promise<void>;
-    assertOwned?: (tx?: BrainEngine) => Promise<void>;
+    assertOwned?: MigrationLeaseAssert;
   } = {},
 ): Promise<MigrationApplyResult> {
   const envWarning = detectEnvOverride(plan.to_model, plan.to_dims);
@@ -1207,9 +1218,10 @@ export async function applyEmbeddingMigration(
 
   try {
     await opts.assertOwned?.();
-    await engine.transaction(async tx => { await opts.assertOwned?.(tx); await assertRetainedEmbeddingRebuildability(tx, plan.to_dims, plan.to_model, plan); });
+    await withMigrationLeaseTransaction(engine, opts.assertOwned,
+      tx => assertRetainedEmbeddingRebuildability(tx, plan.to_dims, plan.to_model, plan), { deadlockRetries: 3 });
     const readiness = await prepareEmbeddingProjections(engine, { repair: true, assertOwned: opts.assertOwned });
-    if (readiness.blocked) return { status: 'failed', reason: `projection_blocked: ${readiness.blocked} page(s) remain; no embedding invalidation performed. Canonical projection recovery may have made durable progress. Inspect blockers before retrying: archived sources require deliberate gbrain sources restore <id>; unsupported media requires its source importer. See docs/guides/embedding-migration.md#recovery.` };
+    if (readiness.blocked) return { status: 'failed', reason: `projection_blocked: ${readiness.blocked} page(s) remain; no embedding invalidation performed. Canonical projection recovery may have made durable progress. Inspect blockers before retrying: archived sources require deliberate gbrain sources restore <id>; image pages are counted by class in gbrain doctor --only text_projection_readiness --json (gbrain projections drain seals the sealable ones). See docs/guides/embedding-migration.md#recovery.` };
     await opts.assertOwned?.();
     // 1. State marker FIRST — a crash after any later step is resumable.
     //    Same-target re-apply PRESERVES the original started_at (set-if-
@@ -1251,8 +1263,7 @@ export async function applyEmbeddingMigration(
         { to_model: prior.state.to_model, to_dims: prior.state.to_dims, started_at: prior.state.started_at },
       ];
     }
-    await engine.transaction(async tx => {
-      await opts.assertOwned?.(tx);
+    await withMigrationLeaseTransaction(engine, opts.assertOwned, async tx => {
       await assertRetainedEmbeddingRebuildability(tx, plan.to_dims, plan.to_model, plan);
       await tx.setConfig(MIGRATION_STATE_KEY, JSON.stringify(state));
     });
@@ -1272,8 +1283,7 @@ export async function applyEmbeddingMigration(
       const pinned = await readDimPinnedWidths(engine);
       const stalePinned = pinned.filter((p) => schemaRebuildNeeded(p.dims, plan.to_dims));
       if (stalePinned.length > 0) {
-        await engine.transaction(async (tx) => {
-          await opts.assertOwned?.(tx);
+        await withMigrationLeaseTransaction(engine, opts.assertOwned, async (tx) => {
           await assertRetainedEmbeddingRebuildability(tx, plan.to_dims, plan.to_model, plan);
           const stalePinned = (await readDimPinnedWidths(tx)).filter(p => schemaRebuildNeeded(p.dims, plan.to_dims));
           const ann: DeferredAnnIndex[] = [];
@@ -1299,8 +1309,7 @@ export async function applyEmbeddingMigration(
     //    vectors are invisible to every stale selector, so NULLing them
     //    would be permanent loss.
     //
-    const invalidated = await engine.transaction(async tx => {
-      await opts.assertOwned?.(tx);
+    const invalidated = await withMigrationLeaseTransaction(engine, opts.assertOwned, async tx => {
       await assertRetainedEmbeddingRebuildability(tx, plan.to_dims, plan.to_model, plan);
       await clearFalseStampedSignatures(tx, plan.to_model, plan.to_dims);
       return invalidateStaleSignatureEmbeddingsGuarded(tx, {
@@ -1310,8 +1319,7 @@ export async function applyEmbeddingMigration(
     });
 
     let cacheCleared = 0;
-    await engine.transaction(async (tx) => {
-      await opts.assertOwned?.(tx);
+    await withMigrationLeaseTransaction(engine, opts.assertOwned, async (tx) => {
       const clearCompanions = await assertRetainedEmbeddingRebuildability(tx, plan.to_dims, plan.to_model, plan);
       const stores = await readPrimaryEmbeddingStores(tx);
       if (clearCompanions) {
@@ -1334,8 +1342,9 @@ export async function applyEmbeddingMigration(
 
     // 5. File plane + gateway (the embed pipeline reads file/env, not DB).
     if (opts.persistConfig) await engine.transaction(async tx => {
-      await opts.assertOwned?.(tx);
+      await opts.assertOwned?.(tx, { rowLock: false }); // #9864: lock the lease rows after the census, right before the write
       await assertRetainedEmbeddingRebuildability(tx, plan.to_dims, plan.to_model, plan);
+      await opts.assertOwned?.(tx);
       await opts.persistConfig!(plan.to_model, plan.to_dims, tx);
     });
 

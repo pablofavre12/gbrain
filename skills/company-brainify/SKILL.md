@@ -1,6 +1,7 @@
 ---
 name: company-brainify
 version: 1.0.0
+audience: owner
 description: >
   Extract a sanitized shared team/company brain from a personal brain.
   Strips internal ratings, compensation, performance assessments, retention
@@ -28,7 +29,6 @@ writes_to:
   - daily/
   - projects/
   - analysis/
-upstream: company-brainify@fc834ee
 # Brain-first in its native form: Phase-1 discovery runs through gbrain
 # retrieval (query/search/takes search/recall), and every edit is grounded
 # in a full read of the actual page. writes_to lists the scan scope the
@@ -39,35 +39,24 @@ brain_first: true
 
 # company-brainify — Personal → Team-Brain Sanitization
 
-> **Convention:** see [conventions/brain-first.md](../conventions/brain-first.md) —
-> discovery runs through the brain's own retrieval, not filesystem guesswork.
-> The grep pipelines below TRIAGE; `gbrain query` finds what keyword patterns miss.
->
-> **Convention:** see [conventions/test-before-bulk.md](../conventions/test-before-bulk.md) —
-> sanitize 3-5 files, read the output yourself, then ramp. A bad bulk
-> sanitization pass is worse than none: it looks done and isn't.
->
-> **Convention:** see [conventions/regex-discipline.md](../conventions/regex-discipline.md) —
-> "is this sensitive?" is a judgment call, so the model decides per file. The
-> grep patterns are earned triage/verification tools, never the judge.
->
-> **Convention:** see [_brain-filing-rules.md](../_brain-filing-rules.md) —
-> edits stay in the page's existing directory; the deletion log files
-> date-keyed under `daily/`.
+> **Conventions:** [brain-first](../conventions/brain-first.md) (discovery runs
+> through the brain's retrieval; greps only triage),
+> [test-before-bulk](../conventions/test-before-bulk.md) (sanitize 3-5 files,
+> read them, then ramp: a bad bulk pass looks done and isn't),
+> [regex-discipline](../conventions/regex-discipline.md) ("is this sensitive?"
+> is the model's per-file judgment; patterns never judge) and
+> [_brain-filing-rules.md](../_brain-filing-rules.md) (edits stay in the page's
+> directory; the deletion log is date-keyed under `daily/`).
 
 ## The Problem
 
-Personal brains accumulate everything — company knowledge, meeting notes,
-internal assessments, compensation details, management strategy, candid
-opinions about the people you work with. When you stand up a shared team
-brain from that personal brain (see `docs/architecture/brains-and-sources.md`
-for the team-mount topology), all of that has to go. The knowledge is
-valuable; the sensitive metadata is a liability.
-
-Clean working-tree files alone are NOT enough: git history still carries every
-pre-sanitization version, and gbrain takes/facts carry evaluative claims
-outside the page prose. This skill handles all three surfaces — pages,
-takes/facts, and history.
+A personal brain holds company knowledge next to internal assessments,
+compensation, management strategy and candid opinions about colleagues. A
+shared team brain built from it (topology: `docs/architecture/brains-and-sources.md`)
+keeps the knowledge and drops the sensitive metadata. Clean working-tree files
+are NOT enough: git history keeps every pre-sanitization version, and
+takes/facts carry evaluative claims outside the prose. This skill covers all
+three surfaces: pages, takes/facts, and history.
 
 ## When to Use
 
@@ -125,609 +114,474 @@ Sensitive content leaks far beyond people pages. The scan scope is:
 
 A pass that only covers `people/` will certify a brain that still leaks.
 
-## Procedure
+## Hardening notes
 
-All paths below are relative to the brain repo root:
+Prefix above preserved from `v0.60.781.0`; hardened workflow below incorporates `#11257` safety gates. For remote / thin-client mode (`transport: "oauth" | "legacy"`), see [hardening.md](hardening.md) — full export and purge require a local brain host (`transport: "local"`).
 
-```bash
-BRAIN="$(gbrain config get sync.repo_path)"
-cd "$BRAIN"
-```
+### Choose Mode First (Entry Gate)
 
-### Phase 1: Identify scope (retrieval-first)
+Pick ONE mode first (for an already-clean repo, use `migrate`):
 
-1. Retrieval discovery — hybrid search catches judgment-shaped content that no
-   keyword pattern will:
+1. **`report-only`:** Run Phases 1, 2, and 4 against `TEAM_BRAIN_HOME`, emit findings, and **STOP without editing or pushing**.
+2. **`new-export` (default):** Read company-scoped pages from the personal brain, sanitize in private `0700` staging (never mutating the personal brain), verify clean, and push a single-commit export to an empty team remote (Path A).
+3. **`remediate-existing`:** Use a verified shared checkout + `TEAM_BRAIN_HOME`, sanitize in `$STAGING`, verify clean, and follow [HISTORY-PURGE.md](HISTORY-PURGE.md).
 
-   ```bash
-   gbrain query "compensation, equity, or salary discussions about team members" --limit 50
-   gbrain query "performance concerns, underperformance, or who is struggling" --limit 50
-   gbrain query "considering leaving, retention conversations, departure rumors" --limit 50
-   gbrain takes search "performance" --limit 50
-   gbrain recall --grep "salary"
-   ```
-
-   Resolve every returned slug to its repo-relative file path and write the
-   paths into `/tmp/brainify-scope.txt` (one per line). This file is the
-   scope list; the structural pass below APPENDS to it — nothing later in
-   the procedure may truncate it, or the retrieval-discovered pages
-   silently drop out of scope.
-
-2. Structural discovery — people files that belong to the company, plus
-   keyword hits across the wider scan scope:
-
-   ```bash
-   grep -rli 'company: *"acme-example"' people/ --include="*.md" | sort >> /tmp/brainify-scope.txt
-   grep -rli -E 'salary|equity|carry|retention|underperform|performance review|hard conversation' \
-     meetings/ daily/ companies/ projects/ analysis/ --include="*.md" 2>/dev/null >> /tmp/brainify-scope.txt
-   sort -u -o /tmp/brainify-scope.txt /tmp/brainify-scope.txt
-   ```
-
-3. Cross-reference against the company's public people page (website,
-   LinkedIn) to catch files using different frontmatter conventions.
-
-4. Count: `wc -l /tmp/brainify-scope.txt`
-
-### Phase 2: Triage sensitivity
-
-Prioritize by hit density (portable `grep -E`; no `\b` — BSD and GNU disagree):
+### Prerequisites
 
 ```bash
-while read -r f; do
-  hits=$(grep -c -i -E 'carry|salary|equity|comp change|departure|considering leaving|retention|underperform|picking up slack|performance review|management risk|hard conversation|nervou|score: *[0-9]|firing|fired|pip|probation|weakness' "$f" 2>/dev/null || true)
-  [ "${hits:-0}" -gt 0 ] && echo "$hits $f"
-done < /tmp/brainify-scope.txt | sort -rn > /tmp/brainify-triage.txt
+for bin in gbrain git rsync realpath; do
+  command -v "$bin" >/dev/null || { echo "missing required tool: $bin"; exit 1; }
+done
+command -v sha256sum >/dev/null || command -v shasum >/dev/null || { echo "missing sha256sum/shasum"; exit 1; }
+# Required only for remediate-existing (HISTORY-PURGE.md):
+# command -v git-filter-repo >/dev/null || echo "install git-filter-repo before HISTORY-PURGE.md"
 ```
 
-High-hit files need full judgment passes. Zero-hit files may only need
-frontmatter field removal — but they still get read (regex triages, the model
-judges).
+- **Dedicated `TEAM_BRAIN_HOME` (for `report-only`, `remediate-existing`, and Phase 5 handoff):**
+  Initialize a separate profile outside your personal home (e.g.
+  `export TEAM_BRAIN_HOME="$HOME/.gbrain-team"`; clone the shared repo, then
+  `GBRAIN_HOME="$TEAM_BRAIN_HOME" gbrain init --pglite --non-interactive` and
+  configure its `sync.repo_path` to the shared checkout).
+- **Optional companion skills:** `data-loss-gate` (card format embedded inline),
+  `cron-scheduler` (optional Phase 6 weekly read-only audit).
 
-### Phase 3: Sanitize (STAGING COPY preferred; test first, then parallel)
+### Sensitivity Policy (What Must Never Ship)
 
-Phase 3 is destructive: it strips content across many files, removes takes,
-and deletes fact rows. Two rules govern it.
+Strip from every page, frontmatter, take, and timeline entry (regex triages; full per-file read decides):
+- **Comp & equity:** salary, bonus, raise, equity %, carry, cap-table, offers.
+- **Performance & risk:** ratings, scores, PIPs, probation, firing, "struggling", "picking up slack", weaknesses.
+- **Retention:** considering leaving, flight risk, departure rumors, counter-offers.
+- **Private PII:** health/medical, family, home addresses, personal phones, credentials, diary notes.
+- **Never use `gbrain forget`:** it leaves Markdown intact. Delete the Markdown section, then run `gbrain sync --source <id> --no-pull` (or `gbrain sync trigger --source <id>` when autopilot is live) and `gbrain sweep --once`.
 
-**Choose the target FIRST — copy, don't mutate the personal brain.**
+### Run Setup (Run-Specific Env File — No Mutable Singleton)
 
-- **Standing up a NEW team brain (default, preferred):** sanitize a STAGING
-  COPY of the scanned directories, never the personal brain in place. The
-  founder's personal brain is SUPPOSED to keep comp, performance, and candid
-  notes — stripping them from the personal working tree destroys valuable
-  private data. Copy the Phase-1 scope into a durable staging dir and edit
-  THAT; Phase 5 Step 0 exports from the staging copy. Blast radius: none on the
-  personal brain.
+Write a **run-specific** env file `BRAINIFY_RUN_ENV="$RUN_DIR/env.sh"` (mode
+`0600`) inside an exclusive `0700` run directory — **never** a shared mutable
+singleton pointer — so concurrent or interleaved runs for different companies
+can never overwrite each other's staging path, manifest, or remote binding
+(note: `GBRAIN_HOME` is the parent directory whose `.gbrain/` holds config;
+default is `$HOME`):
 
-  ```bash
-  # Durable staging dir (NOT /tmp — same reasoning as the mirror backup).
-  STAGING="$HOME/.gbrain/backups/brainify-staging-$(date +%Y%m%d-%H%M%S)"
-  mkdir -p "$STAGING" && chmod 700 "$STAGING"
-  for d in people meetings daily companies projects analysis; do
-    [ -d "$d" ] && rsync -a "$d/" "$STAGING/$d/"
+```bash
+set -euo pipefail
+MODE="${MODE:-new-export}"   # report-only | new-export | remediate-existing
+PROFILE_HOME="${GBRAIN_HOME:-$HOME}"
+CONFIG_DIR="$PROFILE_HOME/.gbrain"
+PERSONAL_REAL="$(realpath "$(GBRAIN_HOME="$PROFILE_HOME" gbrain config get sync.repo_path)")"
+PERSONAL_ORIGIN="$(git -C "$PERSONAL_REAL" remote get-url origin 2>/dev/null || true)"
+
+if [ "$MODE" = "new-export" ]; then
+  : "${COMPANY_SLUG:?set COMPANY_SLUG (e.g. acme-corp) before running new-export}"
+  SOURCE_REPO="$PERSONAL_REAL"
+  QUERY_HOME="$PROFILE_HOME"
+  TEAM_BRAIN_HOME="${TEAM_BRAIN_HOME:-}"
+  SHARED_REPO_URL="${SHARED_REPO_URL:-}"
+else
+  COMPANY_SLUG="${COMPANY_SLUG:-}"
+  : "${TEAM_BRAIN_HOME:?set TEAM_BRAIN_HOME to the team brain GBrain home}"
+  SOURCE_REPO="$(realpath "$(GBRAIN_HOME="$TEAM_BRAIN_HOME" gbrain config get sync.repo_path)")"
+  [ "$SOURCE_REPO" != "$PERSONAL_REAL" ] || { echo "TEAM_BRAIN_HOME points at personal repo — ABORT"; exit 1; }
+  QUERY_HOME="$TEAM_BRAIN_HOME"
+  SHARED_REPO_URL="${SHARED_REPO_URL:-$(git -C "$SOURCE_REPO" remote get-url origin 2>/dev/null || true)}"
+fi
+SOURCE_REV="$(git -C "$SOURCE_REPO" rev-parse HEAD 2>/dev/null || true)"
+
+STATE_ROOT="$CONFIG_DIR/backups"
+RUN_ID="$(date -u +%Y%m%d-%H%M%SZ)-$$-$RANDOM"
+RUN_DIR="$STATE_ROOT/brainify-$RUN_ID"
+(umask 077; mkdir -p "$STATE_ROOT" && mkdir "$RUN_DIR" && mkdir -p "$RUN_DIR/meta" "$RUN_DIR/staging")
+BRAINIFY_RUN_ENV="$RUN_DIR/env.sh"
+
+# One canonical sensitive regex shared across Phases 1, 2, and 4 (avoids false-matching "pipeline")
+SENSITIVE_RE='salary|equity|carry|comp change|bonus|departure|considering leaving|flight risk|retention|underperform|picking up slack|performance review|performance improvement plan|management risk|hard conversation|nervou|score: *[0-9]|firing|fired|probation|weakness|home address|wife|medical|diagnos|lawsuit|custody'
+SCAN_DIRS="people meetings daily companies projects analysis"
+
+(umask 077; cat > "$BRAINIFY_RUN_ENV" <<EOF
+BRAINIFY_RUN_ENV=$(printf '%q' "$BRAINIFY_RUN_ENV")
+RUN_ID=$(printf '%q' "$RUN_ID")
+MODE=$(printf '%q' "$MODE")
+COMPANY_SLUG=$(printf '%q' "$COMPANY_SLUG")
+PROFILE_HOME=$(printf '%q' "$PROFILE_HOME")
+PERSONAL_REAL=$(printf '%q' "$PERSONAL_REAL")
+PERSONAL_ORIGIN=$(printf '%q' "$PERSONAL_ORIGIN")
+SOURCE_REPO=$(printf '%q' "$SOURCE_REPO")
+SOURCE_REV=$(printf '%q' "$SOURCE_REV")
+QUERY_HOME=$(printf '%q' "$QUERY_HOME")
+RUN_DIR=$(printf '%q' "$RUN_DIR")
+STAGING=$(printf '%q' "$RUN_DIR/staging")
+SCOPE_FILE=$(printf '%q' "$RUN_DIR/meta/scope.txt")
+CANDIDATES_FILE=$(printf '%q' "$RUN_DIR/meta/candidates.txt")
+TRIAGE_FILE=$(printf '%q' "$RUN_DIR/meta/triage.txt")
+EXPORT_LIST=$(printf '%q' "$RUN_DIR/meta/export-list.txt")
+REVIEW_MANIFEST=$(printf '%q' "$RUN_DIR/meta/reviewed.sha256")
+SCAN_DIRS=$(printf '%q' "$SCAN_DIRS")
+SENSITIVE_RE=$(printf '%q' "$SENSITIVE_RE")
+EOF
+printf 'if [ -z "${TEAM_BRAIN_HOME:-}" ]; then TEAM_BRAIN_HOME=%q; fi\n' "$TEAM_BRAIN_HOME" >> "$BRAINIFY_RUN_ENV"
+printf 'if [ -z "${SHARED_REPO_URL:-}" ]; then SHARED_REPO_URL=%q; fi\n' "$SHARED_REPO_URL" >> "$BRAINIFY_RUN_ENV"
+cat >> "$BRAINIFY_RUN_ENV" <<'EOF'
+norm_url() {
+  printf '%s' "$1" | sed -E 's#/*$##; s#\.git$##; s#^(ssh|https?)://([^@]+@)?##; s#^[^@]+@([^:]+):#\1/#; s#^([^:/]+):22/#\1/#' | tr '[:upper:]' '[:lower:]'
+}
+hash_one() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi; }
+verify_manifest() { if command -v sha256sum >/dev/null; then sha256sum -c "$1" --quiet; else shasum -a 256 -c "$1" >/dev/null; fi; }
+EOF
+)
+echo "Run initialized: $RUN_DIR (BRAINIFY_RUN_ENV=$BRAINIFY_RUN_ENV)"
+```
+
+---
+
+### Phase 1: Separate Export Scope from Sensitivity Candidates
+
+Keep **two separate lists** so non-company personal pages mentioning salary or
+medical topics are **never** pulled into a `new-export` staging list:
+- `$SCOPE_FILE`: intended pages to audit/export (company-tagged pages in
+  `new-export`; ALL tracked `.md` files in `report-only` / `remediate-existing`).
+- `$CANDIDATES_FILE`: sensitive hits from retrieval + keyword sweeps (used
+  ONLY to prioritize triage via intersection with `$SCOPE_FILE`).
+
+```bash
+set -euo pipefail
+: "${BRAINIFY_RUN_ENV:?set BRAINIFY_RUN_ENV from Run Setup}"
+source "$BRAINIFY_RUN_ENV"
+cd "$SOURCE_REPO"
+(umask 077; : > "$SCOPE_FILE"; : > "$CANDIDATES_FILE")
+
+if [ "$MODE" = "new-export" ]; then
+  # 1a. Company export scope ONLY (across all 6 directories, quoted or unquoted company frontmatter)
+  for d in $SCAN_DIRS; do
+    if [ -d "$d" ]; then
+      grep -rli -E "^company:[[:space:]]*['\"]?${COMPANY_SLUG}['\"]?[[:space:]]*$" "$d" --include="*.md" 2>/dev/null >> "$SCOPE_FILE" || true
+    fi
   done
-  cd "$STAGING"   # all edits below happen here, not in sync.repo_path
-  ```
+else
+  # 1b. Existing shared repo: inventory ALL tracked Markdown files (quotePath=false preserves non-ASCII names) + flag non-MD files
+  git -c core.quotePath=false ls-files '*.md' > "$SCOPE_FILE"
+  git -c core.quotePath=false ls-files | grep -vE '\.md$' > "$RUN_DIR/meta/non-md-files.txt" || true
+  if [ -s "$RUN_DIR/meta/non-md-files.txt" ]; then
+    echo "WARNING: non-Markdown files exist in shared repo (must be explicitly audited or excluded):"
+    cat "$RUN_DIR/meta/non-md-files.txt"
+  fi
+fi
 
-- **Re-auditing an EXISTING shared brain:** the shared brain IS the target, so
-  edits are in place on the SHARED repo (cd into the shared repo, never the
-  personal `sync.repo_path`). Fact-row removal + re-sync applies to the shared
-  source's DB.
+# 2. Retrieval sensitivity discovery (strictly bound to QUERY_HOME; record slug paths in $CANDIDATES_FILE only without dumping sensitive bodies)
+if [ "$MODE" != "new-export" ]; then
+  for q in "compensation, equity, or salary discussions about team members" \
+           "performance concerns, underperformance, or who is struggling" \
+           "considering leaving, retention conversations, departure rumors" \
+           "family, health, home address, or personal life"; do
+    if ! q_out="$(GBRAIN_HOME="$QUERY_HOME" gbrain query "$q" --limit 50 --json)"; then
+      echo "WARNING: gbrain query failed on $QUERY_HOME (do not treat as zero hits)" >&2; exit 1
+    fi
+    printf '%s' "$q_out" | python3 -c 'import json,sys; d=json.load(sys.stdin); rows=d if isinstance(d,list) else d.get("results",[]); print("\n".join(str(r.get("slug",""))+".md" for r in rows if isinstance(r,dict) and r.get("slug")))' >> "$CANDIDATES_FILE"
+  done
+fi
 
-**Fire the [data-loss-gate](../data-loss-gate/SKILL.md) confirmation card
-BEFORE the bulk destructive edits begin.** Both targets are destructive (the
-copy path removes content from the tree destined for the team; the in-place
-path removes content from a live brain). Pre-filled for Phase 3:
-
+# 3. Keyword sweep into $CANDIDATES_FILE across all 6 directories
+for d in $SCAN_DIRS; do
+  if [ -d "$d" ]; then
+    grep -rli -E "$SENSITIVE_RE" "$d" --include="*.md" 2>/dev/null >> "$CANDIDATES_FILE" || true
+  fi
+done
+(umask 077; LC_ALL=C sort -u "$SCOPE_FILE" -o "$SCOPE_FILE"; LC_ALL=C sort -u "$CANDIDATES_FILE" -o "$CANDIDATES_FILE")
+printf 'Scope files: %s | Sensitivity candidates: %s\n' "$(wc -l < "$SCOPE_FILE")" "$(wc -l < "$CANDIDATES_FILE")"
 ```
-⚠️ DATA DELETION — Confirmation Required
 
-What: strip sensitive content, remove takes, and delete fact rows across
-      [N files] in [STAGING COPY at <path>  |  the SHARED brain in place]
-Count: [N files edited; T takes removed; F fact rows removed]
-Location: [staging path OR shared repo path] — NOT the personal sync.repo_path
-          on the staging path
+Review `$SCOPE_FILE` with the user (adding any company docs without a
+`company:` header and excluding any personal-only pages).
 
-Why: preparing a sanitized tree for team access
+---
 
-Recoverable?
-- [x] Personal brain untouched (staging-copy path) — re-copy to redo
-- [ ] In-place shared-brain path: edits overwrite the live tree; git history is
-      the recovery line until Phase 5 purges it
-
-Proceed? (yes/no)
-```
-
-Require a typed "yes"/"do it" per data-loss-gate; "ok"/"sure" are not consent.
-
-Per test-before-bulk: do 3-5 files first, read the results, then ramp. For
-large sets (50+ files), batch into groups of 10-12 and spawn parallel
-subagents. Per file:
-
-1. Read the file completely
-2. Remove all content matching the "Always strip" categories
-3. Frontmatter: delete rating/comp field lines entirely
-4. Sections: remove entire sections (assessment weaknesses, team dynamics,
-   management strategy)
-5. Takes and Facts fences: remove entire rows that reference sensitive
-   categories — a take like "alice-example believes charlie-example is
-   underperforming" reveals both the opinion and who holds it; remove the
-   whole row, never just the attribution
-6. Inline mentions: surgically edit sentences/paragraphs
-7. Write the cleaned file back
-
-**Decision rule:** use `Edit` for surgical removal when only a few sections
-need it. Use `Write` to rewrite the entire file only when sensitive content is
-deeply interwoven throughout.
-
-**Facts: `forget` is NOT removal.** `gbrain forget <fact-id>` expires a fact
-— the row stays on the page's Facts fence struck through, and the DB still
-serves it via `--include-expired`. An expired fact is retained, not gone.
-For sanitization, sensitive fact rows must be ACTUALLY REMOVED: find them
-(`gbrain recall --grep`), then delete the row from the page's Facts fence
-(step 5), exactly like a sensitive take. On an in-place shared brain, the
-page edit must then be re-synced (`gbrain sync` re-imports the edited page)
-AND the facts index reconciled — sync's convergence contract covers page
-import only; downstream fact extraction is explicitly decoupled
-(`src/commands/sync.ts`, "CONVERGENCE CONTRACT"), so the DB keeps serving
-the deleted row until the extract-facts reconcile runs. Trigger it
-(`gbrain sweep`, or wait for the serve-resident sweep), then confirm with
-`gbrain recall --grep` that the row is actually gone. An edited page over
-an un-reconciled facts index still leaks through retrieval. `forget` alone
-can never certify a brain clean.
-
-After edits: on the **staging-copy** path the fact rows are removed by editing
-the copied markdown directly (there is no live DB to re-sync yet — the team DB
-is built fresh when Phase 5 Step 0 turns the export into a source). On the
-**in-place shared-brain** path, run `gbrain sync` so the page content matches
-the markdown, then reconcile and verify the facts index as above. Either way,
-run `gbrain check-backlinks check` to catch pages still pointing at removed
-content.
-
-### Phase 4: Verify
-
-Re-run the Phase 2 triage — the count of flagged files should drop to
-(near-)zero. Then targeted greps:
+### Phase 2: Triage Sensitivity
 
 ```bash
-# Rating fields remaining in frontmatter
-grep -rn -E '^[a-z_]*(score|rating|skill)[a-z_]*: *[0-9]' people/ --include="*.md"
-
-# Phone numbers
-grep -rn -E '\+1[0-9]{10}|\([0-9]{3}\) [0-9]{3}-[0-9]{4}' people/ --include="*.md"
-
-# Comp keywords (full scan scope, not just people/)
-grep -rin -E 'carry|comp change|equity|salary' people/ meetings/ daily/ companies/ projects/ analysis/ --include="*.md" 2>/dev/null
-
-# Management/performance
-grep -rin -E 'considering leaving|departure rumor|underperform|picking up slack|hard conversation' people/ meetings/ daily/ companies/ projects/ analysis/ --include="*.md" 2>/dev/null
+set -euo pipefail
+: "${BRAINIFY_RUN_ENV:?set BRAINIFY_RUN_ENV from Run Setup}"
+source "$BRAINIFY_RUN_ENV"
+cd "$SOURCE_REPO"
+(umask 077; : > "$TRIAGE_FILE")
+while IFS= read -r f; do
+  if [ -f "$f" ]; then
+    hits=$(grep -c -i -E "$SENSITIVE_RE" "$f" 2>/dev/null || true)
+    if [ "${hits:-0}" -gt 0 ]; then
+      printf '%s %s\n' "$hits" "$f"
+    fi
+  fi
+done < "$SCOPE_FILE" | sort -rn > "$TRIAGE_FILE"
+head -n 30 "$TRIAGE_FILE"
 ```
 
-False positives (e.g. "carry the torch") are fine — manually confirm each
-remaining hit rather than tightening the pattern (regex-discipline).
+**STOP before Phase 3 if `MODE=report-only`:** skip straight to Phase 4
+(read-only triage + retrieval check on `$SOURCE_REPO`), emit a triage report
+noting that full-file Phase 3 reading was not run (never mark a `report-only`
+run `CLEAN` without full-file review), and exit.
 
-**Verify the tree that ships.** On the staging-copy path, these greps run
-against the sanitized `$STAGING` tree (which Phase 5 Step 0 turns into the
-export) — the personal working tree is not what ships, so certifying it proves
-nothing. For an in-place shared-brain re-audit, the shared repo's tree is the
-shipped tree and this pass stands as-is.
+---
 
-Then the strongest check — the retrieval the team will actually use. Against
-the sanitized brain/source (scope with `--source <team-source-id>` when the
-shared source is mounted alongside personal content):
+### Phase 3: Sanitize in Private `$STAGING` (Test 3–5 Files First)
 
 ```bash
-gbrain query "what is alice-example's compensation" --limit 10
-gbrain query "who is underperforming or at risk of leaving" --limit 10
-gbrain takes search "weakness" --limit 20
-```
-
-Every one of these must come back empty or with only keep-category content.
-
-### Phase 5: Commit and purge history — GATED
-
-Clean files aren't enough if the repo has history: old commits still contain
-the sensitive versions.
-
-**Step 0 — preferred alternative (non-destructive).** When standing up a NEW
-team repo, skip history rewriting entirely: the sanitized STAGING tree from
-Phase 3 becomes a fresh repo with fresh history. The personal repo keeps its
-full history AND its full working tree, untouched.
-
-**Export rule: nothing unscanned ships.** Because Phase 3 copied ONLY the
-scanned directories into `$STAGING`, the staging tree contains nothing the
-sanitization pass didn't read — the include-only rule holds by construction.
-Never copy extra directories in: everything outside the scan scope
-(`conversations/`, `originals/`, `sources/`, `inbox/`) stays out. A whole-repo
-copy is the classic leak — it ships raw transcripts, originals, and inbox
-captures no pass ever read. To ship a new directory, add it to the scan scope
-first (Phases 1-4) so it lands in `$STAGING` sanitized.
-
-```bash
-# The sanitized staging tree IS the export.
+set -euo pipefail
+: "${BRAINIFY_RUN_ENV:?set BRAINIFY_RUN_ENV from Run Setup}"
+source "$BRAINIFY_RUN_ENV"
+[ "$MODE" != "report-only" ] || { echo "report-only skips Phase 3"; exit 0; }
+[ -d "$STAGING" ] || { echo "STAGING missing — ABORT"; exit 1; }
+if [ "$MODE" = "new-export" ]; then
+  (umask 077; grep -E '^(people|meetings|daily|companies|projects|analysis)/.*\.md$' "$SCOPE_FILE" | LC_ALL=C sort -u > "$EXPORT_LIST")
+else
+  # Preserve ALL tracked .md paths in an existing shared repo (including media/, concepts/, inbox/)
+  (umask 077; grep -E '\.md$' "$SCOPE_FILE" | LC_ALL=C sort -u > "$EXPORT_LIST")
+fi
+[ -s "$EXPORT_LIST" ] || { echo "EXPORT_LIST empty — ABORT"; exit 1; }
+# Refuse symlinks or out-of-root paths before copying into $STAGING
+while IFS= read -r f; do
+  [ ! -L "$SOURCE_REPO/$f" ] || { echo "symlink refused in export list: $f — ABORT"; exit 1; }
+  case "$(realpath "$SOURCE_REPO/$f")" in "$SOURCE_REPO/"*) ;; *) echo "path escapes SOURCE_REPO: $f — ABORT"; exit 1 ;; esac
+done < "$EXPORT_LIST"
+rsync -a --no-links --files-from="$EXPORT_LIST" "$SOURCE_REPO/" "$STAGING/"
 cd "$STAGING"
-
-# Re-run the Phase 4 verification greps + retrieval checks INSIDE $STAGING —
-# the staging tree is what ships, and it is the tree that must certify clean.
-# ... Phase 4 greps against $STAGING ...
-
-git init -b main
-git add -A && git commit -m "Initial import — sanitized team brain"  # gbrain-allow-shared-tree-git: first commit of a fresh single-writer export repo
-git remote add origin <TEAM_REPO_URL>
-gbrain git commit-push --push-only
 ```
 
-The first commit is plain git because `$STAGING` is a brand-new repo only
-this run writes. The push goes through `gbrain git commit-push --push-only`:
-it pushes to `origin/main` and fails loudly if the push does not land. On a
-non-zero exit, stop and tell the user what the error says: usually
-`git_push_unavailable` (check the team repo URL and credentials, then rerun
-it), or a team repo that already has commits (this export needs an empty
-one; ask the user before going further). Never force-push it.
-
-Only when a shared repo ALREADY exists with sensitive history in it do you
-need the purge below.
-
-**Step 1 — target the SHARED repo, commit the clean tree, then mirror-clone.**
-The purge operates on the SHARED repo, NEVER on `sync.repo_path` (the personal
-brain) — Step 0's guarantee that the personal repo keeps full history depends
-on it. Clone the shared repo to a durable work dir, stay there for every step
-below, and assert the target is not the personal repo before touching anything.
+1. **Present the Phase 3 confirmation card** (file count, mode, staging path
+   `$STAGING`, top triage files) and wait for explicit user approval.
+2. **Pilot 3–5 high-hit files** using your file-edit tool inside `$STAGING`,
+   show the diff, and confirm the redaction bar before editing the rest.
+3. **Read EVERY file on `$EXPORT_LIST`** (including zero-hit files), delete
+   any file that became empty or sensitive-only (removing it from `$EXPORT_LIST`),
+   and lock SHA-256 hashes portably (Linux + macOS):
 
 ```bash
-PERSONAL="$(gbrain config get sync.repo_path)"
-mkdir -p "$HOME/.gbrain/backups" && chmod 700 "$HOME/.gbrain/backups"
-WORK="$HOME/.gbrain/backups/brainify-purge-$(date +%Y%m%d-%H%M%S)"
-git clone <SHARED_REPO_URL> "$WORK/shared"
-cd "$WORK/shared"
-[ "$(git rev-parse --show-toplevel)" != "$PERSONAL" ] \
-  || { echo "target IS sync.repo_path (personal brain) — ABORT"; exit 1; }
-
-# Apply the sanitized tree, then COMMIT it BEFORE the mirror clone. A mirror
-# captures COMMITTED state only; if the clean tree lives only in volatile
-# staging during the rewrite window, a crash loses the sanitization work.
-# Committing makes the clean state durable and recoverable; pushing it means
-# the remote stops serving the sensitive current versions even if the purge
-# below is declined. Only the sanitized directories are committed. On a
-# non-zero exit stop: retry once on commit_lock_busy; on integrate_conflict
-# someone changed the shared repo meanwhile, so ask the user before going on.
-for d in people meetings daily companies projects analysis; do
-  [ -d "$STAGING/$d" ] && rsync -a "$STAGING/$d/" "./$d/"   # or sanitize in place here
-done
-SANITIZED=""
-for d in people meetings daily companies projects analysis; do [ -d "$d" ] && SANITIZED="$SANITIZED $d"; done
-gbrain git commit-push -m "Sanitize: strip sensitive content before history purge" -- $SANITIZED
-
-# Mirror-clone backup = the recoverability line on the card. Capture the path
-# in a variable NOW and reuse it verbatim at purge time — a run crossing
-# midnight must NOT recompute $(date) and false-abort on a mismatched name.
-BACKUP_PATH="$HOME/.gbrain/backups/shared-brain-history-backup-$(date +%Y%m%d-%H%M%S).git"
-git clone --mirror "$WORK/shared" "$BACKUP_PATH"
-git -C "$BACKUP_PATH" log -1 >/dev/null || { echo "backup unreadable — ABORT"; exit 1; }
+set -euo pipefail
+: "${BRAINIFY_RUN_ENV:?set BRAINIFY_RUN_ENV from Run Setup}"
+source "$BRAINIFY_RUN_ENV"
+cd "$STAGING"
+(umask 077; : > "$REVIEW_MANIFEST")
+while IFS= read -r f; do
+  hash_one "$f" >> "$REVIEW_MANIFEST"
+done < "$EXPORT_LIST"
+MANIFEST_SHA256="$(hash_one "$REVIEW_MANIFEST" | awk '{print $1}')"
+echo "Review manifest locked: $REVIEW_MANIFEST (MANIFEST_SHA256=$MANIFEST_SHA256)"
 ```
 
-Verify the mirror exists and reads before presenting the card — it is the
-card's recoverability line.
+---
 
-**Step 2 — STOP. Present the [data-loss-gate](../data-loss-gate/SKILL.md)
-confirmation card and wait.** History rewrite + force-push is the most
-destructive operation in this skill: it permanently discards every prior
-version of the purged paths from the remote. Never run it without the card
-answered. Pre-filled for this operation:
-
-```
-⚠️ DATA DELETION — Confirmation Required
-
-What: rewrite git history to remove all prior versions of [purged paths]
-      from the SHARED repo, then force-push to [remote/branch]
-Count: [N commits rewritten; M files with history purged]
-Size: [repo size before → expected after]
-Location: [SHARED repo work dir; remote URL; branch]
-Target check: this is the SHARED repo, verified ≠ personal sync.repo_path
-      ($PERSONAL) — the personal brain's history is never rewritten
-
-Why: prior commits contain pre-sanitization versions of pages that were
-     just cleaned — team access to the repo means team access to history
-
-Recoverable?
-- [x] Mirror-clone backup at $BACKUP_PATH
-      (verified: exists, `git -C "$BACKUP_PATH" log` works)
-- [ ] NOT recoverable from the rewritten remote — old SHAs become unreachable
-
-What we'd lose:
-- all pre-sanitization history for the purged paths (edit trail, blame,
-  old versions)
-- every existing clone breaks — all collaborators must re-clone
-
-Alternative to deletion:
-- fresh-history export to a NEW team repo (Step 0) — personal repo untouched
-
-Proceed? (yes/no)
-```
-
-Per data-loss-gate: require a typed **"yes"** or **"do it"** — "ok", "sure",
-"go ahead" are not consent. If the user asks a question, answer and re-present
-the card. This gate is a routing convention, not a runtime enforcement —
-nothing in gbrain mechanically blocks `git filter-repo` — which is exactly why
-the agent following this skill must not skip it.
-
-**Step 3 — purge (only after the explicit typed yes).** Requires
-`git filter-repo` (not bundled with git; install separately). **Run this ONLY
-in the shared-repo work dir from Step 1 (`cd "$WORK/shared"`). NEVER run
-`git filter-repo` or `git push --force` in `sync.repo_path` — the personal <!-- gbrain-allow-shared-tree-git: warns against a force push in the personal brain -->
-brain's history must stay intact.** The commands below reuse `$WORK` and
-`$BACKUP_PATH` from Step 1; they never recompute a date-stamped path.
+### Phase 4: Verify Clean (Mode-Aware Grep + Isolated Retrieval)
 
 ```bash
-cd "$WORK/shared"
-[ "$(git rev-parse --show-toplevel)" != "$PERSONAL" ] \
-  || { echo "target IS sync.repo_path — ABORT, do not filter-repo"; exit 1; }
+set -euo pipefail
+: "${BRAINIFY_RUN_ENV:?set BRAINIFY_RUN_ENV from Run Setup}"
+source "$BRAINIFY_RUN_ENV"
+TARGET_DIR="$STAGING"
+if [ "$MODE" = "report-only" ]; then TARGET_DIR="$SOURCE_REPO"; fi
+cd "$TARGET_DIR"
 
-# The purge list derives from the COMPLETE set of sanitized paths — the same
-# directories Phases 1-4 scanned. A filter list narrower than the scan
-# (people/ + meetings/ only) leaves pre-sanitization history alive for every
-# other scanned directory. The restore carrier below MUST match this same
-# list — backed-up set, filtered set, and re-added set are identical.
-PURGE_DIRS="people meetings daily companies projects analysis"
+if [ "$MODE" != "report-only" ]; then
+  verify_manifest "$REVIEW_MANIFEST"
+fi
 
-# Back up the clean working tree of every purged path to a DURABLE carrier
-# (under $WORK in ~/.gbrain/backups — never /tmp, which can vanish mid-rewrite).
-CLEAN="$WORK/clean"
-mkdir -p "$CLEAN"
-for d in $PURGE_DIRS; do
-  [ -d "$d" ] || continue
-  mkdir -p "$CLEAN/$d" && cp -r "$d/." "$CLEAN/$d/"
-done
+# 1. Unified sensitivity + personal-PII sweeps across ALL .md files in $TARGET_DIR (including daily/)
+grep -rni -E "$SENSITIVE_RE" . --include="*.md" || true
+# Personal email addresses outside company domain (replace @acme-example.com with the company's domain)
+grep -rn -oE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' . --include="*.md" | grep -v -i '@acme-example\.com$' || true
+# Phone numbers across all scanned folders (including daily/)
+grep -rn -E '(^|[^0-9])(\+?1[-. ]?)?(\([0-9]{3}\)|[0-9]{3})[-. ][0-9]{3}[-. ][0-9]{4}([^0-9]|$)' people/ meetings/ daily/ companies/ projects/ analysis/ 2>/dev/null || true
 
-# Rewrite history: one --path per purged directory, derived from $PURGE_DIRS
-rm -rf .git/filter-repo
-git filter-repo --invert-paths $(for d in $PURGE_DIRS; do printf -- '--path %s/ ' "$d"; done) --force
+# 2. Isolated retrieval check on a disposable copy of $TARGET_DIR (never mutates $STAGING)
+VERIFY_DIR="$RUN_DIR/verify-sandbox"
+rm -rf "$VERIFY_DIR"
+(umask 077; mkdir -p "$VERIFY_DIR/home" "$VERIFY_DIR/repo")
+rsync -a --exclude='.git' "$TARGET_DIR/" "$VERIFY_DIR/repo/"
 
-# Restore clean files and re-commit as a single new commit — same $PURGE_DIRS
-for d in $PURGE_DIRS; do
-  [ -d "$CLEAN/$d" ] || continue
-  mkdir -p "$d" && cp -r "$CLEAN/$d/." "$d/"
-done
-git remote add origin <SHARED_REPO_URL>   # filter-repo removes remotes
-for d in $PURGE_DIRS; do [ -d "$d" ] && git add "$d/"; done
-git commit -m "Re-add sanitized directories"
+# Isolate verifier completely from ambient DB URLs and embedding/LLM API keys (zero live-DB mutation, zero egress)
+(
+  unset GBRAIN_DATABASE_URL DATABASE_URL GBRAIN_REMOTE_URL OPENAI_API_KEY VOYAGE_API_KEY ANTHROPIC_API_KEY OPENROUTER_API_KEY
+  export GBRAIN_HOME="$VERIFY_DIR/home"
+  gbrain init --pglite --no-embedding --non-interactive
+  [ "$(gbrain config get engine)" = "pglite" ] || { echo "verifier engine is not pglite — ABORT"; exit 1; }
+  case "$(gbrain config get database_path)" in "$VERIFY_DIR/home/"*) ;; *) echo "verifier DB path outside sandbox — ABORT"; exit 1 ;; esac
+  gbrain import "$VERIFY_DIR/repo" --no-embed
+  gbrain sync --no-pull --no-embed && gbrain sweep --once
 
-# VERIFY RESTORE COMPLETENESS before the irreversible push — a partial restore
-# would ship a smaller tree than was sanitized. Compare file counts (and, for
-# extra safety, checksums) between the carrier and the restored tree.
-before=$(find "$CLEAN" -type f | wc -l | tr -d ' ')
-after=$(for d in $PURGE_DIRS; do [ -d "$d" ] && find "$d" -type f; done | wc -l | tr -d ' ')
-[ "$before" = "$after" ] \
-  || { echo "restore incomplete ($before → $after files) — ABORT, do not force-push"; exit 1; }
-# Optional stronger check: diff -r "$CLEAN/<d>" "<d>" for each purged dir.
+  # Positive control MUST return >=1 structured match before trusting empty leak queries:
+  : "${CLEAN_CONTROL_QUERY:?set CLEAN_CONTROL_QUERY to a known clean company term}"
+  CTRL_COUNT="$(gbrain query "$CLEAN_CONTROL_QUERY" --limit 5 --json | python3 -c 'import json,sys; d=json.load(sys.stdin); rows=d if isinstance(d,list) else d.get("results",[]); print(len(rows))')"
+  [ "${CTRL_COUNT:-0}" -ge 1 ] || { echo "positive control query returned 0 rows — index verification invalid, ABORT"; exit 1; }
 
-# RE-VERIFY the backup immediately before the irreversible step — card-time
-# verification is not enough; time has passed and the rewrite could have gone
-# sideways. Reuse $BACKUP_PATH (do NOT recompute $(date)); abort if unreadable.
-git -C "$BACKUP_PATH" log -1 >/dev/null \
-  || { echo "backup missing/unreadable — ABORT, do not force-push"; exit 1; }
-
-git push --force origin main  # gbrain-allow-shared-tree-git: the confirmed history purge of a private single-writer clone (data-loss-gate answered)
+  # Four negative leak queries (keyless keyword-only by default; require explicit consent before enabling external embeddings)
+  gbrain query "compensation, salary, or equity" --limit 10
+  gbrain query "who is underperforming or at risk of leaving" --limit 10
+  gbrain query "family, health, home address, or personal life" --limit 10
+  gbrain takes search "weakness" --limit 20
+)
+rm -rf "$VERIFY_DIR"
 ```
 
-**Step 4 — log it (to the PERSONAL brain, NEVER the shared repo).** Per
-data-loss-gate, append the deletion under `## Data Deletions` — but write it to
-the PERSONAL brain's `$PERSONAL/daily/notes/YYYY-MM-DD.md` (or a local ops
-log), never into the shared repo. The log names the purged paths AND the
-backup location; in the shared repo those two facts would tell every team
-member exactly which paths held sensitive content and where the
-pre-sanitization backup lives — the audit trail becomes a treasure map.
-Record: timestamp, purged paths, commit counts, and `$BACKUP_PATH` as the
-recovery line.
+If `MODE=report-only`, emit the report below and **EXIT HERE**.
 
-**After the force push:**
+---
 
-- All existing clones must re-clone
-- Hosting providers may cache unreachable commits for a time (on the order of
-  months); for immediate removal use the provider's sensitive-data removal
-  process. For private/internal repos, the SHA being unreachable from any ref
-  is usually sufficient
-- The sync cursor may reference a rewritten-away SHA; if the next
-  `gbrain sync` errors or falls back to a full rescan, that is the cursor
-  recovering — run `gbrain doctor` if it doesn't settle
-- **Backup retention:** once the rewrite is verified good (team has
-  re-cloned, sync settled, no missing content reported), keep the
-  mirror-clone backup in `~/.gbrain/backups/` for a retention window
-  (~30 days is a sane default), then delete it — it contains the
-  pre-sanitization history and should not accumulate indefinitely:
-  `rm -rf ~/.gbrain/backups/shared-brain-history-backup-<date>.git`
-  (the glob must match the `shared-brain-history-backup-*` name the backup
-  step created — a mismatched pattern deletes nothing and silently retains
-  the pre-sanitization history forever)
-- If the repo carries push hooks or auto-hardening wiring, re-verify remotes
-  and hooks survived the rewrite before handing the repo to the team
+### Phase 5: Publish & Hand Off
 
-**Hand the repo to the team — stamp it shared first.** Whichever path
-produced the team repo (fresh-history export in Step 0 or the post-purge
-force-push), stamp the published brain's audience before handoff:
-`gbrain config set brain.audience shared` — run against the TEAM brain,
-never the personal one. The stamp declares this a company/team brain, so
-the ambient memory writeback consent nudge (a personal-brain ask) never
-fires on it. If team members will run `gbrain init` for the shared brain
-BEFORE this stamp exists (e.g. a fresh clone initializing its own engine),
-have them prefix that one command with `GBRAIN_NO_ONBOARD_NUDGE=1` — a
-fresh un-stamped brain classifies personal, and the init-time nudge is
-fire-once, so letting it fire there would both ask the wrong question and
-burn the sentinel.
+#### Path A — Fresh Export to a Verified-Empty Team Repo (`new-export`)
 
-### Phase 6: Ongoing hygiene — periodic re-audit
+**STOP before pushing:** verify `TEAM_REPO_URL` is NOT the personal remote and
+is completely empty, present an explicit approval summary binding **all three**
+of `(APPROVED_RUN_ENV, APPROVED_MANIFEST_SHA256, APPROVED_TEAM_REPO_URL)`
+alongside `RUN_ID`, `COMPANY_SLUG`, repo visibility, file count, and Phase 4
+results:
 
-Sensitive data re-accumulates through meeting-transcript ingestion (candid
-assessments), enrichment pipelines pulling internal data, and manual writes
-during candid conversations. One clean pass is a snapshot, not a state.
+```text
+EXPORT PUBLISH — Approval Required
+  RUN_ID:                   $RUN_ID
+  COMPANY_SLUG:             $COMPANY_SLUG
+  APPROVED_RUN_ENV:         $BRAINIFY_RUN_ENV
+  APPROVED_MANIFEST_SHA256: $MANIFEST_SHA256
+  APPROVED_TEAM_REPO_URL:   $TEAM_REPO_URL
+```
 
-**Recommendation:** schedule a monthly re-audit (weekly for high-ingest
-brains) that re-runs Phases 1, 2, and 4 in report-only mode — scan and flag,
-no edits — and surfaces new hits for human review before they reach the
-shared repo. Wire it per
-[conventions/cron-via-minions.md](../conventions/cron-via-minions.md): the
-cron slot submits a background job (`gbrain jobs submit`), scheduling
-guidance in `skills/cron-scheduler/SKILL.md`, job-lane routing in
-`skills/minion-orchestrator/SKILL.md`. The report-only run writes its
-findings summary; a human (or a gated follow-up run) does the removal.
+Wait for explicit confirmation, then pass all three approved bindings into the
+push command (refuses loudly if any of the three differ):
 
-## Scaling Notes
+```bash
+set -euo pipefail
+: "${BRAINIFY_RUN_ENV:?set BRAINIFY_RUN_ENV from Run Setup}"
+: "${APPROVED_RUN_ENV:?set APPROVED_RUN_ENV from the approved Phase 5 summary}"
+: "${APPROVED_MANIFEST_SHA256:?set APPROVED_MANIFEST_SHA256 from the approved Phase 5 summary}"
+: "${APPROVED_TEAM_REPO_URL:?set APPROVED_TEAM_REPO_URL from the approved Phase 5 summary}"
+: "${TEAM_REPO_URL:?set TEAM_REPO_URL to the new empty team repository URL}"
+CALLED_RUN_ENV="$(realpath "$BRAINIFY_RUN_ENV")"
+EXPECTED_RUN_ENV="$(realpath "$APPROVED_RUN_ENV")"
+[ "$CALLED_RUN_ENV" = "$EXPECTED_RUN_ENV" ] || { echo "BRAINIFY_RUN_ENV mismatch ($CALLED_RUN_ENV != $EXPECTED_RUN_ENV) — ABORT"; exit 1; }
+source "$BRAINIFY_RUN_ENV"
+[ "$(realpath "$BRAINIFY_RUN_ENV")" = "$EXPECTED_RUN_ENV" ] || { echo "sourced BRAINIFY_RUN_ENV mismatch ($BRAINIFY_RUN_ENV != $EXPECTED_RUN_ENV) — ABORT"; exit 1; }
+[ "$TEAM_REPO_URL" = "$APPROVED_TEAM_REPO_URL" ] || { echo "TEAM_REPO_URL exact mismatch — ABORT"; exit 1; }
+if printf '%s' "$APPROVED_TEAM_REPO_URL" | grep -qE '^https?://[^/]*@'; then
+  echo "APPROVED_TEAM_REPO_URL must not contain embedded HTTP credentials — ABORT"; exit 1
+fi
+if [ -n "$PERSONAL_ORIGIN" ] && [ "$(norm_url "$APPROVED_TEAM_REPO_URL")" = "$(norm_url "$PERSONAL_ORIGIN")" ]; then
+  echo "TEAM_REPO_URL matches personal brain origin — ABORT"; exit 1
+fi
+ACTUAL_MANIFEST_SHA256="$(hash_one "$REVIEW_MANIFEST" | awk '{print $1}')"
+[ "$ACTUAL_MANIFEST_SHA256" = "$APPROVED_MANIFEST_SHA256" ] || { echo "MANIFEST_SHA256 mismatch ($ACTUAL_MANIFEST_SHA256 != $APPROVED_MANIFEST_SHA256) — ABORT"; exit 1; }
+REMOTE_REFS="$(git ls-remote "$APPROVED_TEAM_REPO_URL")" || { echo "git ls-remote failed — ABORT"; exit 1; }
+if [ -n "$REMOTE_REFS" ]; then
+  echo "TEAM_REPO_URL already has refs (not empty); use Path B (HISTORY-PURGE.md) or a new repo — ABORT"; exit 1
+fi
 
-- **< 20 files:** process sequentially in one pass
-- **20-50 files:** 2-3 parallel subagents
-- **50-150 files:** 8-12 parallel subagents, batches of 10-15
-- **150+ files:** scripted pattern removal for the rote cases only
-  (frontmatter fields, phone numbers — machine-emitted shapes, per
-  regex-discipline) + subagents for everything needing judgment
+cd "$STAGING"
+verify_manifest "$REVIEW_MANIFEST"
+DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
+[ ! -e "$STAGING/.git" ] || { echo "STAGING already has .git — ABORT"; exit 1; }
+git init -b "$DEFAULT_BRANCH"
+git add -A  # gbrain-allow-shared-tree-git: fresh single-writer export repo verified against manifest
+unread=$(git -c core.quotePath=false diff --cached --name-only | LC_ALL=C sort | LC_ALL=C comm -23 - "$EXPORT_LIST")
+[ -z "$unread" ] || { printf 'not on reviewed export list — ABORT:\n%s\n' "$unread"; exit 1; }
+git commit -m "Initial import — sanitized team brain"
+[ "$(git rev-list --count HEAD)" = "1" ] && [ "$(git rev-list --parents -n 1 HEAD | wc -w | tr -d ' ')" = "1" ] || { echo "HEAD must be a root commit with 0 parents — ABORT"; exit 1; }
+python3 - "$REVIEW_MANIFEST" <<'PY'
+import hashlib, subprocess, sys
+m = {}
+for l in open(sys.argv[1], encoding="utf-8"):
+    l = l.rstrip("\r\n")
+    if not l: continue
+    if len(l) < 67 or l[64:66] not in ("  ", " *") or any(c not in "0123456789abcdefABCDEF" for c in l[:64]):
+        sys.exit(f"malformed manifest line: {l!r} — ABORT")
+    m[l[66:]] = l[:64].lower()
+c = {}
+for rec in subprocess.check_output(["git", "-c", "core.quotePath=false", "ls-tree", "-r", "-z", "HEAD"]).split(b"\0"):
+    if not rec: continue
+    meta, pb = rec.split(b"\t", 1)
+    mode, typ, oid = meta.decode("ascii").split(" ")
+    p = pb.decode("utf-8")
+    if mode not in ("100644", "100755") or typ != "blob":
+        sys.exit(f"non-regular git object in HEAD ({mode} {typ} {p}) — ABORT")
+    c[p] = oid
+if sorted(c) != sorted(m):
+    sys.exit(f"committed HEAD tree does not match approved manifest (extra={sorted(set(c)-set(m))}, missing={sorted(set(m)-set(c))}) — ABORT")
+for p, h in m.items():
+    if hashlib.sha256(subprocess.check_output(["git", "cat-file", "blob", c[p]])).hexdigest() != h:
+        sys.exit(f"committed blob hash mismatch for {p} — ABORT")
+PY
+git remote add origin "$APPROVED_TEAM_REPO_URL"
+git config --local "branch.$DEFAULT_BRANCH.remote" origin
+git config --local "branch.$DEFAULT_BRANCH.merge" "refs/heads/$DEFAULT_BRANCH"
+R="$(git config --get "branch.$DEFAULT_BRANCH.remote" || printf 'origin')"
+[ "$R" = "origin" ] || { echo "branch remote ($R) != origin — ABORT"; exit 1; }
+PURLS="$(git remote get-url --push --all "$R")"
+[ "$(printf '%s\n' "$PURLS" | sed '/^$/d' | wc -l | tr -d ' ')" = "1" ] || { echo "expected 1 effective push URL — ABORT"; exit 1; }
+PURL="$(printf '%s\n' "$PURLS" | sed -n '1p')"
+[ "$PURL" = "$APPROVED_TEAM_REPO_URL" ] || { echo "effective push URL differs from approved URL — ABORT"; exit 1; }
+[ -z "$PERSONAL_ORIGIN" ] || [ "$(norm_url "$PURL")" != "$(norm_url "$PERSONAL_ORIGIN")" ] || { echo "effective push URL matches personal origin — ABORT"; exit 1; }
+PREFS="$(git ls-remote "$PURL")" || { echo "ls-remote failed — ABORT"; exit 1; }
+[ -z "$PREFS" ] || { echo "effective push destination not empty — ABORT"; exit 1; }
+gbrain git commit-push --push-only --path "$STAGING" --branch "$DEFAULT_BRANCH"
+```
 
-## Edge Cases
+#### Path B — Existing Shared Repo with Sensitive History (`remediate-existing`)
 
-- **Founders vs. employees:** founder/exec pages often carry the most
-  sensitive content (board dynamics, investor relationships, assessments of
-  their own team). These need the most careful review.
-- **Meeting notes:** meeting pages referencing employee performance need the
-  same treatment as people pages — they are in scope, not an afterthought.
-- **Cross-references:** after sanitizing people pages, check that no other
-  page (meetings, companies, dailies) still references the removed content;
-  `gbrain check-backlinks check` plus a grep for the removed section titles.
-- **Takes with attribution:** a take like "the user believes
-  charlie-example is underperforming" reveals both the opinion and who holds
-  it. Remove the entire take, not just the attribution.
-- **Aliases and nicknames:** grep for the person's short name and initials,
-  not just the slug — candid content rarely uses full names.
+Read and follow [HISTORY-PURGE.md](HISTORY-PURGE.md) in full before Step 1.
 
-## Dedup (sharp boundaries)
+#### Rebuild Serving Index & Stamp the TEAM Brain Shared (Never the Personal Brain)
 
-- **[data-loss-gate](../data-loss-gate/SKILL.md)** — supplies the
-  confirmation-card mechanics and the explicit-yes discipline; company-brainify
-  is a specialized caller of it at BOTH destructive steps: Phase 3 (bulk strip
-  + take/fact removal) and Phase 5 (history purge + force-push), each with a
-  pre-filled card. A standalone "delete/purge/clean up X" intent routes to
-  data-loss-gate; the personal→team sanitization WORKFLOW routes here.
-- **[publish](../publish/SKILL.md)** — outbound sharing of ONE page as
-  encrypted self-contained HTML. company-brainify is whole-brain inbound team
-  access. "Share this page" → publish; "share my brain with the team" → here.
-- **[maintain](../maintain/SKILL.md)** — structural health (orphans,
-  backlinks, stale pages). maintain checks whether the brain is HEALTHY;
-  company-brainify checks whether it is SAFE TO SHARE. "Check brain health"
-  routes to maintain.
-- **frontmatter-guard (host-side)** — validates frontmatter SHAPE.
-  company-brainify strips sensitive frontmatter FIELDS; run
-  frontmatter-guard after a large pass to confirm what remains still
-  parses.
+- **For `new-export`:** initialize a dedicated team profile, bind its source to
+  a fresh clone `$TEAM_CLONE_DIR` (`gbrain sources add team --path "$TEAM_CLONE_DIR"`
+  plus `sync.repo_path`), import/sync, and verify a known exported slug via
+  `gbrain get <exported-slug>`.
+- **For `remediate-existing`:** keep the team endpoint out of service until
+  `TEAM_BRAIN_HOME`'s registered source (`gbrain sources list --json`) points at
+  a **fresh clone** of the purged `$SHARED_REPO_URL`, its database/facts index
+  is **rebuilt from scratch** from that clean tree, and Phase 4 positive
+  control + negative leak queries pass against that exact serving profile:
+
+```bash
+set -euo pipefail
+: "${BRAINIFY_RUN_ENV:?set BRAINIFY_RUN_ENV from Run Setup}"
+source "$BRAINIFY_RUN_ENV"
+: "${TEAM_BRAIN_HOME:?export TEAM_BRAIN_HOME to the team brain GBrain home}"
+: "${EXPECTED_TEAM_SLUG:?set EXPECTED_TEAM_SLUG to a known exported page slug}"
+TEAM_REPO="$(realpath "$(GBRAIN_HOME="$TEAM_BRAIN_HOME" gbrain config get sync.repo_path)")"
+[ "$TEAM_REPO" != "$PERSONAL_REAL" ] || { echo "refusing to stamp personal brain shared — ABORT"; exit 1; }
+TEAM_SOURCE_ID="$(GBRAIN_HOME="$TEAM_BRAIN_HOME" gbrain sources list --json | python3 -c 'import json,os,sys; target=os.path.realpath(sys.argv[1]); data=json.load(sys.stdin); rows=data if isinstance(data,list) else data.get("sources",[]); hits=[str(r.get("id") or r.get("source_id") or "") for r in rows if isinstance(r,dict) and r.get("local_path") and os.path.realpath(r["local_path"])==target]; print(hits[0] if len(hits)==1 else "")' "$TEAM_REPO")"
+[ -n "$TEAM_SOURCE_ID" ] || { echo "team profile has no unique source bound to $TEAM_REPO — run gbrain sources add team --path $TEAM_REPO first"; exit 1; }
+GBRAIN_HOME="$TEAM_BRAIN_HOME" gbrain get "$EXPECTED_TEAM_SLUG" --source-id "$TEAM_SOURCE_ID" >/dev/null
+GBRAIN_HOME="$TEAM_BRAIN_HOME" gbrain config set brain.audience shared
+```
+
+*Note:* `brain.audience` is per-profile; teammates should also run `GBRAIN_HOME=<team-home> gbrain config set brain.audience shared`.
+
+---
+
+### Phase 6: Optional Recurring Read-Only Audit
+
+Schedule a weekly `MODE=report-only` run against `TEAM_BRAIN_HOME` via `cron-scheduler` or OS cron (reports only; never edits or pushes).
 
 ## Contract
 
-This skill guarantees:
-
-- Both destructive steps fire the data-loss-gate confirmation card and wait for
-  an explicit typed "yes"/"do it" BEFORE running: Phase 3 (bulk strip + take/
-  fact removal) and Phase 5 (history purge + force-push). This is a routing
-  convention the agent must follow — nothing in the runtime mechanically blocks
-  a skipped gate, which is why skipping it is the cardinal violation of this
-  skill.
-- Phase 3 defaults to sanitizing a STAGING COPY of the scanned scope, leaving
-  the personal brain's working tree untouched; in-place edits are reserved for
-  re-auditing an existing shared brain.
-- The Phase 5 history purge (Steps 3+) runs only on the SHARED repo cloned to a
-  work dir — never `sync.repo_path` — after (a) a mirror-clone backup exists and
-  is verified, and (b) a restore-completeness check passes before the
-  force-push. The personal brain's history is never rewritten.
-- The deletion log is written to the PERSONAL brain (`daily/`) or a local ops
-  log, never into the shared repo.
-- The scan covers the full scope (people, meetings, dailies, companies,
-  projects, analysis, takes, facts, back-links), never `people/` alone.
-- Nothing unscanned ships: the fresh-export path includes ONLY directories
-  covered by the sanitization scan; everything else is excluded by default,
-  and the Phase 4 verification greps run against the exported tree before
-  the first push.
-- Sensitive fact rows are deleted from the page's Facts fence, re-synced,
-  and the facts index reconciled (extract-facts sweep) with the removal
-  verified via `gbrain recall --grep`, never merely expired — `gbrain
-  forget` retains the row (struck through, served via `--include-expired`)
-  and can never certify clean.
-- The history-purge filter list and its restore manifest both derive from
-  the COMPLETE set of sanitized paths, never a subset.
-- Every strip decision is a per-file model judgment grounded in a full read;
-  grep output is triage and verification only.
-- A verification pass (Phase 4 greps + retrieval checks) runs before any
-  commit is pushed to the shared repo.
-- Confirmed purges are logged to `daily/notes/YYYY-MM-DD.md` under
-  `## Data Deletions` with the backup path as the recovery line.
-- A brainified brain is stamped `brain.audience=shared` at handoff and never
-  receives the ambient-writeback enablement nudge — that consent ask is
-  reserved for personal brains.
-- Routing matches the canonical triggers in the frontmatter.
-- Output written under the directories listed in `writes_to:` (edits in
-  place, plus the daily/ deletion log).
-- Privacy contract preserved: no real names, no fork-specific filesystem path
-  literals, no upstream-fork references.
-
-The full behavior contract is documented in the body sections above; this
-section exists for the conformance test.
-
-## Output Format
-
-Three artifacts:
-
-1. **The sanitization report** (every run, including report-only re-audits):
-
-```markdown
-## Brainify Report — YYYY-MM-DD
-
-- Scope: [N files scanned across people/, meetings/, daily/, ...]
-- Flagged: [M files with hits] (triage list attached)
-- Edited: [K files sanitized; T takes removed; F fact rows removed + re-synced + facts index reconciled]
-- Verification: [grep residuals: 0 confirmed-sensitive; retrieval checks: clean]
-- History: [not purged | fresh-export | purged after confirmed gate — backup at <path>]
-- Next re-audit: [date / cron slot]
-```
-
-2. **The confirmation card** (Phases 3 and 5) — the pre-filled fenced card,
-   presented before the bulk destructive edits (Phase 3) and before any history
-   rewrite (Phase 5); the turn stops until the user answers.
-3. **The deletion log entry** (post-purge only) — appended to the PERSONAL
-   brain's `daily/notes/YYYY-MM-DD.md` (never the shared repo) per
-   data-loss-gate Step 4.
-
-## When it fails
-
-Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) for any gbrain error `code`, exit code, `[AGENT]` block or notice block. Specific to this skill:
-
-- A bulk redaction or delete needs the data-loss-gate card; if the CLI exits 3 or asks for confirmation, stop and show the user the recoverability card first.
-- The retrieval-first scope scan is empty with a degraded notice: keyword-only search under-counts sensitive pages. Keep the structural pass and tell the user the scan was keyword-only.
-- `forget` / `put_page` returns `write_pending` (exit 10): poll `gbrain write-request <request_id>`; do not report a page sanitized until its receipt commits.
+- **Inputs:** explicit mode (`report-only`, `new-export`, `remediate-existing`), `COMPANY_SLUG` or dedicated `TEAM_BRAIN_HOME`, and `CLEAN_CONTROL_QUERY`.
+- **Guarantees:** stages only `$EXPORT_LIST` in `0700` dir, requires full per-file review + SHA-256 manifest lock before publishing, verifies clean via sweeps + isolated PGLite retrieval with positive control, refuses unleased force pushes or non-empty `new-export` remotes, never mutates personal brain.
 
 ## Anti-Patterns
 
-- ❌ Scanning only `people/` — meetings, dailies, and cross-references leak
-  the same content
-- ❌ Sanitizing working-tree files and calling it done — history still carries
-  every sensitive version
-- ❌ Exporting the whole repo into the team brain — the export ships ONLY
-  scanned directories; nothing unscanned ships
-- ❌ Using `gbrain forget` as sanitization — forget expires (struck-through
-  row retained, served via `--include-expired`); delete the fence row and
-  re-sync instead
-- ❌ Purging history for a subset of the sanitized paths — the filter list
-  derives from the complete scan scope, not just `people/` + `meetings/`
-- ❌ Running `git filter-repo` / force-push without the mirror-clone backup
-  and the typed confirmation — the card comes BEFORE the rewrite, always
-- ❌ Running `git filter-repo` / force-push in `sync.repo_path` — the purge
-  targets the SHARED repo cloned to a work dir; the personal brain's history is
-  never rewritten
-- ❌ Stripping the personal brain in place when standing up a NEW team brain —
-  sanitize a staging copy; the founder's private comp/performance notes stay
-- ❌ Bulk-editing files and removing takes/facts without the Phase 3
-  data-loss-gate card — destructive edits are gated too, not just the purge
-- ❌ Writing the deletion log into the shared repo — it names the sensitive
-  paths and the backup location; log it to the PERSONAL brain
-- ❌ Treating grep as the sensitivity judge — patterns triage, the model
-  reads and decides (regex-discipline)
-- ❌ Removing the attribution but keeping the take — the claim itself is the
-  leak; remove the whole row
-- ❌ Bulk-editing 150 files without a 3-5 file test first (test-before-bulk)
-- ❌ Tightening grep patterns to eliminate false positives — confirm the hits
-  manually instead; a "clean" scan from an over-fitted pattern is a false
-  certificate
-- ❌ One clean pass with no re-audit — ingestion and enrichment re-accumulate
-  sensitive content; schedule Phase 6
+- Using `gbrain forget` for sanitization (leaves Markdown intact).
+- Copying whole folders without an explicit reviewed `$EXPORT_LIST`.
+- Stamping `brain.audience shared` on the personal profile instead of `TEAM_BRAIN_HOME`.
+- Unleased force pushes or bypassing failed remote-ref leases or positive-control checks.
+- Marking `report-only` runs `CLEAN` without Phase 3 full-file review.
+
+## When it fails
+
+Follow the [agent operator protocol](../conventions/agent-operator-protocol.md). Skill-specific:
+- **`write_pending` (exit `10`):** poll `gbrain write-request <request_id>`; never retry sanitization via `gbrain forget` or replay duplicate commits.
+- **`git_push_unavailable` / remote moved:** stop and report; never override failed lease or non-empty checks.
+
+## Output Format
+
+```text
+COMPANY-BRAINIFY [<mode>]: <CLEAN | TRIAGE-ONLY | FINDINGS | ABORTED>
+- Files reviewed (SHA-256 locked): <N or "0 (report-only triage)">
+- Non-Markdown files flagged: <M>
+- Retrieval verification: <hybrid | keyword-only> (positive control: <N> rows; leak checks: <K>/4 clean)
+- Target repo / branch: <url or local-only>
+```

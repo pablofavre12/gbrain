@@ -5,8 +5,9 @@
  * doctor.ts) and buildChecks consumes them.
  */
 import { isManagedFilesystemPath } from '../../core/persistence/filesystem-guard.ts';
-import { join, resolve as resolvePath } from 'path';
-import { existsSync, readFileSync, readdirSync } from 'fs';
+import { join, normalize, resolve as resolvePath, sep } from 'path';
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'fs';
+import type { SkillsDirSource } from '../../core/repo-root.ts';
 import type { BrainEngine } from '../../core/engine.ts';
 import {
   SKILLS_MANIFEST_FILENAME,
@@ -16,6 +17,8 @@ import {
 import { loadOrDeriveManifest } from '../../core/skill-manifest.ts';
 import { computeSkillCurrency } from '../../core/skillpack/skill-currency.ts';
 import { findGbrainRoot } from '../../core/skillpack/bundle.ts';
+import { findAllResolverFiles } from '../../core/resolver-filenames.ts';
+import { skillsIndexedIn } from '../../core/skills/index-block.ts';
 import { checkPreconditions, type PreconditionContext } from '../../core/skillpack/preconditions.ts';
 import { parseSkillFrontmatter } from '../../core/skill-frontmatter.ts';
 import {
@@ -143,15 +146,48 @@ export function skillsManifestIntegrityCheck(skillsDir: string): Check {
  * gbrain repo itself (bundle == install, always current) or when the bundle
  * can't be located.
  */
-export function skillCurrencyCheck(skillsDir: string): Check {
+function canonicalPath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return normalize(p);
+  }
+}
+
+function isInsideGbrainRepoCheckout(
+  gbrainRoot: string,
+  opts?: { source?: SkillsDirSource | 'explicit' | 'none' | null; cwd?: string },
+): boolean {
+  if (opts?.source === 'install_path') return false;
+  if (normalize(gbrainRoot).split(sep).includes('node_modules')) return false;
+  const cwd = canonicalPath(opts?.cwd ?? process.cwd());
+  const root = canonicalPath(gbrainRoot);
+  if (root.split(sep).includes('node_modules')) return false;
+  return cwd === root || cwd.startsWith(root + sep);
+}
+
+export function skillCurrencyCheck(
+  skillsDir: string,
+  opts?: { source?: SkillsDirSource | 'explicit' | 'none' | null; cwd?: string },
+): Check {
   const name = 'skill_currency';
   const targetWorkspace = resolvePath(skillsDir, '..');
   const gbrainRoot = findGbrainRoot();
   if (!gbrainRoot) {
     return { name, status: 'ok', message: 'skill currency not applicable (no bundled skills pack found)' };
   }
-  if (resolvePath(targetWorkspace) === resolvePath(gbrainRoot)) {
-    return { name, status: 'ok', message: 'skill currency not applicable (running inside the gbrain repo)' };
+  if (
+    opts?.source === 'install_path' ||
+    canonicalPath(targetWorkspace) === canonicalPath(gbrainRoot)
+  ) {
+    if (isInsideGbrainRepoCheckout(gbrainRoot, opts)) {
+      return { name, status: 'ok', message: 'skill currency not applicable (running inside the gbrain repo)' };
+    }
+    return infoCheck(
+      name,
+      'skill currency not applicable (using bundled skills from the gbrain install; no local workspace skills/ folder)',
+      'not_applicable',
+    );
   }
   let report: ReturnType<typeof computeSkillCurrency>;
   try {
@@ -160,20 +196,25 @@ export function skillCurrencyCheck(skillsDir: string): Check {
     const msg = err instanceof Error ? err.message : String(err);
     return { name, status: 'ok', message: `skill currency check skipped (${msg})` };
   }
-  const { counts, skills } = report;
+  const { counts } = report;
+  const indexed = new Set(findAllResolverFiles(targetWorkspace).flatMap(p => skillsIndexedIn(readFileSync(p, 'utf-8'))));
+  const skills = report.skills.filter(k => k.status !== 'new' || !indexed.has(k.slug));
+  const onDemand = report.skills.length - skills.length;
+  const newCount = counts.new - onDemand;
   const sample = (status: 'new' | 'drifted'): string => {
     const s = skills.filter(k => k.status === status).map(k => k.slug);
     return s.slice(0, 8).join(', ') + (s.length > 8 ? `, … +${s.length - 8} more` : '');
   };
-  if (counts.new === 0) {
+  if (newCount === 0) {
     const drift = counts.drifted > 0 ? ` (${counts.drifted} drifted — local edits are fine)` : '';
-    return { name, status: 'ok', message: `${counts.current}/${counts.total} built-in skills current${drift}` };
+    const spring = onDemand > 0 ? `; ${onDemand} more load on demand through the spring-loaded skill index` : '';
+    return { name, status: 'ok', message: `${counts.current}/${counts.total} built-in skills current${spring}${drift}` };
   }
   return {
     name,
     status: 'warn',
     message:
-      `${counts.new} new built-in skill(s) available that this workspace hasn't installed: ${sample('new')}. ` +
+      `${newCount} new built-in skill(s) available that this workspace hasn't installed: ${sample('new')}. ` +
       (isManagedFilesystemPath(skillsDir)
         // #5606: on a managed canonical worktree skillpack sync is refused; name the route that works there.
         ? 'This is a managed canonical worktree, where `gbrain skillpack sync` is refused: publish each reviewed bundle through `gbrain call --source <source> import_skill_proposal` (docs/guides/shared-brain-skills.md#publish-reviewed-filesystem-edits).'

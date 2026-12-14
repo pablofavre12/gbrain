@@ -46,6 +46,8 @@ unset DATABASE_URL GBRAIN_DATABASE_URL
 SERIAL_SHARD="${SHARD:-}"
 # Routing belongs to this invocation, never to tests that start nested runners.
 unset SHARD
+SHARD_WEIGHTS_DIR="${GBRAIN_SHARD_WEIGHTS_DIR:-}"
+unset GBRAIN_SHARD_WEIGHTS_DIR
 shard_n=1
 shard_m=1
 LANE=serial
@@ -88,7 +90,7 @@ fi
 # (machine-global state or contention-critical timing). They run sequentially
 # AFTER the pool drains, without the wall-clock kill (a SIGKILL
 # mid-registration could strand a real scheduled job). Growth guard:
-# test/scripts/serial-files.test.ts fails when this list grows past 3
+# test/scripts/serial-files.test.ts fails when this list grows past 4
 # entries — every addition needs a justification comment like the entries
 # below.
 # ──────────────────────────────────────────────────────────────────────────
@@ -110,6 +112,12 @@ EXCLUSIVE_FILES=(
   # restores master-era timing until the probe learns to retry ref-lock
   # contention.
   "test/brain-repo-durability.serial.test.ts"
+  # Pins a REAL serve's answer inside the hook's 1 s IPC client timeout (Pin 3
+  # and Pin 3b need an `ok` round trip). The serve answers in ~10 ms on an
+  # idle machine; pooled beside three heavy files its main thread is starved
+  # (160-1,200 ms with the file pinned to one core beside three CPU hogs), and
+  # Pin 3b timed out at 1,008 ms in #7409's full gate.
+  "test/bootstrap-hook-under-serve.serial.test.ts"
 )
 
 is_exclusive() {
@@ -146,8 +154,8 @@ done
 # One scheduler owns membership AND heaviest-first dispatch. Bad weights are
 # advisory; a missing/broken scheduler is an execution error, never an empty run.
 if [ "${#pool_files[@]}" -gt 0 ]; then
-  selected=$(printf '%s\n' "${pool_files[@]}" | bun scripts/sharding.ts \
-    "$shard_n" "$shard_m" --weights scripts/serial-weights.json --fallback-on-error)
+  selected=$(printf '%s\n' "${pool_files[@]}" | GBRAIN_SHARD_WEIGHTS_DIR="$SHARD_WEIGHTS_DIR" bun scripts/sharding.ts \
+    "$shard_n" "$shard_m" --lane serial --fallback-on-error)
   pool_files=()
   if [ -n "$selected" ]; then
     while IFS= read -r f; do pool_files+=("$f"); done <<< "$selected"
@@ -465,7 +473,7 @@ for f in ${ordered_files[@]+"${ordered_files[@]}"}; do
 done | sort -rn | awk 'NR<=10' | sed 's/^/  /'
 
 # Bank the FULL per-file duration table before the tmpdir EXIT trap destroys
-# it — the mining input for scripts/serial-weights.json (workspace-local,
+# it — the timing input for cached serial-weights.json (workspace-local,
 # gitignored, overwritten per run).
 if mkdir -p .context 2>/dev/null; then
   {

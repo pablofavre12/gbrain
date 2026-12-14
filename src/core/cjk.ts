@@ -209,3 +209,84 @@ export function splitCJKQueryTerms(query: string): string[] {
   return Array.from(new Set(terms));
 }
 
+
+/**
+ * Korean postpositions (조사), longest first so `endsWith` takes the longest
+ * particle ("에서" before "에"/"서", "으로" before "로").
+ */
+const KO_PARTICLES: readonly string[] = [
+  '에서는', '에게서', '으로는', '으로서',
+  '에서', '에게', '한테', '까지', '부터', '보다', '처럼', '마다',
+  '조차', '라도', '이나', '으로', '로서',
+  '은', '는', '이', '가', '을', '를', '에', '의', '로', '와', '과', '도', '만',
+];
+
+/** One-syllable stems ("회의" → "회") match almost everything, so a stem keeps 2+ characters. */
+const KO_MIN_STEM_LENGTH = 2;
+
+/**
+ * The noun stem of a Korean term with a trailing particle ("혈당에서" →
+ * "혈당"), or the term unchanged. Korean attaches particles to the noun, so
+ * the substring match would otherwise miss a page that says "혈당 수치". The
+ * stem is a substring of the inflected form, so matching the stem alone
+ * covers both spellings. Stripping is lexical (고양이 → 고양), which only
+ * widens a fallback match.
+ */
+export function stripKoreanParticle(term: string): string {
+  for (const p of KO_PARTICLES) {
+    if (term.length - p.length >= KO_MIN_STEM_LENGTH && term.endsWith(p)) return term.slice(0, -p.length);
+    if (term.endsWith(p)) return term;
+  }
+  return term;
+}
+
+/**
+ * #10417: what a CJK keyword query requires, as OR-ed alternatives of AND-ed
+ * substrings, with the operators and precedence the non-CJK branch's
+ * websearch_to_tsquery honors (`a OR b c` is `a | (b & c)`). A double-quoted
+ * phrase is one exact substring (particles kept; an unclosed quote runs to the
+ * end of the query), `OR` in any case between two items starts the next
+ * alternative, a dangling `OR` is dropped, and every other whitespace-split
+ * word is one more required substring with its Korean particle stripped.
+ * Quote characters never reach a pattern. The count, the keyword pages and the
+ * chunk search all read this, so a count never disagrees with the rows.
+ */
+export function cjkMatchGroups(query: string): string[][] {
+  const seen = new Set<string>();
+  return cjkMatchAlternatives(query).map(alt => alt.terms).filter(terms => {
+    const key = JSON.stringify([...terms].sort());
+    return !seen.has(key) && !!seen.add(key);
+  });
+}
+
+/**
+ * cjkMatchGroups with the quoted phrases of each alternative (GST-4037): the any-term fallback relaxes only an
+ * alternative's unquoted words, so a chunk it returns always holds every quoted phrase of the alternative it matched.
+ * Alternatives with the same words but different quotes relax differently, so both are kept.
+ */
+export function cjkMatchAlternatives(query: string): Array<{ terms: string[]; phrases: string[] }> {
+  const items: Array<{ term: string; quoted: boolean } | 'OR'> = [];
+  for (const [, quoted, word] of query.matchAll(/"([^"]*)(?:"|$)|([^\s"]+)/g)) {
+    if (quoted !== undefined) { const phrase = quoted.trim(); if (phrase) items.push({ term: phrase, quoted: true }); }
+    else if (word!.toUpperCase() === 'OR') items.push('OR');
+    else items.push({ term: stripKoreanParticle(word!), quoted: false });
+  }
+  const alternatives: Array<Array<{ term: string; quoted: boolean }>> = [[]];
+  for (const item of items) {
+    if (item !== 'OR') alternatives[alternatives.length - 1]!.push(item);
+    else if (alternatives[alternatives.length - 1]!.length) alternatives.push([]);
+  }
+  const seen = new Set<string>();
+  return alternatives.filter(group => group.length).map(group => ({
+    terms: Array.from(new Set(group.map(item => item.term))),
+    phrases: Array.from(new Set(group.filter(item => item.quoted).map(item => item.term))),
+  })).filter(({ terms, phrases }) => {
+    const key = JSON.stringify([[...terms].sort(), [...phrases].sort()]);
+    return !seen.has(key) && !!seen.add(key);
+  });
+}
+
+/** Every substring cjkMatchGroups names (one alternative is the old strict AND), deduplicated in order: ranking and the any-term fallback read it. */
+export function cjkMatchTerms(query: string): string[] {
+  return Array.from(new Set(cjkMatchGroups(query).flat()));
+}

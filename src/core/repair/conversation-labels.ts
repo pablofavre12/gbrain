@@ -34,8 +34,15 @@
  * `--max-cost-usd`). A managed brain publishes one database-only
  * `managed_maintenance_conversation_label_retire` request per page; an
  * unmanaged brain writes under the page lock. Never automatic.
+ *
+ * Segmented pages (Wave B) are not classified: the candidate filter matches
+ * the label line against the page row's body columns, which a segmented page
+ * leaves empty. Their active per-segment extractor facts, on pages the fixed
+ * extractor has not stamped, are counted
+ * (`segmented_pages`, `segmented_facts`) and the pages named in a warning.
  */
 import type { BrainEngine, NewFact } from '../engine.ts';
+import { factFingerprintsLateralSql, isWithdrawnFactSql, notWithdrawnFactSql } from '../facts/withdrawal-join-sql.ts';
 import type { Page } from '../types.ts';
 import type { PreparedMutation } from '../persistence/coordinator.ts';
 import type { WriteRequest } from '../persistence/model.ts';
@@ -56,6 +63,7 @@ import { readConversationBodyForParsing } from '../conversation-parser/body.ts';
 import { conversationSkip } from '../facts/conversation-skip.ts';
 import { LABEL_RETIRED_MARKER } from '../facts/conversation-publication.ts';
 import { LEGACY_TERMINAL_AUDIT_SOURCE, NON_EXTRACTABLE_AUDIT_SOURCE, TERMINAL_AUDIT_SOURCE, stampExtractorVersion } from '../facts/audit-sources.ts';
+import { SEGMENTED_SAMPLE } from './timeline.ts';
 import { afterCursor, type RepairHandler, type RepairItem, type RepairItemOutcome, type RepairListing, type RepairPlan, type RepairScope } from './core.ts';
 
 export const CONVERSATION_LABELS_INTENT = 'managed_maintenance_conversation_label_retire';
@@ -112,14 +120,13 @@ export async function classifyLabelFacts(db: BrainEngine, sourceIds: string[], o
   const rows = await db.executeRaw<CandidateRow>(`
     SELECT f.id, f.source_id, f.source_markdown_slug AS slug, f.fact, f.context, f.entity_slug, f.visibility,
            f.superseded_by IS NOT NULL AS superseded,
-           EXISTS (SELECT 1 FROM fact_withdrawals w WHERE w.source_id=f.source_id AND w.visibility=f.visibility
-             AND w.fact_hash IN (gbrain_fact_fingerprint(f.fact), gbrain_fact_fingerprint_v1(f.fact))
-             AND (w.subject='*' OR w.subject=f.entity_slug)) AS withdrawn,
+           ${isWithdrawnFactSql({ subjectSql: "(w.subject='*' OR w.subject=f.entity_slug)", fpExpr: 'fp.fp', fpV1Expr: 'fp.fp_v1' })} AS withdrawn,
            EXISTS (SELECT 1 FROM facts g WHERE g.superseded_by=f.id) AS referenced,
            EXISTS (SELECT 1 FROM open_loops o WHERE o.fact_id=f.id) AS open_loop,
            EXISTS (SELECT 1 FROM facts o WHERE o.source_id=f.source_id AND o.source_markdown_slug=f.source_markdown_slug
              AND o.source IN ($3, $4) AND o.expired_at IS NULL AND o.context ~ 'extractor_version=[0-9]+$') AS outcome_stamped
       FROM facts f JOIN pages p ON p.source_id=f.source_id AND p.slug=f.source_markdown_slug AND p.deleted_at IS NULL
+      ${factFingerprintsLateralSql('f', 'fp')}
      WHERE f.source_id=ANY($1::text[]) AND f.source=$5 AND f.expired_at IS NULL
        AND ($2::text IS NULL OR f.source_markdown_slug=$2::text)
        AND (p.compiled_truth ~* $6 OR COALESCE(p.timeline,'') ~* $6)
@@ -247,6 +254,12 @@ export const conversationLabelsRepair: RepairHandler = {
         details: { handoff: handoffCommands(approved.items) } };
     }
     const facts = await classifyLabelFacts(engine, scope.source_ids);
+    const segmented = await engine.executeRaw<{ source_id: string; slug: string; n: number }>(`SELECT p.source_id, p.slug, count(*)::int AS n
+        FROM facts f JOIN pages p ON p.source_id=f.source_id AND p.slug=f.source_markdown_slug AND p.deleted_at IS NULL
+       WHERE f.source_id=ANY($1::text[]) AND f.source=$2 AND f.expired_at IS NULL AND p.body_storage='segmented'
+         AND NOT EXISTS (SELECT 1 FROM facts o WHERE o.source_id=f.source_id AND o.source_markdown_slug=f.source_markdown_slug
+           AND o.source IN ($3, $4) AND o.expired_at IS NULL AND o.context ~ 'extractor_version=[0-9]+$')
+       GROUP BY p.id, p.source_id, p.slug ORDER BY p.id`, [scope.source_ids, SEGMENT_SOURCE, TERMINAL_AUDIT_SOURCE, NON_EXTRACTABLE_AUDIT_SOURCE]);
     const selected = facts.filter(fact => fact.class === 'evidenced' || fact.class === 'ambiguous' && includeAmbiguous);
     const pages = new Map<string, LabelPage>();
     for (const fact of selected) {
@@ -276,8 +289,12 @@ export const conversationLabelsRepair: RepairHandler = {
       items: batchItems(approved, hash), preview_hash: hash, listing,
       residuals: { evidenced: count('evidenced'), ambiguous: count('ambiguous'), excluded: count('excluded'),
         non_extractable_pages: approved.filter(p => p.outcome === 'non_extractable').length, awaiting_reextraction_pages: awaiting.length,
-        awaiting_segments: awaiting.reduce((n, p) => n + p.segments, 0) },
-      warnings: ['This command makes no model calls.'],
+        awaiting_segments: awaiting.reduce((n, p) => n + p.segments, 0),
+        ...(segmented.length ? { segmented_pages: segmented.length, segmented_facts: segmented.reduce((n, p) => n + Number(p.n), 0) } : {}) },
+      warnings: ['This command makes no model calls.', ...(segmented.length ? [`segmented_pages: ${segmented.length} segmented page(s) `
+        + `(${segmented.slice(0, SEGMENTED_SAMPLE).map(p => `${p.source_id}:${p.slug}`).join(', ')}${segmented.length > SEGMENTED_SAMPLE ? ', …' : ''}) `
+        + 'carry conversation facts that are not checked for misattributed labels: the candidate filter reads the page body as one string, '
+        + 'so this repair does not handle segmented pages, and no command does yet.'] : [])],
       details: { pages: approved.map(({ source_id, slug, outcome, facts: rows, segments, non_extractable_reason }) =>
         ({ source_id, slug, outcome, facts: rows.length, segments, ...(non_extractable_reason ? { reason: non_extractable_reason } : {}) })),
       handoff: handoffCommands(approved) },
@@ -412,14 +429,14 @@ export async function prepareConversationLabelRetirement(engine: BrainEngine, ro
 export async function countLabelFacts(db: BrainEngine, sourceIds: string[], cap: number): Promise<{ count: number; capped: boolean }> {
   const rows = await db.executeRaw<{ id: number }>(`SELECT f.id FROM facts f
       JOIN pages p ON p.source_id=f.source_id AND p.slug=f.source_markdown_slug AND p.deleted_at IS NULL
+      ${factFingerprintsLateralSql('f', 'fp')}
      WHERE f.source_id=ANY($1::text[]) AND f.source LIKE 'cli:extract-conversation-facts%' AND f.source=$2 AND f.expired_at IS NULL
        AND f.context LIKE $3 AND (p.compiled_truth ~* $4 OR COALESCE(p.timeline,'') ~* $4)
        AND NOT EXISTS (SELECT 1 FROM facts o WHERE o.source_id=f.source_id AND o.source_markdown_slug=f.source_markdown_slug
          AND o.source IN ($6, $7) AND o.expired_at IS NULL AND o.context ~ 'extractor_version=[0-9]+$')
        AND f.superseded_by IS NULL AND NOT EXISTS (SELECT 1 FROM facts g WHERE g.superseded_by=f.id)
        AND NOT EXISTS (SELECT 1 FROM open_loops l WHERE l.fact_id=f.id)
-       AND NOT EXISTS (SELECT 1 FROM fact_withdrawals w WHERE w.source_id=f.source_id AND w.visibility=f.visibility
-         AND w.fact_hash IN (gbrain_fact_fingerprint(f.fact), gbrain_fact_fingerprint_v1(f.fact)) AND (w.subject='*' OR w.subject=f.entity_slug))
+       AND ${notWithdrawnFactSql({ subjectSql: "(w.subject='*' OR w.subject=f.entity_slug)", fpExpr: 'fp.fp', fpV1Expr: 'fp.fp_v1', keyMatch: 'distinct' })}
      LIMIT $5`, [sourceIds, SEGMENT_SOURCE, `%${EPOCH_SEGMENT_MARKER}%`, LABEL_LINE_SQL, cap + 1, TERMINAL_AUDIT_SOURCE, NON_EXTRACTABLE_AUDIT_SOURCE]);
   return { count: Math.min(rows.length, cap), capped: rows.length > cap };
 }

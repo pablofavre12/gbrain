@@ -5,15 +5,28 @@
 import { describe, expect, it } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   computeWeights,
+  medianWeights,
   mineWeights,
   parseLog,
   serializeWeights,
   sourceE2ECorpus,
 } from "../../scripts/mine-shard-weights.ts";
+
+/** A checkout tracking `files`, the set the miner bounds its output by (GBRAIN_MINE_ROOT). */
+function trackedCheckout(dir: string, files: string[]): NodeJS.ProcessEnv {
+  const root = join(dir, 'checkout');
+  mkdirSync(root, { recursive: true });
+  for (const file of files) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), '');
+  }
+  for (const args of [['init', '-q'], ['add', '-A']]) expect(spawnSync('git', args, { cwd: root, encoding: 'utf8' }).status).toBe(0);
+  return { ...process.env, GBRAIN_MINE_ROOT: root };
+}
 
 const SAMPLE = `test (1)\tUNKNOWN STEP\t2026-05-25T11:26:40.000000Z ##[group]test/alpha.test.ts:
 test (1)\tUNKNOWN STEP\t2026-05-25T11:26:41.000000Z (pass) some test [1.00ms]
@@ -269,13 +282,14 @@ it('a failed CLI refresh leaves the existing output untouched', () => {
   try {
     const out = join(dir, 'weights');
     const input = join(dir, 'truncated.log');
+    const env = trackedCheckout(dir, ['keep', ...['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta'].map(name => `test/${name}.test.ts`)]);
     writeFileSync(out, '{"keep":123}\n');
     writeFileSync(input, SAMPLE);
-    const failed = spawnSync(process.execPath, [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), '--from-file', input, '--out', out], { encoding: 'utf8' });
+    const failed = spawnSync(process.execPath, [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), '--from-file', input, '--out', out], { env, encoding: 'utf8' });
     expect(failed.status).not.toBe(0);
     expect(readFileSync(out, 'utf8')).toBe('{"keep":123}\n');
     writeFileSync(input, SAMPLE + 'test (1)\tstep\t2026-05-25T11:26:56.000Z 0 fail\ntest (1)\tstep\t2026-05-25T11:26:57.000Z Ran 4 tests across 4 files. [17s]\ntest (2)\tstep\t2026-05-25T11:26:56.000Z 0 fail\ntest (2)\tstep\t2026-05-25T11:26:58.000Z Ran 2 tests across 2 files. [16s]\n');
-    const passed = spawnSync(process.execPath, [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), '--from-file', input, '--out', out], { encoding: 'utf8' });
+    const passed = spawnSync(process.execPath, [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), '--from-file', input, '--out', out], { env, encoding: 'utf8' });
     expect(passed.status, passed.stderr).toBe(0);
     const weights = JSON.parse(readFileSync(out, 'utf8'));
     expect(weights['test/delta.test.ts']).toBe(7000);
@@ -292,15 +306,16 @@ it('partial serial artifacts preserve unobserved files; malformed durations cann
     const input = join(dir, 'serial.log');
     const line = (text: string) => `serial-tests (1)\tstep\t2026-05-25T11:26:50.000Z ${text}\n`;
     const raw = line('[serial-tests] PASS 7s test/a.serial.test.ts (1pass)') + line('[serial-tests] all 1 file(s) passed in 7s (pool=4)');
+    const env = trackedCheckout(dir, ['test/a.serial.test.ts', 'test/unobserved.serial.test.ts']);
     writeFileSync(out, '{"test/unobserved.serial.test.ts":42}\n');
     writeFileSync(input, raw);
     const args = [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), '--lane', 'serial', '--from-file', input, '--out', out];
-    expect(spawnSync(process.execPath, args, { encoding: 'utf8' }).status).toBe(0);
+    expect(spawnSync(process.execPath, args, { env, encoding: 'utf8' }).status).toBe(0);
     expect(JSON.parse(readFileSync(out, 'utf8'))).toEqual({ 'test/a.serial.test.ts': 7, 'test/unobserved.serial.test.ts': 42 });
     expect(JSON.parse(readFileSync(meta, 'utf8'))).toMatchObject({ measuredFiles: 1, totalFiles: 2, mergeExisting: true });
     const saved = [readFileSync(out, 'utf8'), readFileSync(meta, 'utf8')];
     writeFileSync(input, raw.replace('PASS 7s', 'PASS 1..2s'));
-    expect(spawnSync(process.execPath, args, { encoding: 'utf8' }).status).not.toBe(0);
+    expect(spawnSync(process.execPath, args, { env, encoding: 'utf8' }).status).not.toBe(0);
     expect([readFileSync(out, 'utf8'), readFileSync(meta, 'utf8')]).toEqual(saved);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -330,7 +345,7 @@ it('GitHub refresh verifies every eligible job before replacing the complete lan
     writeFileSync(out, '{"test/old.test.ts":42}\n');
     writeFileSync(meta, '{"existing":true}\n');
     const args = [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), '--run', '123', '--out', out];
-    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FIXTURE_GH_INFO: info, FIXTURE_GH_ARTIFACTS: artifacts };
+    const env = { ...trackedCheckout(dir, ['test/one.test.ts', 'test/two.test.ts']), PATH: `${bin}:${process.env.PATH}`, FIXTURE_GH_INFO: info, FIXTURE_GH_ARTIFACTS: artifacts };
     for (const partial of [null, line('test (2)', '##[gbrain-capture-start]') + line('test (2)', 'snapshot setup started') + line('test (2)', '##[gbrain-capture-complete] exit=0')]) {
       artifact(2, partial);
       expect(spawnSync(process.execPath, args, { env, encoding: 'utf8' }).status).not.toBe(0);
@@ -372,7 +387,7 @@ it('GitHub serial refresh reads each job log by id instead of the whole-run log'
     const line = (text: string) => `${job}\tUNKNOWN STEP\t2026-10-10T06:00:01.000Z ${text}\n`;
     writeFileSync(log, line('[serial-tests] PASS 4s test/a.serial.test.ts (1pass)') + line('[serial-tests] all 1 file(s) passed in 4s (pool=4)'));
     const args = [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), '--lane', 'serial', '--run', '123', '--out', out];
-    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FIXTURE_GH_INFO: info, FIXTURE_GH_LOG: log };
+    const env = { ...trackedCheckout(dir, ['test/a.serial.test.ts']), PATH: `${bin}:${process.env.PATH}`, FIXTURE_GH_INFO: info, FIXTURE_GH_LOG: log };
     writeFileSync(info, JSON.stringify({ conclusion: 'success', headSha: 'fixture-commit', jobs: [{ name: job, conclusion: 'success' }] }));
     expect(spawnSync(process.execPath, args, { env, encoding: 'utf8' }).stderr).toContain('serial: missing job identity');
     writeFileSync(info, JSON.stringify({ conclusion: 'success', headSha: 'fixture-commit', jobs: [{ name: job, conclusion: 'success', databaseId: 77 }] }));
@@ -394,6 +409,8 @@ it('full-profile CLI pins source, attempt and job provenance and preserves both 
     mkdirSync(bin);
     writeFileSync(join(bin, 'gh'), `#!/bin/sh
 case "$*" in
+  "api repos/{owner}/{repo}/actions/workflows/e2e.yml/runs?branch=master&status=completed&per_page=100&page=1"*) printf '124\\tschedule\\n123\\tschedule\\n' ;;
+  "run view 124 --json attempt,conclusion,headSha,jobs") cat "$FIXTURE_GH_RED" ;;
   "run view 123 --json attempt,conclusion,headSha,jobs") cat "$FIXTURE_GH_INFO" ;;
   "run view 123 --attempt 2 --job 456 --log") cat "$FIXTURE_GH_LOG" ;;
   *) exit 2 ;;
@@ -407,7 +424,8 @@ esac
     const line = (text: string) => `coverage-full-e2e\tstep\t2026-09-24T06:00:00.000Z ${text}\n`;
     const files = corpus.map(path => line(`=== ${path.split('/').at(-1)} ===`) + line(' 0 fail') + line('Ran 1 test across 1 file. [1.00ms]'));
     const complete = files.join('') + line(`Files: ${files.length} total, ${files.length} passed, 0 failed`);
-    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FIXTURE_GH_INFO: infoPath, FIXTURE_GH_LOG: logPath };
+    const redPath = join(dir, 'red.json');
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FIXTURE_GH_INFO: infoPath, FIXTURE_GH_LOG: logPath, FIXTURE_GH_RED: redPath };
     const base = [join(repo, 'scripts/mine-shard-weights.ts'), '--lane', 'e2e', '--e2e-profile', 'full', '--out', out];
     const run = (args = ['--run', '123']) => spawnSync(process.execPath, [...base, ...args], { env, encoding: 'utf8' });
     writeFileSync(out, '{"keep":123}\n');
@@ -430,7 +448,9 @@ esac
     expect(run(['--from-file', logPath]).status).not.toBe(0);
     writeFileSync(infoPath, JSON.stringify(info));
     writeFileSync(logPath, complete);
-    const result = run();
+    // The newest nightly's coverage jobs passed but another job failed; a full corpus needs a green run, so --latest takes the older one.
+    writeFileSync(redPath, JSON.stringify({ ...info, attempt: 1, conclusion: 'failure', jobs: [...info.jobs, { name: 'unit', databaseId: 9, conclusion: 'failure' }] }));
+    const result = run(['--latest', '1']);
     expect(result.status, result.stderr).toBe(0);
     expect(Object.keys(JSON.parse(readFileSync(out, 'utf8'))).sort()).toEqual([...corpus].sort());
     expect(JSON.parse(readFileSync(meta, 'utf8'))).toMatchObject({
@@ -440,3 +460,252 @@ esac
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 30000);
+
+it('GitHub refresh mines every shard of a packed unit job (test.yml runs two per runner)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbrain-mine-packed-'));
+  try {
+    const bin = join(dir, 'bin');
+    const artifacts = join(dir, 'artifacts');
+    mkdirSync(bin);
+    mkdirSync(artifacts);
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\ncase "$*" in\n  "run view 123 --json conclusion,headSha,jobs") cat "$FIXTURE_GH_INFO" ;;\n  "run download 123 --name timings-unit-"*) [ -f "$FIXTURE_GH_ARTIFACTS/$5.log" ] && cp "$FIXTURE_GH_ARTIFACTS/$5.log" "$7/unit.log" ;;\n  *) exit 2 ;;\nesac\n');
+    chmodSync(join(bin, 'gh'), 0o755);
+    const info = join(dir, 'run.json');
+    const out = join(dir, 'weights.json');
+    const line = (job: string, text: string) => `${job}\tcapture\t2026-05-25T11:26:50.000Z ${text}\n`;
+    const complete = (job: string, file: string) => line(job, '##[gbrain-capture-start]') + line(job, `::group::${file}:`) + line(job, '0 fail')
+      + line(job, 'Ran 1 test across 1 file. [1ms]') + line(job, '##[gbrain-capture-complete] exit=0');
+    writeFileSync(join(artifacts, 'timings-unit-1.log'), complete('test (1)', 'test/one.test.ts'));
+    writeFileSync(join(artifacts, 'timings-unit-3.log'), complete('test (3)', 'test/three.test.ts'));
+    writeFileSync(join(artifacts, 'timings-unit-4.log'), complete('test (4)', 'test/four.test.ts'));
+    writeFileSync(info, JSON.stringify({ conclusion: 'success', headSha: 'fixture-commit', jobs: [{ name: 'test (1, 2)', conclusion: 'success' }, { name: 'test (3, 4)', conclusion: 'success' }] }));
+    writeFileSync(out, '{"test/old.test.ts":42}\n');
+    const args = [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), '--run', '123', '--out', out];
+    const env = { ...trackedCheckout(dir, ['test/one.test.ts', 'test/two.test.ts', 'test/three.test.ts', 'test/four.test.ts']), PATH: `${bin}:${process.env.PATH}`, FIXTURE_GH_INFO: info, FIXTURE_GH_ARTIFACTS: artifacts };
+    expect(spawnSync(process.execPath, args, { env, encoding: 'utf8' }).status).not.toBe(0);
+    expect(readFileSync(out, 'utf8')).toBe('{"test/old.test.ts":42}\n');
+    writeFileSync(join(artifacts, 'timings-unit-2.log'), complete('test (2)', 'test/two.test.ts'));
+    const result = spawnSync(process.execPath, args, { env, encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(Object.keys(JSON.parse(readFileSync(out, 'utf8')))).toEqual(['test/four.test.ts', 'test/one.test.ts', 'test/three.test.ts', 'test/two.test.ts']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('a refresh from several GitHub runs takes each file\'s median, so one fast or slow run or runner cannot set the weights', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbrain-mine-runs-'));
+  try {
+    const bin = join(dir, 'bin');
+    const fixtures = join(dir, 'fixtures');
+    mkdirSync(bin);
+    mkdirSync(fixtures);
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\ncase "$*" in\n  "run view "*" --json conclusion,headSha,jobs") cat "$FIXTURE_GH/$3.json" ;;\n  "run download "*" --name timings-unit-"*) [ -f "$FIXTURE_GH/$3-$5.log" ] && cp "$FIXTURE_GH/$3-$5.log" "$7/unit.log" ;;\n  *) exit 2 ;;\nesac\n', { mode: 0o755 });
+    const at = (ms: number) => new Date(Date.UTC(2026, 9, 30, 12) + ms).toISOString();
+    const line = (job: string, ms: number, text: string) => `${job}\tcapture\t${at(ms)} ${text}\n`;
+    const shard = (job: string, files: [string, number][]) => {
+      let t = 0;
+      let body = line(job, t, '##[gbrain-capture-start]');
+      for (const [file, ms] of files) { body += line(job, t, `::group::${file}:`); t += ms; }
+      return body + line(job, t, ' 0 fail') + line(job, t, `Ran ${files.length} tests across ${files.length} files. [1ms]`) + line(job, t, '##[gbrain-capture-complete] exit=0');
+    };
+    const run = (id: string, commit: string, files: [string, number][], conclusion = 'success') => {
+      writeFileSync(join(fixtures, `${id}.json`), JSON.stringify({ conclusion, headSha: commit, jobs: [{ name: 'test (1, 2)', conclusion }] }));
+      writeFileSync(join(fixtures, `${id}-timings-unit-1.log`), shard('test (1)', files.slice(0, 1)));
+      writeFileSync(join(fixtures, `${id}-timings-unit-2.log`), shard('test (2)', files.slice(1)));
+    };
+    run('101', 'commit-a', [['test/one.test.ts', 1000], ['test/two.test.ts', 9000], ['test/new.test.ts', 500]]);
+    run('102', 'commit-b', [['test/one.test.ts', 2000], ['test/two.test.ts', 6000]]);
+    // test/gone.test.ts was deleted after run 103 (git no longer tracks it), so it must not stay in the weights.
+    run('103', 'commit-c', [['test/one.test.ts', 4000], ['test/two.test.ts', 3000], ['test/gone.test.ts', 700]]);
+    run('104', 'commit-d', [['test/one.test.ts', 1], ['test/two.test.ts', 1]], 'failure');
+    const out = join(dir, 'weights.json');
+    const meta = join(dir, 'weights.metadata.json');
+    const env = { ...trackedCheckout(dir, ['test/one.test.ts', 'test/two.test.ts', 'test/new.test.ts']), PATH: `${bin}:${process.env.PATH}`, FIXTURE_GH: fixtures };
+    const mine = (...args: string[]) => spawnSync(process.execPath, [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), ...args, '--out', out], { env, encoding: 'utf8' });
+    writeFileSync(out, '{"test/old.test.ts":42}\n');
+    writeFileSync(meta, '{"prior":true}\n');
+    expect(mine('--run', '101', '--run', '104', '--run', '103').status).not.toBe(0);
+    expect(mine('--lane', 'e2e', '--e2e-profile', 'full', '--run', '101', '--run', '102').status).not.toBe(0);
+    expect(readFileSync(out, 'utf8')).toBe('{"test/old.test.ts":42}\n');
+    expect(readFileSync(meta, 'utf8')).toBe('{"prior":true}\n');
+    const result = mine('--run', '101', '--run', '102', '--run', '103');
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(out, 'utf8'))).toEqual({ 'test/new.test.ts': 500, 'test/one.test.ts': 2000, 'test/two.test.ts': 6000 });
+    expect(JSON.parse(readFileSync(meta, 'utf8'))).toMatchObject({
+      lane: 'unit', run: '101', commit: 'commit-a', runs: ['101', '102', '103'], commits: ['commit-a', 'commit-b', 'commit-c'],
+      measuredFiles: 3, totalFiles: 3, mergeExisting: false,
+    });
+    // Oldest first gives the same map: the tracked files decide what stays, not which run came first.
+    const oldestFirst = mine('--run', '103', '--run', '102', '--run', '101');
+    expect(oldestFirst.status, oldestFirst.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(out, 'utf8'))).toEqual({ 'test/new.test.ts': 500, 'test/one.test.ts': 2000, 'test/two.test.ts': 6000 });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('--latest N mines the newest N master runs whose lane jobs all passed, paging past runs that skipped it, and --coverage-only adds only the files the map lacks', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbrain-mine-latest-'));
+  try {
+    const bin = join(dir, 'bin');
+    const fixtures = join(dir, 'fixtures');
+    mkdirSync(bin);
+    mkdirSync(fixtures);
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\ncase "$*" in\n  "api repos/{owner}/{repo}/actions/workflows/test.yml/runs?branch=master&status=completed&per_page=100&page="*) p="${2##*page=}"; [ -f "$FIXTURE_GH/page-$p.tsv" ] && cat "$FIXTURE_GH/page-$p.tsv" ;;\n  "run view "*" --json conclusion,headSha,jobs") cat "$FIXTURE_GH/$3.json" ;;\n  "run download "*" --name timings-unit-"*) [ -f "$FIXTURE_GH/$3-$5.log" ] && cp "$FIXTURE_GH/$3-$5.log" "$7/unit.log" ;;\n  *) exit 2 ;;\nesac\n', { mode: 0o755 });
+    const at = (ms: number) => new Date(Date.UTC(2026, 9, 30, 12) + ms).toISOString();
+    const line = (job: string, ms: number, text: string) => `${job}\tcapture\t${at(ms)} ${text}\n`;
+    const shard = (job: string, files: [string, number][]) => {
+      let t = 0;
+      let body = line(job, t, '##[gbrain-capture-start]');
+      for (const [file, ms] of files) { body += line(job, t, `::group::${file}:`); t += ms; }
+      return body + line(job, t, ' 0 fail') + line(job, t, `Ran ${files.length} tests across ${files.length} files. [1ms]`) + line(job, t, '##[gbrain-capture-complete] exit=0');
+    };
+    const run = (id: string, files: [string, number][], conclusion = 'success') => {
+      writeFileSync(join(fixtures, `${id}.json`), JSON.stringify({ conclusion, headSha: `commit-${id}`, jobs: [{ name: 'test (1, 2)', conclusion: 'success' }] }));
+      writeFileSync(join(fixtures, `${id}-timings-unit-1.log`), shard('test (1)', files.slice(0, 1)));
+      writeFileSync(join(fixtures, `${id}-timings-unit-2.log`), shard('test (2)', files.slice(1)));
+    };
+    // The first page is 98 pushes that reused an earlier full run of their tree (no unit jobs), 104, a manual dispatch,
+    // not a master push or the nightly, and 103. A run that finished meanwhile shifted the list, so the next page repeats
+    // 103, which counts once. There 106 ran one unit job and cancelled the other, and the nightly 102 went red after its
+    // unit jobs passed (a weight-coverage failure), so its timings count.
+    const reused = Array.from({ length: 98 }, (_, i) => String(900 + i));
+    for (const id of reused) writeFileSync(join(fixtures, `${id}.json`), JSON.stringify({ conclusion: 'success', headSha: `commit-${id}`, jobs: [{ name: 'verify', conclusion: 'success' }, { name: 'test (1, 2)', conclusion: 'skipped' }] }));
+    writeFileSync(join(fixtures, 'page-1.tsv'), [...reused.map(id => `${id}\tpush`), '104\tworkflow_dispatch', '103\tpush'].join('\n') + '\n');
+    writeFileSync(join(fixtures, 'page-2.tsv'), ['103\tpush', '106\tpush', '102\tschedule', '101\tpush'].join('\n') + '\n');
+    writeFileSync(join(fixtures, '106.json'), JSON.stringify({ conclusion: 'cancelled', headSha: 'commit-106', jobs: [{ name: 'test (1, 2)', conclusion: 'success' }, { name: 'test (3, 4)', conclusion: 'cancelled' }, { name: 'test (5, 6)', conclusion: 'skipped' }] }));
+    run('104', [['test/one.test.ts', 99_000], ['test/two.test.ts', 99_000]]);
+    run('103', [['test/one.test.ts', 4000], ['test/two.test.ts', 3000], ['test/new.test.ts', 700]]);
+    run('102', [['test/one.test.ts', 2000], ['test/two.test.ts', 6000]], 'failure');
+    run('101', [['test/one.test.ts', 1000], ['test/two.test.ts', 9000], ['test/new.test.ts', 500]]);
+    const out = join(dir, 'weights.json');
+    const meta = join(dir, 'weights.metadata.json');
+    const env = { ...trackedCheckout(dir, ['test/one.test.ts', 'test/two.test.ts', 'test/new.test.ts']), PATH: `${bin}:${process.env.PATH}`, FIXTURE_GH: fixtures };
+    const mine = (...args: string[]) => spawnSync(process.execPath, [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), ...args, '--out', out], { env, encoding: 'utf8' });
+    writeFileSync(out, '{"test/one.test.ts":42,"test/two.test.ts":43}\n');
+    writeFileSync(meta, '{"lane":"unit","run":"90","measuredFiles":2,"totalFiles":2}\n');
+    const short = mine('--latest', '4');
+    expect(short.stderr).toContain('only 3 of the newest 103 completed test.yml master runs ran the unit lane to success');
+    expect(readFileSync(out, 'utf8')).toBe('{"test/one.test.ts":42,"test/two.test.ts":43}\n');
+    expect(mine('--latest', '3', '--run', '101').status).not.toBe(0);
+    expect(mine('--lane', 'e2e', '--e2e-profile', 'full', '--latest', '2').status).not.toBe(0);
+
+    const coverage = mine('--latest', '3', '--coverage-only');
+    expect(coverage.status, coverage.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(out, 'utf8'))).toEqual({ 'test/new.test.ts': 600, 'test/one.test.ts': 42, 'test/two.test.ts': 43 });
+    expect(JSON.parse(readFileSync(meta, 'utf8'))).toEqual({
+      lane: 'unit', run: '90', measuredFiles: 2, totalFiles: 3, mergeExisting: true,
+      coverageOnly: [{ addedFiles: 1, run: '103', commit: 'commit-103', runs: ['103', '102', '101'], commits: ['commit-103', 'commit-102', 'commit-101'] }],
+    });
+    const recorded = readFileSync(meta, 'utf8');
+    const again = mine('--latest', '3', '--coverage-only');
+    expect(again.status, again.stderr).toBe(0);
+    expect(readFileSync(meta, 'utf8')).toBe(recorded);
+
+    const full = mine('--latest', '3');
+    expect(full.status, full.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(out, 'utf8'))).toEqual({ 'test/new.test.ts': 600, 'test/one.test.ts': 2000, 'test/two.test.ts': 6000 });
+    expect(JSON.parse(readFileSync(meta, 'utf8'))).toMatchObject({ run: '103', runs: ['103', '102', '101'], measuredFiles: 3, totalFiles: 3, mergeExisting: false });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('--coverage-only on a full-profile E2E map marks the output merged and keeps the full run\'s hashes as its baseline only', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbrain-mine-e2e-baseline-'));
+  try {
+    const out = join(dir, 'e2e-weights.json');
+    const meta = join(dir, 'e2e-weights.metadata.json');
+    const input = join(dir, 'selected.log');
+    const line = (text: string) => 'Selected E2E (diff-relevant) 1\tstep\t2026-10-30T12:00:00.000Z ' + text + '\n';
+    writeFileSync(input, line('=== alpha.test.ts ===') + line(' 0 fail') + line('Ran 1 test across 1 file. [900.00ms]')
+      + line('=== beta.test.ts ===') + line(' 0 fail') + line('Ran 1 test across 1 file. [800.00ms]') + line('Files: 2 total, 2 passed, 0 failed'));
+    writeFileSync(out, '{"test/e2e/alpha.test.ts":1000}\n');
+    const full = { e2eProfile: 'full', attempt: 1, jobs: [{ name: 'coverage-full-e2e (1)', databaseId: 7 }], logSha256: 'a'.repeat(64), corpusSha256: 'b'.repeat(64) };
+    writeFileSync(meta, JSON.stringify({ lane: 'e2e', unit: 'milliseconds', run: '45', commit: 'commit-45', source: 'github', measuredFiles: 1, totalFiles: 1, mergeExisting: false, ...full }));
+    const env = trackedCheckout(dir, ['test/e2e/alpha.test.ts', 'test/e2e/beta.test.ts']);
+    const mine = (log: string) => spawnSync(process.execPath, [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), '--lane', 'e2e', '--from-file', log, '--coverage-only', '--out', out], { env, encoding: 'utf8' });
+    const result = mine(input);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(out, 'utf8'))).toEqual({ 'test/e2e/alpha.test.ts': 1000, 'test/e2e/beta.test.ts': 800 });
+    expect(JSON.parse(readFileSync(meta, 'utf8'))).toEqual({
+      lane: 'e2e', unit: 'milliseconds', run: '45', commit: 'commit-45', source: 'github', measuredFiles: 1, totalFiles: 2, mergeExisting: true,
+      baseline: full, coverageOnly: [{ addedFiles: 1, run: null, commit: null }],
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('selected E2E from several runs keeps the median of a file only an older run selected', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbrain-mine-e2e-runs-'));
+  try {
+    const bin = join(dir, 'bin');
+    const fixtures = join(dir, 'fixtures');
+    mkdirSync(bin);
+    mkdirSync(fixtures);
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\ncase "$*" in\n  "run view "*" --json conclusion,headSha,jobs") cat "$FIXTURE_GH/$3.json" ;;\n  "run view "*" --log") cat "$FIXTURE_GH/$3.log" ;;\n  *) exit 2 ;;\nesac\n', { mode: 0o755 });
+    const job = 'Selected E2E (diff-relevant) 1';
+    const line = (text: string) => job + '\tstep\t2026-10-30T12:00:00.000Z ' + text + '\n';
+    const run = (id: string, files: [string, number][]) => {
+      writeFileSync(join(fixtures, id + '.json'), JSON.stringify({ conclusion: 'success', headSha: 'commit-' + id, jobs: [{ name: job, conclusion: 'success' }] }));
+      writeFileSync(join(fixtures, id + '.log'), files.map(([name, ms]) => line('=== ' + name + ' ===') + line(' 0 fail') + line('Ran 1 test across 1 file. [' + ms + '.00ms]')).join('')
+        + line('Files: ' + files.length + ' total, ' + files.length + ' passed, 0 failed'));
+    };
+    run('201', [['alpha.test.ts', 1000]]);
+    run('202', [['alpha.test.ts', 3000], ['beta.test.ts', 800]]);
+    const out = join(dir, 'e2e-weights.json');
+    writeFileSync(out, '{"test/e2e/beta.test.ts":42}\n');
+    const result = spawnSync(process.execPath, [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), '--lane', 'e2e', '--run', '201', '--run', '202', '--out', out],
+      { env: { ...trackedCheckout(dir, ['test/e2e/alpha.test.ts', 'test/e2e/beta.test.ts']), PATH: bin + ':' + process.env.PATH, FIXTURE_GH: fixtures }, encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(out, 'utf8'))).toEqual({ 'test/e2e/alpha.test.ts': 2000, 'test/e2e/beta.test.ts': 800 });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('a merging source drops the existing entry of a test file git no longer tracks (#8103)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbrain-mine-merge-prune-'));
+  try {
+    const out = join(dir, 'weights.json');
+    const input = join(dir, 'serial.log');
+    const line = (text: string) => `serial-tests (1)\tstep\t2026-05-25T11:26:50.000Z ${text}\n`;
+    writeFileSync(input, line('[serial-tests] PASS 7s test/a.serial.test.ts (1pass)') + line('[serial-tests] all 1 file(s) passed in 7s (pool=4)'));
+    writeFileSync(out, '{"test/a.serial.test.ts":3,"test/deleted.serial.test.ts":9,"test/unobserved.serial.test.ts":42}\n');
+    const env = trackedCheckout(dir, ['test/a.serial.test.ts', 'test/unobserved.serial.test.ts']);
+    const result = spawnSync(process.execPath, [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), '--lane', 'serial', '--from-file', input, '--out', out], { env, encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(out, 'utf8'))).toEqual({ 'test/a.serial.test.ts': 7, 'test/unobserved.serial.test.ts': 42 });
+    expect(JSON.parse(readFileSync(join(dir, 'weights.metadata.json'), 'utf8'))).toMatchObject({ measuredFiles: 1, totalFiles: 2, mergeExisting: true });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+describe('medianWeights', () => {
+  it('takes each file\'s median over the runs that measured it, averaging the middle two of an even count', () => {
+    const runs = [new Map([['a', 1], ['b', 10]]), new Map([['a', 9], ['b', 30], ['c', 7]]), new Map([['a', 3]]), new Map([['a', 5], ['b', 20]])];
+    expect(Object.fromEntries(medianWeights(runs))).toEqual({ a: 4, b: 20, c: 7 });
+    expect(medianWeights([]).size).toBe(0);
+  });
+});
+
+describe('default shard weight output path', () => {
+  it('writes mined weights under .context/shard-weights/ (gitignored) instead of scripts/', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gbrain-mine-default-out-'));
+    try {
+      const env = trackedCheckout(dir, ['test/alpha.test.ts']);
+      const root = env.GBRAIN_MINE_ROOT!;
+      const logPath = join(dir, 'unit.log');
+      writeFileSync(
+        logPath,
+        'test (1)\tcapture\t2026-05-25T11:26:50.000Z ##[gbrain-capture-start]\n'
+          + 'test (1)\tcapture\t2026-05-25T11:26:50.000Z ::group::test/alpha.test.ts:\n'
+          + 'test (1)\tcapture\t2026-05-25T11:26:51.500Z  0 fail\n'
+          + 'test (1)\tcapture\t2026-05-25T11:26:51.500Z Ran 1 test across 1 file. [1500ms]\n'
+          + 'test (1)\tcapture\t2026-05-25T11:26:51.500Z ##[gbrain-capture-complete] exit=0\n',
+      );
+      const r = spawnSync(process.execPath, [join(import.meta.dir, '../../scripts/mine-shard-weights.ts'), '--lane', 'unit', '--from-file', logPath], {
+        env,
+        encoding: 'utf8',
+      });
+      expect(r.status, r.stderr).toBe(0);
+      const outPath = join(root, '.context/shard-weights/test-weights.json');
+      const metaPath = join(root, '.context/shard-weights/test-weights.metadata.json');
+      expect(JSON.parse(readFileSync(outPath, 'utf8'))).toEqual({ 'test/alpha.test.ts': 1500 });
+      expect(JSON.parse(readFileSync(metaPath, 'utf8'))).toMatchObject({ lane: 'unit', unit: 'milliseconds', totalFiles: 1 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

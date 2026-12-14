@@ -49,11 +49,18 @@ on:
       - E2E Tests
       - Heavy Tests
       - Scale tier
+      - Convergence nightly
+      - Sync freshness gate
+      - Production soak schedule
       - macOS 26 validation
       - Semgrep
       - OSV-Scanner
       - CI health
-      - upstream-sync
+      - TLA+ specs
+      - Stable daily
+      - Upgrade matrix
+      - Rust engine
+      - Eval gates pin
     types: [completed]
     branches: [master]
   workflow_dispatch:
@@ -82,7 +89,7 @@ jobs:
        (github.event.workflow_run.event == 'schedule' ||
         (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'master' &&
          contains(fromJSON('["Test","E2E Tests"]'), github.event.workflow_run.name))))
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read
@@ -91,14 +98,25 @@ jobs:
       track: ${{ steps.target.outputs.track }}
       run_id: ${{ steps.target.outputs.run_id }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
+        continue-on-error: true
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+      - name: Check out again after a stalled first attempt
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
         with:
           persist-credentials: false
           sparse-checkout: |
             scripts
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
-          bun-version: 1.4.3
+          bun-version: 1.4.4
       - id: target
         name: Resolve the target workflow and track
         env:
@@ -123,7 +141,7 @@ jobs:
 
   watch:
     needs: resolve
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     # One queue per repository + target workflow + track; queued, never cancelled.
     concurrency:
@@ -136,7 +154,20 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
+        continue-on-error: true
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/nightly-known-red.tsv
+            TODOS.md
+      - name: Check out again after a stalled first attempt
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -145,7 +176,7 @@ jobs:
             TODOS.md
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
-          bun-version: 1.4.3
+          bun-version: 1.4.4
       - name: Upsert the nightly-red or master-red issue
         env:
           GH_TOKEN: ${{ github.token }}
@@ -154,10 +185,6 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
         run: |
           set -euo pipefail
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_issues)" != "true" ]; then
-            echo "Issues are disabled; incident publication skipped for $GITHUB_REPOSITORY." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
           args=(--run-id "$RUN_ID" --repo "$GITHUB_REPOSITORY")
           [ -z "$REPLAY_ISSUE" ] || args+=(--replay-issue "$REPLAY_ISSUE")
           [ -z "$DRY_RUN" ] || args+=("$DRY_RUN")

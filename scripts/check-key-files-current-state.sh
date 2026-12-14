@@ -13,9 +13,11 @@
 #      marker is the disease signature; it must not appear in those docs. Plain prose
 #      ("as of pgvector 0.7", "Postgres 11+") is fine — only the bolded release
 #      marker is banned, so this never false-fires on legitimate version mentions.
-#   2. Size caps for CLAUDE.md, README.md, the index, each subsystem and
+#   2. Size caps for CLAUDE.md, the index, each subsystem and
 #      docs/TESTING.md. The TESTING.md cap is a ratchet: lower it when the file
-#      shrinks, never raise it; detail moves next to its code instead.
+#      shrinks, never raise it; detail moves next to its code instead. A subsystem
+#      page at its cap continues on a new page linked from its last line, not
+#      on an unrelated page.
 #   3. One reference bullet per src file across the index and subsystems — a cherry-pick that keeps both sides
 #      of a hunk leaves two "- `src/x.ts`" bullets describing two different
 #      "current states" for one file. Merge into the survivor, never append a twin.
@@ -28,7 +30,7 @@
 #
 # Env overrides (for the guard's own test):
 #   GBRAIN_DOC_GUARD_ROOT        repo root to scan (default: script's ../)
-#   GBRAIN_CLAUDE_MD_MAX_BYTES   CLAUDE.md hard cap (default: 35000)
+#   GBRAIN_CLAUDE_MD_MAX_BYTES   CLAUDE.md hard cap (default: 20000)
 #   GBRAIN_TESTING_MD_MAX_BYTES  docs/TESTING.md hard cap (default: 120000)
 #
 # Exit codes:
@@ -38,7 +40,7 @@
 set -uo pipefail
 
 ROOT="${GBRAIN_DOC_GUARD_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
-MAX_BYTES="${GBRAIN_CLAUDE_MD_MAX_BYTES:-35000}"
+MAX_BYTES="${GBRAIN_CLAUDE_MD_MAX_BYTES:-20000}"
 TESTING_MAX_BYTES="${GBRAIN_TESTING_MD_MAX_BYTES:-120000}"
 
 # Reference docs that MUST stay current-state (history-free).
@@ -87,7 +89,7 @@ if [ -f "$claude" ]; then
   fi
 fi
 
-for spec in "README.md:45000" "docs/architecture/KEY_FILES.md:10000"; do
+for spec in "docs/architecture/KEY_FILES.md:10000"; do
   rel="${spec%:*}"
   cap="${spec##*:}"
   [ -f "$ROOT/$rel" ] || continue
@@ -112,7 +114,7 @@ for doc in "$ROOT"/docs/architecture/key-files/*.md; do
   bytes=$(wc -c < "$doc" | tr -d ' ')
   if [ "$bytes" -gt 60000 ]; then
     fail=1
-    echo "FAIL: ${doc#"$ROOT/"} is $bytes bytes, over the 60000 cap. Split the subsystem and update KEY_FILES.md." >&2
+    echo "FAIL: ${doc#"$ROOT/"} is $bytes bytes, over the 60000 cap. Move its last entries to a continuation page that links back with [Previous entries](<page>.md), and link it from this page's last line; never raise the cap." >&2
   fi
 done
 

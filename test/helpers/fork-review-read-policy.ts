@@ -19,7 +19,7 @@ export async function assertForkReviewReadPolicy(engine: BrainEngine): Promise<v
   for(const [slug,mark] of [[hidden.slug,'SECRET'],[visible.slug,'PUBLIC']]) {
     await engine.insertFact({fact:`Rendezvous ${mark} coordinates`,entity_slug:slug,source:'fixture',visibility:'world'}, {source_id:sourceId});
   }
-  const pool=(aclSubjectIds:string[])=>collectFactCandidates(engine,'rendezvous coordinates',{sourceId,aclSubjectIds,remote:true,excludePrivate:true},null,{depth:{keyword:1,cosine:0,entity:1}});
+  const pool=(aclSubjectIds:string[])=>collectFactCandidates(engine,'rendezvous coordinates',{sourceId,aclSubjectIds,worldOnly:true,excludePrivate:true},null,{depth:{keyword:1,cosine:0,entity:1}});
   expect(JSON.stringify((await pool(bob.aclSubjectIds)).candidates)).toContain('PUBLIC');
   expect(JSON.stringify((await pool(bob.aclSubjectIds)).candidates)).not.toContain('SECRET');
   const ctx=(subject:string):OperationContext=>({engine,config:{engine:engine.kind},logger:{info(){},warn(){},error(){}},remote:true,dryRun:false,sourceId,
@@ -105,7 +105,7 @@ async function assertDerivedReadPolicy(engine: BrainEngine): Promise<void> {
       expect((await engine.getCalibrationCurve(scope, undefined)).reduce((n, bucket) => n + bucket.n, 0)).toBe(expectedPages.length);
       const facts = await engine.listFactsByEntity(sourceId, derived.slug, scope);
       expect(facts.some(f => f.fact.includes('DERIVEDSECRET'))).toBe(allowed);
-      const pool = await collectFactCandidates(engine, 'rendezvous coordinates', { ...scope, remote: true }, null, { depth: { keyword: 10, cosine: 0, entity: 10 } });
+      const pool = await collectFactCandidates(engine, 'rendezvous coordinates', { ...scope, worldOnly: true }, null, { depth: { keyword: 10, cosine: 0, entity: 10 } });
       expect(pool.candidates.some(f => f.fact.includes('DERIVEDSECRET'))).toBe(allowed);
       expect(pool.candidates.some(f => f.fact.includes('PUBLICCONTROL'))).toBe(true);
       const ontology = await engine.getOntology(visible.slug, scope);

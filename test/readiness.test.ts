@@ -64,7 +64,7 @@ describe('config plane: state and reason per capability', () => {
       __setLockPeekForTests(() => ({ held: false }));
       const cfgs = [pglite({ embedding_disabled: true }), pglite(), pglite({ embedding_model: 'openai:text-embedding-3-small', embedding_dimensions: 1536 }),
         pglite({ embedding_model: 'nope:model' }), pglite({ memory: { auto_writeback: 'off' } }), pglite({ memory: { auto_writeback: 'bogus' } }),
-        pglite({ mcp_surface: 'verbs' }), { engine: 'postgres', database_url: 'postgres://x/y', remote_mcp: { mcp_url: 'https://h/mcp' } } as unknown as GBrainConfig];
+        pglite({ mcp_surface: 'verbs' }), pglite({ mcp_surface: 'core' }), { engine: 'postgres', database_url: 'postgres://x/y', remote_mcp: { mcp_url: 'https://h/mcp' } } as unknown as GBrainConfig];
       for (const cfg of cfgs) {
         for (const transport of ['cli', 'stdio'] as const) {
           for (const e of configReadiness(cfg, { transport }).entries) {
@@ -98,6 +98,10 @@ describe('config plane: state and reason per capability', () => {
       expect(entry(entries, 'chat_llm')).toMatchObject({ state: 'missing', reason: 'not_configured' });
       expect(entry(entries, 'writeback')).toMatchObject({ state: 'disabled_by_choice', reason: 'off_by_choice' });
       expect(entry(entries, 'tool_surface')).toMatchObject({ state: 'ok', reason: 'surface_verbs' });
+      const coreSurface = entry(configReadiness(pglite({ mcp_surface: 'core' }), { transport: 'stdio' }).entries, 'tool_surface');
+      expect(coreSurface).toMatchObject({ state: 'ok', reason: 'surface_core' });
+      expect(coreSurface.why).toContain('core surface');
+      expect(coreSurface.why).not.toContain('seven memory verbs');
       expect(entry(configReadiness(pglite(), { transport: 'stdio' }).entries, 'writeback')).toMatchObject({ state: 'missing', reason: 'not_configured' });
       const thin = configReadiness({ engine: 'postgres', remote_mcp: { mcp_url: 'https://h/mcp' } } as unknown as GBrainConfig, { transport: 'cli' });
       for (const cap of ['embeddings', 'chat_llm', 'writeback', 'sync']) expect(entry(thin.entries, cap).state).toBe('not_applicable');
@@ -168,13 +172,14 @@ describe('harness_wiring by state', () => {
   const BIN = '/opt/gbrain/bin/gbrain';
   const owner = (transport: 'stdio' | 'http', is_self = false): LockOwner => ({ pid: 4242, transport, is_self });
 
-  test('one harness, no serve: harness-native stdio registration with the absolute binary and --surface full', () => {
+  test('one harness, no serve: gbrain setup registers the absolute binary behind the hook launcher, --surface starter and --advertise verbs', () => {
     const claude = harnessWiringEntry({ transport: 'cli', harnesses: ['claude-code'], lockOwner: null, gbrainBin: BIN });
-    expect(claude.fix?.argv).toEqual(['claude', 'mcp', 'add', 'gbrain', '--', BIN, 'serve', '--surface', 'full']);
+    expect(claude.fix?.argv).toEqual(['gbrain', 'setup', 'claude-code', '--no-hooks', '--gbrain-bin', BIN]);
+    expect(claude.fix?.why).toContain(`/hook-launcher/gbrain-hook ${BIN} serve --surface starter --advertise verbs`);
     expect(claude.fix?.consent).toEqual(['persistent_install']);
     expect(claude.fix?.why).toContain('~/.claude.json');
     expect(harnessWiringEntry({ transport: 'cli', harnesses: ['codex'], lockOwner: null, gbrainBin: BIN }).fix?.argv)
-      .toEqual(['codex', 'mcp', 'add', 'gbrain', '--', BIN, 'serve', '--surface', 'full']);
+      .toEqual(['gbrain', 'setup', 'codex', '--no-hooks', '--gbrain-bin', BIN]);
     expect(harnessWiringEntry({ transport: 'cli', harnesses: ['opencode'], lockOwner: null, gbrainBin: BIN }).fix?.argv)
       .toEqual(['gbrain', 'bootstrap', 'hooks', '--harness', 'opencode', '--no-hooks']);
   });

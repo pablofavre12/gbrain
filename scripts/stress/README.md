@@ -81,7 +81,12 @@ Every iteration writes an executed-test receipt (`<out>/receipts/<file>--i<n>/`:
 the receipt, its file list and Bun's JUnit report). The first iteration's
 executed tests are the expected set: a later iteration that does not run one
 of them is an unexpected skip and fails. A `postgres-arm` iteration whose fresh
-database served no transaction fails too (the arm never connected). Each
+database served no transaction fails too (the arm never connected), unless
+its test report records every test as skipped and the file's owning job sets
+its `GBRAIN_TEST_REQUIRE_*` variable, runs it through `run-with-receipt.sh`
+and fails that lane on zero executed tests (the Rust addon that job builds,
+say): that file is not stressed. No other skip rule excuses an arm that never
+connected. Each
 iteration has a 15-minute wall cap (`GBRAIN_STRESS_ITERATION_TIMEOUT_MS`).
 Seeds: iteration `n` exports `GBRAIN_TEST_SEED=<base>+n-1`; the base is
 `--seed` or a hash of the commit and file, and `--randomize` passes it to
@@ -101,9 +106,20 @@ shards.
   their Postgres arms join that night's race hunt. Changed test files are
   never sampled or skipped.
 - **Shards.** Work items (a file's iterations, split when ten exceed the
-  budget) pack into the fewest shards whose measured estimates stay under 25
-  minutes. There is no shard-count cap; `max-parallel: 12` keeps a large PR
-  from starving other jobs. Shard jobs record results and exit 0 on test
+  budget) pack into the fewest shards whose measured estimates stay under 12
+  minutes, so the gate finishes about when the other cheap-tier lanes do. A
+  file's estimate is its measured stress iteration
+  (restored from CI cache into `.context/shard-weights/stress-iteration-weights.json`
+  and updated on master by `scripts/ci-shard-weights.ts`), else its lane weight, else the lane's p95 (the race hunt uses p75;
+  an unmeasured `*.slow.test.ts` file is planned at a fixed 120 s):
+  a fresh database per iteration can make a stress iteration slower than the
+  file's lane run, and a new file has no history. At p75, a new Postgres-arm
+  file planned at 41 s an iteration ran 145 s and took its shard past the
+  35-minute job timeout (Test run 44139096116).
+  GitHub refuses a job matrix over 256 entries, so a plan past 256 shards is
+  re-planned at the old 25-minute budget, and a plan still past 256 fails the
+  plan job with a named error; `max-parallel: 12` keeps a large PR from
+  starving other jobs. Shard jobs record results and exit 0 on test
   failures; the result job decides, so a planned iteration without a receipt
   fails the check as incomplete.
 - **Failure.** The result names the file, the failing iteration and the
@@ -137,11 +153,18 @@ shards.
 The scheduled Test run (and `gh workflow run test.yml -f race_hunt=true`, a
 diagnostic) runs every file in `test/postgres-unit-arms.txt` 10 times against
 Postgres, plus the Postgres-arm and E2E importers of helpers changed on master
-since the previous night that the gate sampled out. Budget: at most 55-minute
-shards, 6 by default, growing to 12; past that every file runs at least 3
-iterations nightly and the spare capacity rotates by day, so each file still
-reaches 10 iterations within the week. Files are never dropped: what does not
-fit fails the job with "race hunt over budget" and the unrun files. A red
+since the previous night that the gate sampled out. The planner starts with
+6 shards and grows to 12. Planning 36-minute shards leaves room for setup and
+slow runners within the 65-minute job timeout. If 10 iterations do not fit,
+the planner rotates spare capacity above the 3-iteration floor by day.
+
+If the floor needs more than 12 shards, the planner queues up to 56 shards
+in at most 5 waves (`max-parallel: 12`). This preserves the 1,980 shard-minute
+floor plus one isolated addon shard (2,016 shard-minutes) without increasing
+concurrency. Listed files take that floor
+before helper importers, so a widely imported helper never pushes a listed
+arm out. If any files do not fit, the job fails with "race hunt over budget"
+and lists the unrun files. A red
 prints one `::error` line per failing file with its reproduce command, which
 the Test nightly-red issue carries; the response is a repair PR, never a
 known-red row.

@@ -7,8 +7,10 @@
  * transaction locks `persistence_brain FOR UPDATE` first, checks the expected
  * admin state and the writer admin lock, locks worktrees then sources (the
  * order admission uses) and rechecks quiescence: no request queued, running or
- * recovering, no request or topology change with a recovery record, no
- * uncommitted effect, no live connector or maintenance lease. It then sets
+ * recovering, no request or topology change with a recovery record, no queued,
+ * running or recovering effect, no live connector or maintenance lease. A
+ * terminally failed effect can no longer change, so it does not block: the
+ * report lists it in `failed_effects` with its code and exit. It then sets
  * `enabled=false`, increments `mode_epoch`, marks every worktree `retired`
  * (rows kept for receipt and effect foreign keys), deletes source and host
  * bindings, and records a committed `writer_deactivate` topology change naming
@@ -24,6 +26,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DATABASE_ONLY_SOURCES_KEY } from './unbound-source.ts';
+import { NOT_PAGE_EMBEDDING_LEASE } from '../page-embedding-lease.ts';
 import { existsSync, lstatSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
@@ -31,7 +34,7 @@ import { configDir } from '../config.ts';
 import { opError, OperationError } from '../ops/contract.ts';
 import { readFix } from '../ops/op-fix.ts';
 import { acquireWorktree, getWorktreeBinding, readPersistenceBrain, type PersistenceBrainRow } from './ownership.ts';
-import { existingLocalHostId } from './identity.ts';
+import { existingHostIdFor } from './identity.ts';
 import type { NativeLockHandle } from './native-lock.ts';
 import { assertWriterAdminState } from './admin-intent.ts';
 import { assertWriterAdminUnlocked, readWriterAdminLock, WRITER_ADMIN_LOCKED_DOCS } from './admin-lock.ts';
@@ -42,6 +45,9 @@ import { canonicalFilesystemPath } from './root-registry.ts';
 import { carryHoldsToClassicState, holdCarryBlocked, planHoldCarry, type HoldCarry } from '../connectors/item-holds-store.ts';
 import { assertPhysicalRoot, assertPhysicalRootReservation, PHYSICAL_ROOT_MARKER, physicalRootReservationPath } from './physical-root-record.ts';
 import { preActivationClaims, releasePreActivationClaims, type PreActivationClaim } from './pre-activation-release.ts';
+import { PARK_AFTER_FAILURES } from './effect-model.ts';
+import { EMBEDDING_ZERO_NORM } from '../ai/embedding-guard.ts';
+import { lacksRawSql } from '../engine-capabilities.ts';
 
 export const DEACTIVATE_DOCS = 'docs/architecture/topologies.md#deactivate-runbook';
 
@@ -52,6 +58,13 @@ export interface DeactivationBlocker {
   detail: string;
   /** The supported exit, filled with real values. */
   exit: string;
+}
+
+/** GBRA-130 A-15: a terminally failed effect, reported as history; `exit` is the command that retries it, or null when nothing can. */
+export interface FailedEffectEntry {
+  effect_id: string; kind: string; source_id: string; request_id: string; code: string | null;
+  exit: string | null;
+  detail: string;
 }
 
 export interface LocalMarkerReport {
@@ -73,6 +86,8 @@ export interface DeactivationReport {
   blockers: DeactivationBlocker[];
   /** Held connector items copied (or, on a dry run, to be copied) into each source's classic state file. */
   carried_holds?: HoldCarry[];
+  /** Terminally failed effects (history, never blockers), at most 50, each with its code and exit. */
+  failed_effects?: FailedEffectEntry[];
   /** #6122: on a never-activated brain, the claimed sources a deactivation releases (dry run) or released. */
   pre_activation_claims?: PreActivationClaim[];
   local_markers?: LocalMarkerReport;
@@ -93,32 +108,34 @@ export async function deactivationBlockers(engine: BrainEngine): Promise<Deactiv
     exit: 'gbrain sources writer unlock' });
   const requests = await engine.executeRaw<{ request_id: string; source_id: string; slug: string; operation: string; state: string; recovering: boolean }>(
     `SELECT request_id::text AS request_id, source_id, slug, operation, state, recovery IS NOT NULL AS recovering FROM persistence_requests
-     WHERE state IN ('queued','running','recovering') OR recovery IS NOT NULL ORDER BY sequence LIMIT 50`);
+     WHERE state IN ('queued','deferred','running','recovering') OR recovery IS NOT NULL ORDER BY sequence LIMIT 50`);
   for (const r of requests) {
     blockers.push({ kind: 'request', id: r.request_id, source_id: r.source_id, detail: `${r.operation} ${r.state}${r.recovering ? ', recovering' : ''} (${r.source_id}:${r.slug})`,
       exit: r.state === 'queued' && !r.recovering ? `gbrain cancel-write-request ${r.request_id} (MCP: cancel_write_request), or wait for the owner to publish it`
         : r.state === 'running' && !r.recovering ? 'wait for the owner to finish publishing it, then rerun deactivate'
-          : `gbrain sync --source ${r.source_id} --no-pull --retry-failed` });
+          : `gbrain sync --source ${r.source_id} --no-pull` });
   }
-  const topology = await engine.executeRaw<{ id: string; operation: string; source_id: string }>(
-    "SELECT id::text AS id, operation, source_id FROM persistence_topology_changes WHERE state='recovering' OR recovery IS NOT NULL ORDER BY created_at LIMIT 20");
-  for (const t of topology) blockers.push({ kind: 'topology_recovery', id: t.id, source_id: t.source_id, detail: `${t.operation} for ${t.source_id} is recovering`,
-    exit: `gbrain sources writer status ${t.source_id} --json, then let the owner finish recovery` });
-  const effects = await engine.executeRaw<{ effect_id: string; kind: string; state: string; source_id: string; request_id: string; error_code: string | null; recovering: boolean; source_live: boolean }>(
-    `SELECT e.id::text AS effect_id, e.kind, e.state, COALESCE(e.source_id, r.source_id) AS source_id, r.request_id::text AS request_id, e.error_code,
-       e.recovery IS NOT NULL AS recovering,
-       EXISTS (SELECT 1 FROM sources s WHERE s.id = r.source_id AND s.incarnation = r.source_incarnation) AS source_live
-     FROM persistence_effects e JOIN persistence_requests r ON r.id=e.request_id
-     WHERE e.state<>'committed' OR e.recovery IS NOT NULL ORDER BY e.id LIMIT 50`);
+  const topology = await engine.executeRaw<{ id: string; operation: string; source_id: string; request_id: string; admission: boolean; automatic: boolean }>(
+    "SELECT id::text AS id, operation, source_id, request_id::text AS request_id, (state='recovering' AND recovery IS NULL) AS admission, COALESCE(outcome->>'expired_only','false')='true' AS automatic FROM persistence_topology_changes WHERE state='recovering' OR recovery IS NOT NULL ORDER BY created_at LIMIT 20");
+  for (const t of topology) blockers.push({ kind: 'topology_recovery', id: t.id, source_id: t.source_id,
+    detail: !t.admission ? `${t.operation} for ${t.source_id} is recovering`
+      : `${t.automatic ? 'automatic expired-archive purge' : t.operation} of ${t.source_id} (request ${t.request_id}) stopped before it finished`,
+    exit: t.admission && t.automatic ? `the next automatic expired-archive purge finishes it, or gbrain sources purge with no source id finishes it now (gbrain sources writer status --source ${t.source_id} --json lists the request), then rerun deactivate`
+      : t.admission ? `ask the user whether to finish it, because finishing deletes the rest of ${t.source_id}'s pages: to finish, rerun the same gbrain sources ${t.operation} command with all its original flags and --request-id ${t.request_id} (an automatic expired-archive purge finishes on its next run); to keep what is left, any other lifecycle change to the source (gbrain sources restore of an archived source, or archive then restore) abandons the request; then rerun deactivate`
+      : `gbrain sources writer status ${t.source_id} --json, then let the owner finish recovery` });
+  // GBRA-130 A-15: only work that can still change blocks, as activation checks; terminal failures are failedEffectHistory's.
+  const effects = await engine.executeRaw<EffectRow>(`${EFFECT_ROWS} WHERE e.state IN ('queued','running') OR e.recovery IS NOT NULL ORDER BY e.id LIMIT 50`);
   for (const e of effects) {
-    blockers.push({ kind: 'effect', id: e.effect_id, source_id: e.source_id, detail: `${e.kind} effect ${e.state}${e.error_code ? ` (${e.error_code})` : ''} for request ${e.request_id}`,
-      exit: e.kind === 'embedding' ? (e.source_live ? `gbrain repair embedding-effects --source ${e.source_id}` : 'gbrain repair embedding-effects (its source was removed; run it brain-wide)')
-        : e.state === 'failed' ? `gbrain sources writer retry-effects ${e.source_id} --request-id ${e.request_id} --dry-run`
+    blockers.push({ kind: 'effect', id: e.effect_id, source_id: e.source_id, detail: `${e.kind} effect ${e.state}${e.recovering ? ', recovering' : ''}${e.error_code ? ` (${e.error_code})` : ''} for request ${e.request_id}`,
+      exit: e.kind === 'links' || e.kind === 'facts-backstop'
+        ? `wait for the owner to drain it (a ${e.kind} effect that keeps failing settles after ${PARK_AFTER_FAILURES} attempts), then rerun deactivate`
+        : e.kind === 'embedding' && !e.recovering
+          ? `wait for the owner to drain it, then rerun deactivate; one still queued after an hour is re-queued by gbrain repair embedding-effects --source ${e.source_id}`
           : 'wait for the owner to drain it, then rerun deactivate' });
   }
   // Managed connector holds live in the managed checkpoint, which classic mode does not read. Deactivation copies
   // them into each source's classic state file; only a source whose holds have nowhere to go blocks it.
-  for (const carry of await planHoldCarry(engine, existingLocalHostId())) {
+  for (const carry of await planHoldCarry(engine, existingHostIdFor(engine))) {
     if (!holdCarryBlocked(carry)) continue;
     const resolve = `gbrain sources status ${carry.source_id} names each item's error; fix its cause, then gbrain sources retry-held ${carry.source_id} and gbrain sync --source ${carry.source_id} (a successful re-attempt clears the hold)`;
     blockers.push({ kind: 'connector_holds', id: carry.source_id, source_id: carry.source_id,
@@ -132,10 +149,35 @@ export async function deactivationBlockers(engine: BrainEngine): Promise<Deactiv
         : carry.state_file ? `move ${carry.state_file} aside, then rerun deactivate; or ${resolve}` : resolve });
   }
   const leases = await engine.executeRaw<{ id: string; holder_host: string; holder_pid: number }>(
-    'SELECT id, holder_host, holder_pid FROM gbrain_cycle_locks WHERE ttl_expires_at > now() ORDER BY id');
+    `SELECT id, holder_host, holder_pid FROM gbrain_cycle_locks WHERE ttl_expires_at > now() AND ${NOT_PAGE_EMBEDDING_LEASE} ORDER BY id`);
   for (const l of leases) blockers.push({ kind: 'lease', id: l.id, detail: `held by host ${l.holder_host}, pid ${l.holder_pid}`,
     exit: 'wait for that connector sync or maintenance run to finish (gbrain doctor shows live locks), then rerun deactivate' });
   return blockers;
+}
+
+type EffectRow = { effect_id: string; kind: string; state: string; source_id: string; request_id: string; error_code: string | null; recovering: boolean; source_live: boolean };
+const EFFECT_ROWS = `SELECT e.id::text AS effect_id, e.kind, e.state, COALESCE(e.source_id, r.source_id) AS source_id, r.request_id::text AS request_id, e.error_code,
+       e.recovery IS NOT NULL AS recovering,
+       EXISTS (SELECT 1 FROM sources s WHERE s.id = r.source_id AND s.incarnation = r.source_incarnation AND NOT s.archived) AS source_live
+     FROM persistence_effects e JOIN persistence_requests r ON r.id=e.request_id`;
+
+/**
+ * GBRA-130 A-15: terminally failed effects, oldest first (at most 50). They block nothing; each carries the exit that
+ * retries it: retry-effects for parked targets and failed Git, withdrawal, links and facts-backstop effects,
+ * `repair embedding-effects` for a failed embedding effect, and none for a zero-norm refusal (the same input returns
+ * the same vector) or an effect whose source was archived, replaced or removed.
+ */
+export async function failedEffectHistory(engine: BrainEngine): Promise<FailedEffectEntry[]> {
+  const rows = await engine.executeRaw<EffectRow>(`${EFFECT_ROWS} WHERE e.state='failed' AND e.recovery IS NULL AND NOT (e.data ? 'settled') ORDER BY e.id LIMIT 50`);
+  return rows.map(e => {
+    const retry = `gbrain sources writer retry-effects ${e.source_id} --request-id ${e.request_id} --dry-run`;
+    const [exit, why] = !e.source_live ? [null, 'its source was archived, replaced or removed, so nothing can run it']
+      : e.kind !== 'embedding' || e.error_code === 'targets_parked' ? [retry, 'preview it, fix the recorded cause, then run the command without --dry-run']
+        : e.error_code === EMBEDDING_ZERO_NORM ? [null, 'the provider returns a zero vector for this text, so a retry fails the same way; the page keeps no signature, so gbrain embed --stale retries it under another model']
+          : [`gbrain repair embedding-effects --source ${e.source_id}`, 'preview the bounded retry, then apply it with --apply after the user approves the cost'];
+    return { effect_id: e.effect_id, kind: e.kind, source_id: e.source_id, request_id: e.request_id, code: e.error_code, exit,
+      detail: `${e.kind} effect failed${e.error_code ? ` (${e.error_code})` : ''} for request ${e.request_id}: ${why}` };
+  });
 }
 
 /**
@@ -146,7 +188,7 @@ export async function deactivationBlockers(engine: BrainEngine): Promise<Deactiv
  * Each preview therefore lists what its own real run would refuse on.
  */
 export async function physicalRootBlockers(engine: BrainEngine, mode: 'managed' | 'classic'): Promise<DeactivationBlocker[]> {
-  const hostId = existingLocalHostId();
+  const hostId = existingHostIdFor(engine);
   const sources = mode === 'managed'
     ? await engine.executeRaw<{ id: string }>('SELECT source_id AS id FROM persistence_source_bindings ORDER BY source_id')
     : (await preActivationClaims(engine)).map(claim => ({ id: claim.source_id }));
@@ -220,13 +262,13 @@ export async function deactivatePersistence(engine: BrainEngine, opts: { dryRun?
   }
   const blockers = [...await deactivationBlockers(engine), ...await physicalRootBlockers(engine, 'managed')];
   if (opts.dryRun) {
-    const carried_holds = (await planHoldCarry(engine, existingLocalHostId())).filter(c => c.items > 0 && !holdCarryBlocked(c));
-    return { ...base, mode: 'managed', deactivated: false, mode_epoch: Number(brain.mode_epoch), blockers, carried_holds };
+    const carried_holds = (await planHoldCarry(engine, existingHostIdFor(engine))).filter(c => c.items > 0 && !holdCarryBlocked(c));
+    return { ...base, mode: 'managed', deactivated: false, mode_epoch: Number(brain.mode_epoch), blockers, carried_holds, failed_effects: await failedEffectHistory(engine) };
   }
   if (blockers.length) throw blockedError(blockers);
   const principal = await topologyPrincipal(engine);
   const requestId = opts.requestId ?? randomUUID();
-  const hostId = existingLocalHostId();
+  const hostId = existingHostIdFor(engine);
   const locks: NativeLockHandle[] = [];
   let report: DeactivationReport;
   try {
@@ -260,6 +302,7 @@ export async function deactivatePersistence(engine: BrainEngine, opts: { dryRun?
       if (inside.length) throw blockedError(inside);
       // Written before commit: if the transaction then fails, the brain stays managed and ignores these files.
       const carried_holds = await carryHoldsToClassicState(tx, hostId);
+      const failed_effects = await failedEffectHistory(tx);
       const retired = await retiredTopology(tx);
       const [epoch] = await tx.executeRaw<{ mode_epoch: string }>(
         'UPDATE persistence_brain SET enabled=false, mode_epoch=mode_epoch+1 WHERE singleton=1 RETURNING mode_epoch::text');
@@ -275,7 +318,7 @@ export async function deactivatePersistence(engine: BrainEngine, opts: { dryRun?
         incarnation: null, worktrees: retired.worktrees.map(w => w.id) }, outcome);
       await refreshManagedFilesystemRoots(tx, managedFilesystemDatastorePath(engine));
       return { ...base, mode: 'classic' as const, deactivated: true, mode_epoch: Number(epoch.mode_epoch), retired_mode_epoch: Number(current.mode_epoch),
-        retired_worktrees: retired.worktrees, source_bindings: retired.bindings, blockers: [], carried_holds };
+        retired_worktrees: retired.worktrees, source_bindings: retired.bindings, blockers: [], carried_holds, failed_effects };
     });
   } finally { for (const lock of locks.reverse()) await lock.release(); }
   return { ...report, local_markers: await cleanupRetiredManagedMarkers(engine) };
@@ -283,9 +326,11 @@ export async function deactivatePersistence(engine: BrainEngine, opts: { dryRun?
 
 interface RetiredRecord { epochs: Set<number>; worktrees: Set<string>; roots: Set<string> }
 
-async function readRetired(engine: BrainEngine, brainId: string): Promise<RetiredRecord> {
-  const rows = await engine.executeRaw<{ outcome: { brain_id?: string; retired_mode_epoch?: number; worktrees?: Array<{ id: string; roots: string[] }>; source_roots?: string[] } }>(
+/** GBRA-133: `brain` is awaited only after the read is sent, so the caller's persistence_brain read shares its round trip. */
+async function readRetired(engine: BrainEngine, brain: Promise<{ brain_id: string }>): Promise<RetiredRecord> {
+  const rowsRead = engine.executeRaw<{ outcome: { brain_id?: string; retired_mode_epoch?: number; worktrees?: Array<{ id: string; roots: string[] }>; source_roots?: string[] } }>(
     "SELECT outcome FROM persistence_topology_changes WHERE operation='writer_deactivate' AND state='committed'");
+  const [rows, { brain_id: brainId }] = await Promise.all([rowsRead, brain]);
   const retired: RetiredRecord = { epochs: new Set(), worktrees: new Set(), roots: new Set() };
   const canonical = (path: string) => { try { return canonicalFilesystemPath(path); } catch { return path; } };
   for (const { outcome } of rows) {
@@ -312,11 +357,13 @@ function readJson(path: string): Record<string, unknown> | null {
  */
 export async function cleanupRetiredManagedMarkers(engine: BrainEngine): Promise<LocalMarkerReport> {
   const report: LocalMarkerReport = { state: 'cleared', removed: [], pending: [] };
+  // An engine without raw SQL (Rust, D18) has no topology-change table, so it has no retired epoch to clean up.
+  if (lacksRawSql(engine)) return report;
   const [present] = await engine.executeRaw<{ present: boolean }>("SELECT to_regclass('persistence_topology_changes') IS NOT NULL AS present");
   if (!present?.present) return report;
-  const brain = await readPersistenceBrain(engine);
+  const brainRead = readPersistenceBrain(engine);
+  const [brain, retired] = await Promise.all([brainRead, readRetired(engine, brainRead)]);
   const current = Number(brain.mode_epoch ?? 1);
-  const retired = await readRetired(engine, brain.brain_id);
   if (!retired.epochs.size && !retired.worktrees.size) return report;
   const activeRoots = new Set(brain.enabled ? (await engine.executeRaw<{ local_path: string }>('SELECT local_path FROM persistence_host_bindings'))
     .map(row => { try { return canonicalFilesystemPath(row.local_path); } catch { return row.local_path; } }) : []);

@@ -123,9 +123,11 @@ describe('#5525 derived pages without visibility are private to remote readers',
       let afterImport: unknown;
       const publication = publishClassicConcept(engine, slug, 'default', { ...frontmatter, visibility: 'private' }, 'Restricted narrative', 'Public narrative', {
         writeThrough: false, members: [restricted.slug],
-        importPage: async (markdown, beforeCommit) => {
-          const result = await importFromContent(engine, slug, markdown, { noEmbed: true, beforeCommit });
-          afterImport = await engine.getPage(slug, outsider);
+        // The publication lowers the page's access inside the import's transaction, before it commits.
+        importPage: async (markdown, tx) => {
+          const writer = tx ?? engine;
+          const result = await importFromContent(writer, slug, markdown, { noEmbed: true });
+          afterImport = await writer.getPage(slug, outsider);
           if (interrupted) throw new Error('Synthetic interruption after import');
           return result;
         },
@@ -133,9 +135,15 @@ describe('#5525 derived pages without visibility are private to remote readers',
       if (interrupted) await expect(publication).rejects.toThrow('Synthetic interruption after import');
       else await publication;
       expect(afterImport).toBeNull();
-      expect(await engine.getPage(slug, outsider)).toBeNull();
-      expect((await engine.getPage(slug, { ...outsider, aclSubjectIds: ['user:owner'] }))?.compiled_truth).toBe('Restricted narrative');
-      expect((await engine.getPage(slug))?.compiled_truth).toBe('Restricted narrative');
+      if (interrupted) {
+        // The rollback keeps the previous public narrative for every reader.
+        expect((await engine.getPage(slug, outsider))?.compiled_truth).toBe('Public narrative');
+        expect((await engine.getPage(slug, { ...outsider, aclSubjectIds: ['user:owner'] }))?.compiled_truth).toBe('Public narrative');
+      } else {
+        expect(await engine.getPage(slug, outsider)).toBeNull();
+        expect((await engine.getPage(slug, { ...outsider, aclSubjectIds: ['user:owner'] }))?.compiled_truth).toBe('Restricted narrative');
+        expect((await engine.getPage(slug))?.compiled_truth).toBe('Restricted narrative');
+      }
     }
   });
 

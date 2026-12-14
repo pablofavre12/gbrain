@@ -117,6 +117,7 @@
           "skillpack-check",
           "skillpack-harvest",
           "soul-audit",
+          "storage-manifest",
           "strategic-reading",
           "testing",
           "two-tier-extraction",
@@ -125,7 +126,7 @@
         ]
       },
       "elapsed_ms": "<volatile>",
-      "message": "64 new built-in skill(s) available that this workspace hasn't installed: academic-verify, archive-crawler, article-enrichment, ask-user, blog-ingest, book-mirror, brain-ingest-gate, brain-link-discipline, … +56 more. Add them with `gbrain skillpack sync`.",
+      "message": "65 new built-in skill(s) available that this workspace hasn't installed: academic-verify, archive-crawler, article-enrichment, ask-user, blog-ingest, book-mirror, brain-ingest-gate, brain-link-discipline, … +57 more. Add them with `gbrain skillpack sync`.",
       "name": "skill_currency",
       "status": "warn"
     },
@@ -133,6 +134,39 @@
       "elapsed_ms": "<volatile>",
       "message": "no installed skills declare preconditions",
       "name": "skill_preconditions",
+      "status": "ok"
+    },
+    {
+      "details": {
+        "scope": "managed",
+        "totals": {
+          "bytes": 100,
+          "drift": 0,
+          "invocations": 0,
+          "size": 0,
+          "skills": 1,
+          "subcommands_unverified": 0
+        }
+      },
+      "elapsed_ms": "<volatile>",
+      "message": "1 skill(s), 0 KB (commands and flags not checked outside the CLI); no findings",
+      "name": "skill_health",
+      "status": "ok"
+    },
+    {
+      "elapsed_ms": "<volatile>",
+      "message": "No skill-saved hooks (GBRAIN_HOME/.gbrain/hooks/skill-saved.d/ does not exist)",
+      "name": "skill_save_hooks",
+      "readiness_state": "not_applicable",
+      "severity": "info",
+      "status": "ok"
+    },
+    {
+      "elapsed_ms": "<volatile>",
+      "message": "Personal skill follow is not enrolled on this machine",
+      "name": "skill_follow_health",
+      "readiness_state": "not_applicable",
+      "severity": "info",
       "status": "ok"
     },
     {
@@ -150,7 +184,7 @@
       "details": {
         "audience": "personal",
         "audience_reasons": [
-          "no shared declaration; 0 non-automation client(s) active in 30d"
+          "no shared declaration; 0 non-automation client(s) active in 30d, 0 people (0 member(s), 0 unbound client(s))"
         ],
         "backstop_visibility": "private",
         "capture_lanes": {
@@ -206,7 +240,7 @@
     },
     {
       "elapsed_ms": "<volatile>",
-      "message": "Bun <bun-version> (minimum 1.4.0)",
+      "message": "Bun <bun-version> (minimum 1.4.4)",
       "name": "bun_runtime",
       "status": "ok"
     },
@@ -323,7 +357,7 @@
         "docs": "docs/protocol/MEMORY_VERBS_v1.md#install-the-4-command-quickstart",
         "requires_exclusive": false,
         "user_message": "Which agent app should get gbrain memory? The install guide has a one-line command for each.",
-        "why": "Register `<absolute path to gbrain> serve --surface full` as a stdio MCP server in your agent host; the install section lists the exact command per harness (Claude Code, Codex, Grok Build, opencode, OpenClaw)."
+        "why": "For Claude Code or Codex, run `gbrain setup claude-code` or `gbrain setup codex` (it registers serve behind gbrain's launcher, so the session directory's bunfig.toml and .env never load). For any other host, register `<absolute path to gbrain> serve --surface starter --advertise verbs` as a stdio MCP server in your agent host; the install section lists the exact command per harness (Claude Code, Codex, Grok Build, opencode, OpenClaw)."
       },
       "message": "No agent harness was detected. Wire one when the user picks an agent app.",
       "name": "harness_wiring",
@@ -343,6 +377,14 @@
       "elapsed_ms": "<volatile>",
       "message": "No agent dead ends in the last 7 days (0 non-success event(s) logged).",
       "name": "agent_contract",
+      "status": "ok"
+    },
+    {
+      "elapsed_ms": "<volatile>",
+      "message": "Not applicable: Rust engine shadow mode is off for this brain.",
+      "name": "rust_engine_addon",
+      "readiness_state": "not_applicable",
+      "severity": "info",
       "status": "ok"
     },
     {

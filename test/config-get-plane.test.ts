@@ -26,6 +26,8 @@ mkdirSync(join(home, '.gbrain'), { recursive: true });
 function stubEngine(dbValues: Record<string, string>): BrainEngine {
   return {
     getConfig: async (key: string) => dbValues[key] ?? null,
+    // The keyed config read (`SELECT key,value FROM config WHERE key=ANY($1)`) the persistence readers run.
+    executeRaw: async (_sql: string, params?: unknown[]) => ((params?.[0] ?? []) as string[]).filter(key => key in dbValues).map(key => ({ key, value: dbValues[key] })),
   } as unknown as BrainEngine;
 }
 
@@ -126,6 +128,14 @@ describe('#3943 — config get redacts sensitive values by default (--raw opts o
     expect(logs.join('\n')).not.toContain('pw3943');
   });
 
+  test('database_url whose password holds a raw @ prints no part of the password', async () => {
+    writeFileConfig({ engine: 'pglite', database_url: ['postgresql://user:pw', 'tail3943', 'host/db'].join('@') });
+    const { logs, exit } = await runGet({}, 'database_url');
+    expect(exit).toBeNull();
+    expect(logs).toContain('postgresql://***@host/db');
+    expect(logs.join('\n')).not.toContain('tail3943');
+  });
+
   test('--raw before the key still resolves the key and prints the verbatim secret', async () => {
     writeFileConfig({ engine: 'pglite', anthropic_api_key: 'sk-ant-test3943-raw-optout' });
     const { logs, exit } = await runGet({}, 'anthropic_api_key', { before: ['--raw'] });
@@ -180,5 +190,100 @@ describe('#5358 — config get resolves publish-gate keys the way the runtime ga
     const runtime = await withEnv({ GBRAIN_HOME: home }, () =>
       readPublishGate(stubEngine(db), loadConfig(), key as PublishGateKey, 'http'));
     expect(logs).toEqual([String(runtime)]);
+  });
+});
+
+describe('#7346 — config get and show redact secrets nested in an object value', () => {
+  // Value: protects=object-storage credentials never reach scrollback or agent transcripts through config get/show;
+  // fails_when=a nested camelCase secret (storage.secretAccessKey) prints in the clear; why_new=the #3943 pins cover
+  // only flat snake_case keys; seam=runConfig with a file-plane storage object; no_claim=redaction of --raw output.
+  const SECRET = 'minio-test7346-secret-value';
+  const KEY_ID = 'minio-test7346-key-id';
+  const storage = { backend: 's3', bucket: 'brain-files', endpoint: 'http://127.0.0.1:9000', accessKeyId: KEY_ID, secretAccessKey: SECRET };
+
+  async function runShow(): Promise<string> {
+    const logs: string[] = [];
+    const logSpy = spyOn(console, 'log').mockImplementation((...a: unknown[]) => { logs.push(a.join(' ')); });
+    const errSpy = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await withEnv({ GBRAIN_HOME: home }, () => runConfig(stubEngine({}), ['show']));
+    } finally {
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+    return logs.join('\n');
+  }
+
+  test('get storage masks the nested credentials and keeps the other fields', async () => {
+    writeFileConfig({ engine: 'pglite', storage });
+    const { logs, errs, exit } = await runGet({}, 'storage');
+    expect(exit).toBeNull();
+    const out = logs.join('\n');
+    expect(out).not.toContain(SECRET);
+    expect(out).not.toContain(KEY_ID);
+    expect(errs.join('\n')).not.toContain(SECRET);
+    expect(JSON.parse(out)).toEqual({ ...storage, accessKeyId: '***', secretAccessKey: '***' });
+  });
+
+  test('get storage.secretAccessKey prints ***; --raw still prints the value', async () => {
+    writeFileConfig({ engine: 'pglite', storage });
+    expect((await runGet({}, 'storage.secretAccessKey')).logs).toEqual(['***']);
+    expect((await runGet({}, 'storage.secretAccessKey', { after: ['--raw'] })).logs).toEqual([SECRET]);
+  });
+
+  test('show masks the nested credentials', async () => {
+    writeFileConfig({ engine: 'pglite', storage });
+    const out = await runShow();
+    expect(out).toContain('brain-files');
+    expect(out).not.toContain(SECRET);
+    expect(out).not.toContain(KEY_ID);
+  });
+});
+
+describe('GST-3449 — config get on a registered key left at its default', () => {
+  test('a write switch with no value prints its default and says it is unset', async () => {
+    writeFileConfig({ engine: 'pglite' });
+    const { logs, errs, exit } = await withEnv({ GBRAIN_SINGLE_CONSUMER: undefined }, () => runGet({}, 'persistence.single_consumer'));
+    expect(exit).toBeNull();
+    expect(logs).toEqual(['false']);
+    expect(errs.join('\n')).toContain('[config] source: built-in default (unset; GBRAIN_SINGLE_CONSUMER or gbrain config set persistence.single_consumer <value> overrides it)');
+    expect(errs.join('\n')).not.toContain('Config key not found');
+  });
+
+  test('the env override is the value in effect while the key is unset, and a set value still wins', async () => {
+    writeFileConfig({ engine: 'pglite' });
+    const env = await withEnv({ GBRAIN_SINGLE_CONSUMER: '1' }, () => runGet({}, 'persistence.single_consumer'));
+    expect(env.logs).toEqual(['true']);
+    expect(env.errs.join('\n')).toContain('GBRAIN_SINGLE_CONSUMER env (the config key is unset)');
+    const set = await withEnv({ GBRAIN_SINGLE_CONSUMER: undefined }, () => runGet({ 'persistence.single_consumer': 'true' }, 'persistence.single_consumer'));
+    expect(set.logs).toEqual(['true']);
+    expect(set.errs.join('\n')).toContain('db plane');
+  });
+
+  test('a preparation budget and a terminal-failure threshold print their defaults', async () => {
+    writeFileConfig({ engine: 'pglite' });
+    expect((await runGet({}, 'persistence.sync_preparation_ms')).logs).toEqual(['120000']);
+    expect((await runGet({}, 'persistence.terminal_failures.window_days')).logs).toEqual(['7']);
+  });
+
+  test('an unset key the runtime derives from its siblings prints the derived value, not the constant', async () => {
+    writeFileConfig({ engine: 'pglite' });
+    const window = await runGet({ 'persistence.receipt_retention_days': '3' }, 'persistence.terminal_failures.window_days');
+    expect(window.logs).toEqual(['3']);
+    expect(window.errs.join('\n')).toContain('capped at the 3-day receipt retention');
+    expect((await runGet({ 'persistence.sync_preparation_ms': '900000' }, 'persistence.preparation_ceiling_ms')).logs).toEqual(['930000']);
+  });
+
+  test('a known key with no machine-readable default stays not-found, naming it as known; an unknown key is unchanged', async () => {
+    writeFileConfig({ engine: 'pglite' });
+    const known = await runGet({}, 'loops.owner_addresses');
+    expect(known.exit).toBe(1);
+    expect(known.errs.join('\n')).toContain('loops.owner_addresses is a known key with no value set');
+    expect(known.errs.join('\n')).toContain('Config key not found: loops.owner_addresses');
+    const unknown = await runGet({}, 'no_such.key_example');
+    expect(unknown.exit).toBe(1);
+    expect(unknown.logs).toEqual([]);
+    expect(unknown.errs.join('\n')).not.toContain('known key');
+    expect(unknown.errs.join('\n')).toContain('Config key not found: no_such.key_example');
   });
 });

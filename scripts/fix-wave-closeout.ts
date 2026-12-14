@@ -15,10 +15,11 @@
  * issue number or an already-closed PR on a Supersedes line is harmless. The
  * comment is keyed by COMMENT_MARKER, so a re-run never comments twice.
  *
- * The workflow runs on pull_request_target, so this file and the workflow come
- * from the default branch. It reads only the event payload and the REST API; it
- * never checks out or runs PR code, and imports nothing outside the runtime so
- * the workflow can sparse-check-out this one file.
+ * The workflow runs on pull_request (closed) only after a same-repo PR merges
+ * into master, and sparse-checks-out this file explicitly from ref: master. It
+ * reads only the event payload and the REST API; it never checks out or runs PR
+ * code, and imports nothing outside the runtime so the workflow can
+ * sparse-check-out this one file.
  *
  *   bun scripts/fix-wave-closeout.ts [--event <payload.json>] [--dry-run]
  *
@@ -76,13 +77,13 @@ export function isMergedWave(event: CloseoutEvent): boolean {
 
 export function closeoutMessage(handle: string, wave: number, waveTitle: string, credited: boolean): string {
   const credit = credited
-    ? ` with credit to you: the wave says \`Contributed by @${handle}\` and carries a \`Co-Authored-By:\` trailer.`
+    ? ` with credit to you: that PR says \`Contributed by @${handle}\` and carries a \`Co-Authored-By:\` trailer.`
     : '.';
   return [
     COMMENT_MARKER,
-    `Thank you, @${handle}. Fix-wave PR #${wave} (${waveTitle}) merged into master and supersedes this PR, so the change it proposed has landed there${credit}`,
+    `Thank you, @${handle}. Pull request #${wave} (${waveTitle}) merged into master and supersedes this PR, so the change it proposed has landed there${credit}`,
     '',
-    `I'm closing this PR because nothing is left for it to land, not because anything was wrong with it. If part of it didn't make it into #${wave}, reply here with what's missing and the next fix wave will pick it up.`,
+    `I'm closing this PR because nothing is left for it to land, not because anything was wrong with it. If part of it didn't make it into #${wave}, reply here with what's missing and why it matters.`,
     '',
     'This comment comes from the fix-wave closeout workflow.',
   ].join('\n');

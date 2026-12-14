@@ -20,6 +20,7 @@ import { assertManagedFilesystemWrite } from '../core/persistence/filesystem-gua
 
 import { existsSync, readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
   addAliasToType,
@@ -29,6 +30,7 @@ import {
   addTypeToPack,
   invalidatePackCache,
   loadActivePack,
+  loadActivePackForEngine,
   loadResolvedPackByName,
   removeAliasFromType,
   removeLinkTypeFromPack,
@@ -119,7 +121,8 @@ function printHelp(): void {
 Inspection:
   active                  Show resolved pack + which tier provided it
   list                    List installed packs (bundled + ~/.gbrain/schema-packs/)
-  show [<pack>]           Pretty-print a manifest (default: active pack)
+  show [<pack>] [--source <id>]
+                          Pretty-print a manifest (default: active pack, or that source's)
   validate [<pack>]       Validate manifest shape against the v1 schema
   graph                   Show type/primitive graph with link-verb edges
   lint [<pack>]           Lint a pack for duplicates, dangling refs, etc.
@@ -243,9 +246,9 @@ async function runShow(args: string[]): Promise<void> {
   // consumer migration + deletion deferred to v0.39.1 to avoid breaking
   // synthesize/patterns/filing-audit/check-resolvable mid-wave.
   const asFilingRules = args.includes('--as-filing-rules');
-  const jsonFlag = args.includes('--json') || asFilingRules;
-  const packArg = args.find((a) => !a.startsWith('--'));
-  const packName = packArg;
+  const { json, source, positional } = parseFlags(args);
+  const jsonFlag = json || asFilingRules;
+  const packName = positional.find((a) => !a.startsWith('--'));
   let manifest;
   if (packName) {
     const path = packPathByName(packName);
@@ -257,7 +260,9 @@ async function runShow(args: string[]): Promise<void> {
     manifest = loadPackFromFile(path);
   } else {
     const cfg = loadConfig();
-    const pack = await loadActivePack({ cfg, remote: false, dbConfig: await readDbSchemaPackConfig(cfg) });
+    const pack = source && cfg
+      ? await withConnectedEngine((engine) => loadActivePackForEngine(engine, { remote: false, sourceId: source }))
+      : await loadActivePack({ cfg, remote: false, dbConfig: await readDbSchemaPackConfig(cfg), sourceId: source });
     manifest = pack.manifest;
   }
   if (asFilingRules) {
@@ -405,7 +410,7 @@ function packPathByName(name: string): string | null {
     const asset = bundledPackPath(name);
     if (asset) return asset;
     // Resolve bundled YAML — import.meta fallback, try a few locations.
-    const here = dirname(new URL(import.meta.url).pathname);
+    const here = dirname(fileURLToPath(import.meta.url));
     const candidates = [
       join(here, '..', 'core', 'schema-pack', 'base', `${name}.yaml`),
       join(here, '..', '..', 'src', 'core', 'schema-pack', 'base', `${name}.yaml`),
@@ -1149,7 +1154,7 @@ function runReloadCmd(args: string[]): void {
 }
 
 async function runAddTypeCmd(args: string[]): Promise<void> {
-  const { json } = parseFlags(args);
+  const json = parseFlags(args).json || args.includes('--json=true');
   const { parseAddTypeArgs, NO_PREFIX_NOTE } = await import('./schema-add-type.ts');
   let parsed: import('./schema-add-type.ts').AddTypeArgs;
   try {

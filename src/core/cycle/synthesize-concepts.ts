@@ -20,19 +20,14 @@
 //      For T3/T4: deterministic stub narrative.
 //   6. Write concept-typed pages with the synthesis mode made explicit.
 
-import type { BrainEngine, LinkBatchInput } from '../engine.ts';
+import type { BrainEngine, PageSnapshot } from '../engine.ts';
 import { resolveModel } from '../model-config.ts';
 import type { PhaseResult } from '../cycle.ts';
 import type { ProgressReporter } from '../progress.ts';
 import { writeReceipt } from '../extract/receipt-writer.ts';
-import { upsertExtractRollup } from '../extract/rollup-writer.ts';
-import { chat as gatewayChat, isAvailable, isThinkingModel, THINKING_MODEL_MAX_OUTPUT_TOKENS } from '../ai/gateway.ts';
+import { providerHaltReason, upsertExtractRollup } from '../extract/rollup-writer.ts';
+import { chat as gatewayChat, isThinkingModel, THINKING_MODEL_MAX_OUTPUT_TOKENS } from '../ai/gateway.ts';
 import { createGlobalLlmHaltTracker, haltedClassOf, type GlobalLlmErrorClass } from '../ai/errors.ts';
-// #2163: concept pages route through importFromContent (the same
-// parse→chunk→embed pipeline put_page uses) instead of a bare engine.putPage,
-// so they land in the retrieval surface (content_chunks + embeddings) where
-// source-boost's 1.3× 'concepts/' weighting can actually reach them.
-import { importFromContent } from '../import-file.ts';
 import { canonicalLookup, type ModelPricing } from '../model-pricing.ts';
 import { priceFor, type PricingOverrides } from '../budget/reservation-cost.ts';
 import { loadPricingOverrides } from '../budget/budget-tracker.ts';
@@ -42,14 +37,15 @@ import { slugifySegment } from '../sync.ts';
 import { validatePageSlug } from '../ops/context.ts';
 import { privatePagesFilterFragment, strictestVisibility, type Visibility } from '../search/private-visibility.ts';
 import { maintenancePreflight } from '../persistence/prepared-maintenance.ts';
-import { derivedWriteThrough } from './derived-write-through.ts';
+import { derivedWriteThrough, reportDerivedWriteThrough } from './derived-write-through.ts';
 import { addSpellingRedirects, canonicalConceptStem, loadConceptRedirects, loadLiveConceptStems } from './concept-redirects.ts';
-import {
-  addManagedProvenanceLinks, CONCEPT_DEFERRAL_CODES, CONCEPT_HOLD_CODES, publishClassicConcept, publishManagedConcept, stripFenceSections,
-} from './concept-publication.ts';
+import { conceptProvenanceCovers, conceptPublicationHold, conceptPublishesDatabaseOnly, stripFenceSections } from './concept-publication.ts';
+import { conceptWriter, type ConceptWrite } from './concept-writes.ts';
+import { heldConceptRebuild, keptReason, submitHeldConceptPurge, type ConceptRebuild, type RebuildKept } from '../persistence/concept-rebuild.ts';
 import { readPhaseConfigNumber, SYNTHESIZE_CONCEPTS_BUDGET_KEY, SYNTHESIZE_CONCEPTS_DEFAULT_BUDGET_USD } from './phase-config-values.ts';
 import { ConceptRetryBound, MAX_CONCEPT_ATTEMPTS } from './concept-retry-bound.ts';
 import { ConceptDriftSkips } from '../persistence/drift-conflicts.ts';
+import { throwIfAborted } from '../abort-check.ts';
 
 // Miss policy for the shared resolver (`priceFor`: operator overrides, the
 // claude-cli → Anthropic sibling, canonical rows): assume Sonnet-tier
@@ -135,10 +131,15 @@ export interface SynthesizeConceptsOpts {
    * `heartbeat()`; cycle.ts owns start/finish.
    */
   progress?: ProgressReporter;
+  /**
+   * #7986: the cycle's abort signal (job timeout or cancel, lock loss). Handed to the model call and checked
+   * before each concept's spend and publication, so an aborted run publishes no further concept page.
+   */
+  signal?: AbortSignal;
   /** Test seam: alternative chat function. */
   _chat?: typeof gatewayChat;
   /** Test seam: skip DB query; cluster these atoms directly. */
-  _atoms?: Array<{ id?: number; slug: string; concept_refs: string[]; body: string; title: string; visibility?: Visibility }>;
+  _atoms?: Array<{ id?: number; slug: string; concept_refs: string[]; body: string; title: string; visibility?: Visibility; revision?: string }>;
 }
 
 interface AtomGroup {
@@ -149,6 +150,8 @@ interface AtomGroup {
   atomMembers: Array<number | string>;
   atomTitles: string[];
   atomBodies: string[];
+  /** #9653: each member's knowledge_revision when its body was read (a held concept's rebuild refuses if it moved). */
+  atomRevisions: Array<string | undefined>;
   /** #5525: strictest effective visibility of the member atoms. */
   visibility: Visibility;
   tier: 'T1' | 'T2' | 'T3' | 'T4';
@@ -174,13 +177,14 @@ async function loadConceptAtoms(engine: BrainEngine, sourceId: string): Promise<
       slug: string;
       title: string;
       compiled_truth: string;
+      revision: string;
       frontmatter: { concepts?: string[]; imported_from?: string };
       private: boolean;
     }>(
       // Codex P2: scoped to the cycle source — the provenance edges below
       // are pinned to it, so a brain-global scan grouped same-slug atoms
       // from OTHER sources into this source's concepts.
-      `SELECT id, slug, title, compiled_truth, frontmatter, NOT (${privatePagesFilterFragment('pages')}) AS private
+      `SELECT id, slug, title, compiled_truth, knowledge_revision::text AS revision, frontmatter, NOT (${privatePagesFilterFragment('pages')}) AS private
          FROM pages
         WHERE type = 'atom'
           AND source_id = $1
@@ -195,6 +199,7 @@ async function loadConceptAtoms(engine: BrainEngine, sourceId: string): Promise<
         slug: r.slug,
         title: r.title,
         body: r.compiled_truth,
+        revision: r.revision,
         concept_refs: r.frontmatter!.concepts!,
         visibility: r.private ? 'private' as const : 'world' as const,
       }));
@@ -202,6 +207,19 @@ async function loadConceptAtoms(engine: BrainEngine, sourceId: string): Promise<
     // No atoms table or query failed — phase no-ops cleanly.
     return [];
   }
+}
+
+/** #9653: the rebuild of a held concept tombstone, or null; a held concept kept hidden is added to `kept` with why. */
+async function conceptRebuildFor(engine: BrainEngine, sourceId: string, snapshot: PageSnapshot, group: AtomGroup, dryRun: boolean,
+  kept: RebuildKept[]): Promise<ConceptRebuild | null> {
+  const held = dryRun ? null : await heldConceptRebuild(engine, sourceId, snapshot, group.atomSlugs, group.atomRevisions, group.visibility);
+  if (held && 'kept' in held) kept.push(held.kept);
+  return held && 'rebuild' in held ? held.rebuild : null;
+}
+
+function resolveConceptCreated(prior: { frontmatter?: Record<string, unknown>; created_at?: Date } | null | undefined, synthesizedAt: string): string {
+  if (typeof prior?.frontmatter?.created === 'string' && prior.frontmatter.created.trim()) return prior.frontmatter.created;
+  return prior?.created_at instanceof Date ? prior.created_at.toISOString() : synthesizedAt;
 }
 
 export async function runPhaseSynthesizeConcepts(
@@ -224,14 +242,15 @@ export async function runPhaseSynthesizeConcepts(
 
   // 2. Group atoms by concept stem (#6161 human redirects, then #5965 spelling folds; see resolveAtomConceptStems); one atom counts once per concept.
   const { atomStems, foldedSpellings } = await resolveAtomConceptStems(engine, opts.sourceId ?? 'default', atoms);
-  const groups = new Map<string, { slugs: string[]; members: Array<number | string>; titles: string[]; bodies: string[]; visibilities: Visibility[] }>();
+  const groups = new Map<string, { slugs: string[]; members: Array<number | string>; titles: string[]; bodies: string[]; revisions: Array<string | undefined>; visibilities: Visibility[] }>();
   for (const [i, atom] of atoms.entries()) {
     for (const conceptSlug of atomStems[i]!) {
-      const existing = groups.get(conceptSlug) ?? { slugs: [], members: [], titles: [], bodies: [], visibilities: [] };
+      const existing = groups.get(conceptSlug) ?? { slugs: [], members: [], titles: [], bodies: [], revisions: [], visibilities: [] };
       existing.slugs.push(atom.slug);
       existing.members.push(atom.id ?? atom.slug);
       existing.titles.push(atom.title);
       existing.bodies.push(atom.body);
+      existing.revisions.push(atom.revision);
       // An atom with no recorded visibility is private (derived pages fail closed).
       existing.visibilities.push(atom.visibility ?? 'private');
       groups.set(conceptSlug, existing);
@@ -251,6 +270,7 @@ export async function runPhaseSynthesizeConcepts(
       atomMembers: data.members,
       atomTitles: data.titles,
       atomBodies: data.bodies,
+      atomRevisions: data.revisions,
       visibility: strictestVisibility(data.visibilities),
       tier,
     });
@@ -339,9 +359,14 @@ export async function runPhaseSynthesizeConcepts(
   // a held concept cannot be republished without losing canonical material.
   const publicationDeferred: Array<{ concept: string; reason: string }> = [];
   const publicationHeld: Array<{ concept: string; reason: string }> = [];
+  const publicationPending: Array<{ concept: string; reason: string }> = [];
   const skippedHumanOwned: string[] = [];
   const skippedDeleted: string[] = [];
+  const rebuilds: ConceptWrite[] = [];
+  const rebuildDeferred: Array<{ concept: string; reason: string }> = [];
+  const rebuildKept: RebuildKept[] = [];
   const skippedUnchanged: string[] = [];
+  const provenanceRestored: string[] = [];
   const rehashed: string[] = [];
   const keptExistingNarrative: string[] = [];
   const pricingOverrides = await loadPricingOverrides(engine);
@@ -350,13 +375,34 @@ export async function runPhaseSynthesizeConcepts(
   const skippedRetryBound: string[] = [];
   const driftSkips = await ConceptDriftSkips.load(engine, opts.sourceId ?? 'default', !!maintenance?.binding, !!opts.dryRun);
   const skippedFileDrift = driftSkips.skipped;
+  const src = opts.sourceId ?? 'default';
+  const countWritten = () => {
+    conceptsWritten++;
+    // v0.41.19.0 (T4): one tick per concept group with running count.
+    opts.progress?.tick(1, `${conceptsWritten} concepts`);
+  };
+  const writer = conceptWriter({ engine, maintenance, sourceId: src, importSourceId: opts.sourceId, brainDir: opts.brainDir, writeThrough: conceptFiles !== null,
+    retries, publicationDeferred, publicationHeld, publicationPending, linkWarnings, written: countWritten });
+  // #7986: an aborted run publishes nothing more, but keeps the retry counters and the spend of the calls it finished.
+  const stopIfAborted = async (): Promise<void> => {
+    if (!opts.signal?.aborted) return;
+    if (!opts.dryRun) {
+      await retries.save(engine);
+      await upsertExtractRollup(engine, { kind: 'concepts', source_id: src, cost_delta: estimatedSpendUsd });
+    }
+    throwIfAborted(opts.signal, 'synthesize_concepts');
+  };
   for (const group of atomGroups) {
+    await stopIfAborted();
     const conceptSlug = `concepts/${group.conceptSlug}`;
     // A concept page this phase did not write belongs to a human (or another
     // writer). Check before any spend; never replace its body.
     const existingSnapshot = await engine.readPageSnapshot(conceptSlug, { sourceId: opts.sourceId ?? 'default', includeDeleted: true });
-    if (existingSnapshot?.page.deleted_at) { skippedDeleted.push(conceptSlug); continue; } // #6161: a deleted concept is never resurrected
-    const existing = existingSnapshot?.page ?? null;
+    // #6161: a deleted concept is never resurrected, except (#9653) one hidden only by an input purge and carrying nothing
+    // stated: after the model call its tombstone is purged and a fresh page written from the current members (concept-rebuild.ts).
+    const rebuild = existingSnapshot?.page.deleted_at ? await conceptRebuildFor(engine, src, existingSnapshot, group, !!opts.dryRun, rebuildKept) : null;
+    if (existingSnapshot?.page.deleted_at && !rebuild) { skippedDeleted.push(conceptSlug); continue; }
+    const existing = rebuild ? null : existingSnapshot?.page ?? null;
     if (existing && !String(existing.frontmatter?.synthesized_by ?? '').startsWith('synthesize_concepts')) {
       skippedHumanOwned.push(conceptSlug);
       continue;
@@ -372,18 +418,32 @@ export async function runPhaseSynthesizeConcepts(
       .digest('hex').slice(0, 16);
     const narrativeBodies = group.atomBodies.map(stripFenceSections);
     const hashFor = (model: string): string => hashOf(model, narrativeBodies);
-    const memberHash = hashFor(synthModel);
+    // #7269: a T3 narrative is the deterministic template, which never calls the model, so its hash leaves the model out.
+    const hashModel = group.tier === 'T1' || group.tier === 'T2' ? synthModel : '';
+    const memberHash = hashFor(hashModel);
     const priorMode = existing?.frontmatter?.synthesis_mode;
     const realNarrative = priorMode === 'llm' || priorMode === 'deterministic_tier';
-    if (existing?.frontmatter?.member_hash === memberHash && realNarrative) {
+    // #7269: rewriting a deterministic page to the template it already holds, at a visibility it already has, would
+    // publish nothing new (a page hashed with the model before the fix keeps its body and is not rewritten).
+    const priorVisibility: Visibility = existing?.frontmatter?.visibility === 'private' ? 'private' : 'world';
+    if ((existing?.frontmatter?.member_hash === memberHash && realNarrative)
+      || (hashModel === '' && priorMode === 'deterministic_tier' && strictestVisibility([group.visibility, priorVisibility]) === priorVisibility
+        && stripFenceSections(existing!.compiled_truth).trim() === deterministicNarrative(group).trim())) {
       skippedUnchanged.push(conceptSlug);
+      // #7548: the cache skips the model, not the member provenance an unchanged concept may have lost.
+      if (!opts.dryRun && !await conceptProvenanceCovers(engine, src, conceptSlug, group.atomSlugs)) {
+        await writer.restoreProvenance({ concept: group.conceptSlug, conceptSlug, atomSlugs: group.atomSlugs, revision: existingSnapshot!.revision });
+        provenanceRestored.push(conceptSlug);
+      }
       continue;
     }
     // #6643 (B1): a drifted concept would only add a conflict receipt per publication; checked live before any spend.
-    if (await driftSkips.skip(conceptSlug, existingSnapshot)) continue;
+    if (!rebuild && !conceptPublishesDatabaseOnly(conceptSlug, existingSnapshot, opts.brainDir) && await driftSkips.skip(conceptSlug, existingSnapshot)) continue;
+    const held = existing && conceptPublicationHold(existing); // checked before any spend
+    if (held) { publicationHeld.push({ concept: group.conceptSlug, reason: held }); continue; }
     // A page hashed by the pre-D-N3 formula (full atom bodies) whose inputs are
     // provably unchanged keeps its narrative: only the hash is rewritten, no spend.
-    const grandfathered = realNarrative && existing?.frontmatter?.member_hash === hashOf(synthModel, group.atomBodies);
+    const grandfathered = realNarrative && existing?.frontmatter?.member_hash === hashOf(hashModel, group.atomBodies);
     if (!grandfathered) tierCounts[group.tier]++;
     let narrative: string;
     let synthesisMode: ConceptSynthesisMode, unverifiedClaims: UnverifiedClaim[] = [];
@@ -419,6 +479,7 @@ export async function runPhaseSynthesizeConcepts(
               },
             ],
             maxTokens: synthMaxOutputTokens,
+            abortSignal: opts.signal,
           });
           // Post-await yield (T3): the LLM call is the main TTL hazard
           // codex flagged. Throttle inside maybeYield bounds the actual
@@ -437,7 +498,6 @@ export async function runPhaseSynthesizeConcepts(
             ({ narrative, unverified: unverifiedClaims } = await groundConceptNarrative(engine, text, group));
             synthesisMode = 'llm';
             if (result.fallbackFrom) fallbackWriter = result.model;
-            retries.succeed(`${opts.sourceId ?? 'default'}:${conceptSlug}`);
           } else {
             failures.push({ concept: group.conceptSlug, error: stopped ? `output stopped before the end (stopReason=${result.stopReason})` : 'empty model response' });
             narrative = deterministicNarrative(group);
@@ -445,6 +505,7 @@ export async function runPhaseSynthesizeConcepts(
             retries.fail(`${opts.sourceId ?? 'default'}:${conceptSlug}`, memberHash);
           }
         } catch (err) {
+          await stopIfAborted();
           const msg = err instanceof Error ? err.message : String(err);
           // #3044 adoption: a whole-run LLM outage must not overwrite
           // existing concept pages with error_fallback stub narratives.
@@ -477,17 +538,25 @@ export async function runPhaseSynthesizeConcepts(
       keptExistingNarrative.push(conceptSlug);
       continue;
     }
+    // #9653: a failed synthesis never rebuilds a held concept; it stays hidden and held for the next cycle.
+    if (rebuild && synthesisMode !== 'llm' && synthesisMode !== 'deterministic_tier') { rebuildDeferred.push({ concept: conceptSlug, reason: 'the synthesis did not produce a narrative; retried next run' }); continue; }
     if (!grandfathered) synthesisModeCounts[synthesisMode]++;
 
+    await stopIfAborted();
     if (!opts.dryRun) {
+      // #9653: managed, the tombstone's retention purge commits before the fresh page is queued; otherwise nothing more is written.
+      const purged = rebuild && maintenance ? await submitHeldConceptPurge(engine, maintenance, src, conceptSlug, rebuild) : true;
+      if (purged !== true) { rebuildDeferred.push({ concept: conceptSlug, reason: purged }); continue; }
       // #5525: tighten-only — a concept already private stays private.
-      const prior = await engine.getPage(conceptSlug, { sourceId: opts.sourceId ?? 'default' });
+      const prior = rebuild ? null : await engine.getPage(conceptSlug, { sourceId: src });
       const visibility = strictestVisibility([group.visibility, prior?.frontmatter?.visibility === 'private' ? 'private' : 'world']);
       // #2163: serialize to markdown and import via the canonical pipeline so
       // the page is chunked (+ embedded when a provider is configured) —
       // mirrors put_page's isAvailable('embedding') → noEmbed gate.
       const synthesizedAt = grandfathered ? String(existing!.frontmatter.synthesized_at ?? new Date().toISOString()) : new Date().toISOString();
+      const created = resolveConceptCreated(prior, synthesizedAt);
       const synthesized = (pageVisibility: Visibility) => ({
+        created,
         tier: group.tier,
         mention_count: group.atomTitles.length,
         composite_score: group.atomTitles.length,
@@ -497,90 +566,26 @@ export async function runPhaseSynthesizeConcepts(
         synthesized_by: 'synthesize_concepts-v0.41',
         visibility: pageVisibility, ...(unverifiedClaims.length ? { unverified_claims: unverifiedClaims.map(c => ({ ...c, sources: ['member atoms'], detected_at: synthesizedAt.slice(0, 10) })) } : {}),
       });
-      // Each managed publication is bound to the revision the narrative was
-      // synthesized from, then to the previous publication's result.
-      let conceptRevision = existingSnapshot?.revision ?? null;
-      // Unmanaged: the narrative the page held when synthesis started; a
-      // different narrative under the page lock defers the concept (D-N3).
-      let baseline = existing?.compiled_truth ?? '';
-      const publish = async (pageVisibility: Visibility): Promise<void> => {
-        if (maintenance) {
-          conceptRevision = await publishManagedConcept(engine, maintenance, conceptSlug, synthesized(pageVisibility), narrative,
-            conceptRevision, opts.brainDir, group.atomMembers);
-          return;
-        }
-        // #4416: target the cycle's resolved source, not the 'default' literal.
-        baseline = await publishClassicConcept(engine, conceptSlug, opts.sourceId ?? 'default', synthesized(pageVisibility), narrative,
-          baseline, { writeThrough: conceptFiles !== null, members: group.atomMembers, importPage: (markdown, beforeCommit) => importFromContent(engine, conceptSlug, markdown, {
-            noEmbed: !isAvailable('embedding'), sourceId: opts.sourceId, preserveGateMarkers: true, beforeCommit,
-          }) });
-      };
-      // A publication that lost a revision race or would lose canonical
-      // material is recorded and skipped; any other error stops the phase.
-      const publishOrRecord = async (pageVisibility: Visibility): Promise<boolean> => {
-        try { await publish(pageVisibility); return true; } catch (err) {
-          const code = (err as { code?: unknown }).code;
-          if (typeof code !== 'string') throw err;
-          const reason = `${code}: ${(err as Error).message}`;
-          if (CONCEPT_DEFERRAL_CODES.has(code)) publicationDeferred.push({ concept: group.conceptSlug, reason });
-          else if (CONCEPT_HOLD_CODES.has(code)) publicationHeld.push({ concept: group.conceptSlug, reason });
-          else throw err;
-          return false;
-        }
-      };
       // #5525: a world concept stays private until every member's provenance
       // edge is durable, because a later private flip reaches it through them.
-      if (!await publishOrRecord('private')) continue;
-      // #4589: bank concept<->member-atom provenance edges. The prompt forbids
-      // enumerating atoms in the body and no frontmatter field maps to a link
-      // verb, so without this every concept page lands with zero edges (graph
-      // orphan). Dedicated link_source keeps reconcile passes from pruning
-      // them; both endpoints sit in the cycle's source (an atom living in
-      // another source drops out of the batch JOIN — no cross-source edge).
-      // ON CONFLICT DO NOTHING makes re-runs idempotent, so a failure here is
-      // best-effort: recorded as a warn, the page write stands. Mirrors #3961.
-      const src = opts.sourceId ?? 'default';
-      const provenanceLinks: LinkBatchInput[] = [...new Set(group.atomSlugs)].flatMap((atomSlug) => [
-        { from_slug: conceptSlug, to_slug: atomSlug, link_type: 'synthesized_from', link_source: 'concept-provenance', context: 'member atom', from_source_id: src, to_source_id: src },
-        { from_slug: atomSlug, to_slug: conceptSlug, link_type: 'synthesizes', link_source: 'concept-provenance', context: 'concept synthesized from this atom', from_source_id: src, to_source_id: src },
-      ]);
-      try {
-        const inserted = maintenance ? await addManagedProvenanceLinks(engine, src, provenanceLinks)
-          : await engine.addLinksBatch(provenanceLinks, { auditSite: 'cycle.synthesize_concepts.provenance' }); // gbrain-allow-direct-insert: concept-provenance edges derived from the synthesis itself (no markdown body to reconcile from)
-        // Zero rows back with edges requested means every member atom fell
-        // out of the batch JOIN (not in this source) — unless a prior run
-        // already banked them (ON CONFLICT DO NOTHING also returns 0). A
-        // silent 'ok' here is a graph orphan with a clean receipt.
-        if (inserted === 0 && provenanceLinks.length > 0) {
-          const banked = (await engine.getLinks(conceptSlug, { sourceId: src }))
-            .some((l) => l.link_source === 'concept-provenance');
-          if (!banked) {
-            linkWarnings.push({ concept: group.conceptSlug, warning: `provenance links: 0 of ${provenanceLinks.length} edges landed (member atoms not in source '${src}'?)` });
-          }
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        linkWarnings.push({ concept: group.conceptSlug, warning: `provenance links failed: ${msg}` });
-        console.error(`[synthesize_concepts] provenance links failed for ${conceptSlug} (non-fatal): ${msg}`);
-      }
-      if (visibility === 'world') {
-        const members = [...new Set(group.atomSlugs)];
-        const [{ linked }] = await engine.executeRaw<{ linked: number }>(`SELECT COUNT(DISTINCT a.slug)::int AS linked FROM links l
-          JOIN pages c ON c.id=l.from_page_id JOIN pages a ON a.id=l.to_page_id
-          WHERE c.source_id=$1 AND c.slug=$2 AND a.slug=ANY($3::text[]) AND l.link_source='concept-provenance' AND l.link_type='synthesized_from'`,
-        [src, conceptSlug, members]);
-        if (Number(linked) === members.length && !await publishOrRecord('world')) continue;
-      }
-    }
-    conceptsWritten++;
-    // v0.41.19.0 (T4): one tick per concept group with running count.
-    opts.progress?.tick(1, `${conceptsWritten} concepts`);
+      // GBRA-60: one whose edges already cover every member publishes once, at
+      // world, so a strict source never commits an intermediate private page.
+      const covered = !rebuild && visibility === 'world' && await conceptProvenanceCovers(engine, src, conceptSlug, group.atomSlugs);
+      const write: ConceptWrite = { concept: group.conceptSlug, conceptSlug, atomSlugs: group.atomSlugs, atomMembers: group.atomMembers, visibility, covered, synthesisMode, synthesized, narrative,
+        revision: rebuild ? null : existingSnapshot?.revision ?? null, baseline: existing?.compiled_truth ?? '', ...(rebuild ? { rebuild: maintenance ? { purgedMembers: rebuild.members } : rebuild } : {}) };
+      if (rebuild) rebuilds.push(write);
+      // GBRA-60: a managed run's concepts publish in batches (concept-writes.ts), each one publication group on Postgres.
+      await stopIfAborted();
+      await (maintenance ? writer.queue(write) : writer.publish(write));
+    } else countWritten();
 
     // v0.41.19.0 (T3): replaced bare per-iteration fire with throttled
     // helper. Same hook, same cycle-lock refresh effect, just at the
     // right cadence (30s instead of every-group).
     await maybeYield();
   }
+  await stopIfAborted();
+  if (maintenance) await writer.flush();
 
   // v0.42 Wave B3: receipt + rollup for synthesize_concepts. Receipt/rollup
   // carry the cycle's resolved source (#4416, opts.sourceId); 'default'
@@ -619,14 +624,16 @@ export async function runPhaseSynthesizeConcepts(
       kind: 'concepts',
       source_id: opts.sourceId ?? 'default',
       cost_delta: estimatedSpendUsd,
-      round_completed_delta: failures.length === 0 && publicationDeferred.length === 0 && publicationHeld.length === 0 ? 1 : 0,
-      halt_delta: failures.length > 0 ? 1 : 0, halt_reason: 'item_error',
+      round_completed_delta: failures.length === 0 && publicationDeferred.length === 0 && publicationHeld.length === 0 && publicationPending.length === 0 ? 1 : 0,
+      halt_delta: failures.length > 0 ? 1 : 0, halt_reason: providerHaltReason(abortedGlobalError) ?? 'item_error',
     });
   }
 
-  return {
+  const rebuilt = rebuilds.filter(write => write.rebuilt).map(write => write.conceptSlug);
+  return reportDerivedWriteThrough({
     phase: 'synthesize_concepts',
-    status: failures.length > 0 || linkWarnings.length > 0 || publicationDeferred.length > 0 || publicationHeld.length > 0 || skippedFileDrift.length > 0 ? 'warn' : 'ok',
+    status: failures.length > 0 || linkWarnings.length > 0 || publicationDeferred.length > 0 || publicationHeld.length > 0 || publicationPending.length > 0
+      || skippedFileDrift.length > 0 ? 'warn' : 'ok',
     duration_ms: 0,
     summary:
       `synthesize_concepts: ${conceptsWritten} concepts ` +
@@ -634,6 +641,9 @@ export async function runPhaseSynthesizeConcepts(
       (failures.length > 0 ? ` (${failures.length} LLM-failed → template fallback)` : '') +
       (budgetCapped > 0 ? ` (${budgetCapped} over the $${budgetCap.toFixed(2)} budget → template fallback)` : '') +
       (linkWarnings.length > 0 ? ` (${linkWarnings.length} provenance-link warning(s))` : '') +
+      (rebuilt.length > 0 ? ` (${rebuilt.length} hidden by an input purge rebuilt)` : '') +
+      (rebuildDeferred.length > 0 ? ` (${rebuildDeferred.length} hidden by an input purge left hidden for the next run)` : '') +
+      (rebuildKept.length > 0 ? ` (${rebuildKept.length} hidden by an input purge kept hidden: ${rebuildKept.map(keptReason).join('; ')})` : '') +
       (skippedHumanOwned.length > 0 ? ` (${skippedHumanOwned.length} human-owned page(s) left untouched)` : '') +
       (skippedUnchanged.length > 0 ? ` (${skippedUnchanged.length} unchanged)` : '') +
       (rehashed.length > 0 ? ` (${rehashed.length} rehashed without synthesis)` : '') +
@@ -641,6 +651,7 @@ export async function runPhaseSynthesizeConcepts(
       (skippedRetryBound.length > 0 ? ` (${skippedRetryBound.length} skipped after ${MAX_CONCEPT_ATTEMPTS} failed attempts on unchanged members)` : '') +
       (publicationDeferred.length > 0 ? ` (${publicationDeferred.length} publication(s) deferred: page changed, retried next run)` : '') +
       (publicationHeld.length > 0 ? ` (${publicationHeld.length} publication(s) held: existing page needs import/repair)` : '') +
+      (publicationPending.length > 0 ? ` (${publicationPending.length} publication(s) held by the writer (pending or contended), finished later or retried next run)` : '') +
       (skippedFileDrift.length > 0 ? ` (${skippedFileDrift.length} skipped before synthesis: canonical file differs from the database; ${driftActions.join('; ')})` : ''),
     details: {
       concepts_written: conceptsWritten,
@@ -653,7 +664,11 @@ export async function runPhaseSynthesizeConcepts(
       warnings,
       skipped_human_owned: skippedHumanOwned,
       skipped_deleted: skippedDeleted,
+      rebuilt,
+      rebuild_deferred: rebuildDeferred,
+      rebuild_kept: rebuildKept,
       skipped_unchanged: skippedUnchanged,
+      provenance_restored: provenanceRestored,
       rehashed,
       kept_existing_narrative: keptExistingNarrative,
       skipped_retry_bound: skippedRetryBound,
@@ -662,13 +677,14 @@ export async function runPhaseSynthesizeConcepts(
       folded_spellings: foldedSpellings,
       publication_deferred: publicationDeferred,
       publication_held: publicationHeld,
+      publication_pending: publicationPending,
       ...(abortedGlobalError ? { aborted_global_error: abortedGlobalError } : {}),
       estimated_spend_usd: estimatedSpendUsd,
       budget_usd: budgetCap,
       pricing_fallback_models: [...pricingFallbackModels],
       dry_run: opts.dryRun ?? false,
     },
-  };
+  }, conceptFiles, 'concept');
 }
 
 /**

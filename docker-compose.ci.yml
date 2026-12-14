@@ -5,7 +5,7 @@
 # `bun run ci:local:diff` (see scripts/ci-local.sh).
 #
 # All services are pulled as `image:` (no build) so `docker compose pull`
-# refreshes everything. #4479: the bun tag is PINNED (default 1.4.3, matching
+# refreshes everything. #4479: the bun tag is PINNED (default 1.4.4, matching
 # the CI/build bun) instead of floating with `oven/bun:1` — a floating tag
 # resolved to a newer bun than the host and produced container-only behavior
 # skew during release gates. Override per-run with GBRAIN_CI_BUN_TAG (e.g.
@@ -26,13 +26,14 @@
 
 services:
   postgres-1:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
+    shm_size: 1g
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: gbrain_test
     ports:
-      - "${GBRAIN_CI_PG_PORT:-5434}:5432"
+      - "127.0.0.1:${GBRAIN_CI_PG_PORT:-5434}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d gbrain_test"]
       interval: 10s
@@ -42,13 +43,14 @@ services:
       - gbrain-ci-pg-data-1:/var/lib/postgresql/data
 
   postgres-2:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
+    shm_size: 1g
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: gbrain_test
     ports:
-      - "${GBRAIN_CI_PG_PORT_2:-5435}:5432"
+      - "127.0.0.1:${GBRAIN_CI_PG_PORT_2:-5435}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d gbrain_test"]
       interval: 10s
@@ -58,13 +60,14 @@ services:
       - gbrain-ci-pg-data-2:/var/lib/postgresql/data
 
   postgres-3:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
+    shm_size: 1g
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: gbrain_test
     ports:
-      - "${GBRAIN_CI_PG_PORT_3:-5436}:5432"
+      - "127.0.0.1:${GBRAIN_CI_PG_PORT_3:-5436}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d gbrain_test"]
       interval: 10s
@@ -74,13 +77,14 @@ services:
       - gbrain-ci-pg-data-3:/var/lib/postgresql/data
 
   postgres-4:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
+    shm_size: 1g
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: gbrain_test
     ports:
-      - "${GBRAIN_CI_PG_PORT_4:-5437}:5432"
+      - "127.0.0.1:${GBRAIN_CI_PG_PORT_4:-5437}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d gbrain_test"]
       interval: 10s
@@ -118,14 +122,14 @@ services:
       # before the teardown path is even reached.
       IGNORE_STARTUP_PARAMETERS: extra_float_digits,statement_timeout,idle_in_transaction_session_timeout,search_path
     ports:
-      - "${GBRAIN_CI_PGBOUNCER_PORT:-6543}:5432"
+      - "127.0.0.1:${GBRAIN_CI_PGBOUNCER_PORT:-6543}:5432"
     depends_on:
       postgres-1:
         condition: service_healthy
 
   runner:
     # #4479: pinned to the host bun version by default (see header comment).
-    image: oven/bun:${GBRAIN_CI_BUN_TAG:-1.4.3}
+    image: oven/bun:${GBRAIN_CI_BUN_TAG:-1.4.4}
     working_dir: /app
     environment:
       # The bind-mounted checkout may contain private developer test keys.
@@ -156,6 +160,9 @@ services:
       - gbrain-ci-node-modules:/app/node_modules
       - gbrain-ci-admin-node-modules:/app/admin/node_modules
       - gbrain-ci-admin-dist:/app/admin/dist
+      # #6756: the worktree's admin/dist, read-only, outside /app; the runner
+      # copies it into the volume above before building (scripts/ci-hydrate-admin-dist.sh).
+      - ./admin/dist:/ci-src/admin-dist:ro
       # Compiled CLI tests must execute a Linux binary, never a host Mac build.
       - gbrain-ci-bin:/app/bin
       # Warm install cache across runs.

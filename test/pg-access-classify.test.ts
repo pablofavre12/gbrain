@@ -49,6 +49,26 @@ const REASON_SAMPLES: Array<{
     message: new Error('no pg_hba.conf entry for host "1.2.3.4", user "u", database "d", no encryption'),
   },
   {
+    reason: 'tls_cert_untrusted',
+    code: errWithCode('SELF_SIGNED_CERT_IN_CHAIN', 'self signed certificate in certificate chain'),
+    message: new Error('self-signed certificate in certificate chain'),
+  },
+  {
+    reason: 'tls13_unsupported',
+    code: errWithCode('ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION', 'protocol version rejected'),
+    message: new Error('error:1000042e:SSL routines:OPENSSL_internal:TLSV1_ALERT_PROTOCOL_VERSION'),
+  },
+  {
+    reason: 'md5_auth_refused',
+    code: errWithCode('POSTGRES_MD5_AUTH_REFUSED', 'md5 refused'),
+    message: errWithCode('postgres_md5_auth_refused', 'md5 refused'),
+  },
+  {
+    reason: 'channel_binding_required',
+    code: errWithCode('POSTGRES_CHANNEL_BINDING_REQUIRED', 'channel binding required'),
+    message: errWithCode('postgres_channel_binding_required', 'channel binding required'),
+  },
+  {
     reason: 'pool_exhausted',
     code: errWithCode('53300', 'too many connections'),
     message: new Error('Max client connections reached: EMAXCONNSESSION'),
@@ -214,6 +234,14 @@ describe('supabase enrichment', () => {
       expect(d.supabase?.pooler).toBe(true);
       expect(d.supabase?.projectRef).toBe('abc123');
     }
+  });
+
+  it('#8531: dns_failed on a shared pooler host points at local DNS, not a paused project; a direct host keeps the paused hint', () => {
+    const pooler = classifyPgAccessError(errWithCode('ENOTFOUND'), { url: POOLER }).remediation;
+    expect(pooler).toContain("this machine's DNS/network");
+    expect(pooler).not.toContain('paused');
+    const direct = classifyPgAccessError(errWithCode('ENOTFOUND'), { url: 'postgresql://postgres@db.abc123.supabase.co:5432/postgres' }).remediation;
+    expect(direct).toContain('paused');
   });
 
   it('does not flag pausedSuspect on non-pause reasons or non-supabase urls', () => {
