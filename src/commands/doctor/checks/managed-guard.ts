@@ -11,7 +11,7 @@ const RUNBOOK = 'docs/guides/write-refusals.md#managed-guard-page-children';
  * tables regenerates the goldens and then updates this list.
  */
 export const GUARDED_TABLE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
-  pages: ['acl_subject_ids', 'document_id', 'document_version_sequence', 'document_version_hash', 'last_write_client_id', 'last_write_client_name', 'chunker_version', 'compiled_truth', 'content_hash', 'contextual_retrieval_mode', 'corpus_generation', 'created_at', 'database_only_reason',
+  pages: ['acl_subject_ids', 'document_id', 'document_version_sequence', 'document_version_hash', 'document_acl_generation', 'last_write_client_id', 'last_write_client_name', 'chunker_version', 'compiled_truth', 'content_hash', 'contextual_retrieval_mode', 'corpus_generation', 'created_at', 'database_only_reason',
     'deleted_at', 'effective_date', 'effective_date_source', 'embedding_signature', 'emotional_weight', 'emotional_weight_recomputed_at', 'frontmatter',
     'generation', 'id', 'import_filename', 'ingested_at', 'ingested_via', 'knowledge_revision', 'last_retrieved_at', 'links_attendance_blocked_at',
     'links_attendance_blocked_revision', 'links_extracted_at', 'page_kind', 'revision_principal_id', 'revision_principal_kind', 'revision_write_request_id',

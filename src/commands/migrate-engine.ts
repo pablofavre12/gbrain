@@ -1,4 +1,4 @@
-import { assertLegacyEngineMigration, assertUnmanagedCanonicalWriter } from '../core/persistence/maintenance.ts';
+import { assertLegacyEngineMigration, assertUnmanagedCanonicalWriter, legacyMigrationProtectedState, lockLegacyMigrationState } from '../core/persistence/maintenance.ts';
 /**
  * Engine migration: transfer brain data between PGLite and Postgres.
  *
@@ -251,6 +251,24 @@ export interface MigrateSimpleTableResult {
   table_missing: boolean;
 }
 
+async function restartCopiedSequence(target: BrainEngine, table: 'facts' | 'open_loops' | 'loop_suppressions'): Promise<void> {
+  if (target.kind === 'postgres') {
+    // ALTER SEQUENCE participates in the target copy transaction. setval
+    // would rewind the sequence even if a later failure restored old rows.
+    await target.executeRaw(`DO $migration_sequence$
+      DECLARE seq regclass := pg_get_serial_sequence('${table}', 'id')::regclass;
+      DECLARE next_id bigint;
+      BEGIN
+        IF seq IS NULL THEN RETURN; END IF;
+        SELECT COALESCE(MAX(id), 0) + 1 INTO next_id FROM ${table};
+        EXECUTE format('ALTER SEQUENCE %s RESTART WITH %s', seq, next_id);
+      END $migration_sequence$`);
+  } else {
+    await target.executeRaw(
+      `SELECT setval(pg_get_serial_sequence('${table}', 'id'), (SELECT COALESCE(MAX(id), 0) + 1 FROM ${table}), false)`);
+  }
+}
+
 export async function copyMigrationSimpleTable(
   source: BrainEngine,
   target: BrainEngine,
@@ -294,13 +312,13 @@ export async function copyMigrationSimpleTable(
   }
   // Explicit-id copy leaves the BIGSERIAL sequence at 1 — the first new
   // insert would collide with a copied row's PRIMARY KEY (and the ON
-  // CONFLICT dedup arbiter does NOT absorb a pkey 23505). Mirror the facts
-  // copy's setval.
+  // CONFLICT dedup arbiter does NOT absorb a pkey 23505).
   try {
-    await target.executeRaw(
-      `SELECT setval(pg_get_serial_sequence('${table}', 'id'), (SELECT COALESCE(MAX(id), 0) + 1 FROM ${table}), false)`,
-    );
-  } catch { /* sequence bump is best-effort on exotic schemas */ }
+    await restartCopiedSequence(target, table);
+  } catch (error) {
+    if (target.kind === 'postgres') throw error;
+    // Historical PGLite schemas may lack a serial sequence.
+  }
   return result;
 }
 
@@ -373,8 +391,7 @@ export async function copyMigrationFacts(
 
   // BIGSERIAL doesn't advance on explicit-id inserts; without this the first
   // post-migration insertFact would collide with a copied row's id.
-  await target.executeRaw(
-    `SELECT setval(pg_get_serial_sequence('facts', 'id'), (SELECT COALESCE(MAX(id), 0) + 1 FROM facts), false)`);
+  await restartCopiedSequence(target, 'facts');
 
   return result;
 }
@@ -619,6 +636,7 @@ export async function copyMigrationPages(
   manifest: MigrateManifest,
   rowCounts: PageCopyCounts,
   progress: ProgressReporter,
+  checkpoint: (manifest: MigrateManifest) => void = saveManifest,
 ): Promise<{ migrated: number; failures: MigratePageFailure[]; vanished: MigratePageRef[] }> {
   let migrated = 0;
   const failures: MigratePageFailure[] = [];
@@ -635,7 +653,7 @@ export async function copyMigrationPages(
         rowCounts.timeline_entries += counts.timeline_entries;
         rowCounts.raw_data += counts.raw_data;
         manifest.completed_slugs.push(makeManifestKey(page.source_id, page.slug));
-        saveManifest(manifest);
+        checkpoint(manifest);
         migrated++;
       }
     } catch (e) {
@@ -875,15 +893,9 @@ export async function assertWindowsGraduationPlatform(sourceEngine: BrainEngine,
   if (platform !== 'win32' || sourceEngine.kind !== 'pglite' || opts.targetEngine !== 'postgres') return;
   const { graduationOptedOut } = await import('./migrate-graduation.ts');
   if (graduationOptedOut(loadConfig())) return;
-  const tables = ['persistence_requests', 'fact_withdrawals', 'persistence_worktrees'];
-  const present = await sourceEngine.executeRaw<{ name: string }>(
-    `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])`, [tables]);
-  for (const { name } of present) {
-    const [row] = await sourceEngine.executeRaw<{ present: boolean }>(`SELECT EXISTS(SELECT 1 FROM ${name}) AS present`);
-    if (row?.present) {
-      const { unsupportedPlatformError } = await import('../core/persistence/graduation-errors.ts');
-      throw unsupportedPlatformError({ platform: 'Windows' });
-    }
+  if (await legacyMigrationProtectedState(sourceEngine)) {
+    const { unsupportedPlatformError } = await import('../core/persistence/graduation-errors.ts');
+    throw unsupportedPlatformError({ platform: 'Windows' });
   }
 }
 
@@ -935,33 +947,71 @@ export async function runMigrateEngine(sourceEngine: BrainEngine, args: string[]
   } else {
     targetConfig.database_path = opts.targetPath || gbrainPath('brain.pglite');
   }
-  const targetId = migrationTargetId(targetConfig);
-
-  // Connect to target
-  console.log(`Connecting to target (${opts.targetEngine})...`);
-  const targetEngine = await createEngine(targetConfig);
-  await targetEngine.connect(targetConfig);
-  await targetEngine.initSchema();
   try {
-    await assertUnmanagedCanonicalWriter(targetEngine, 'engine migration', { migration: { side: 'target', ...migration } });
-    await assertLegacyEngineMigration(targetEngine, { side: 'target', ...migration });
-  } catch (error) {
-    try { await targetEngine.disconnect(); } finally { resumeAutopilot(); }
-    throw error;
+    if (sourceEngine.kind === 'postgres') {
+      await sourceEngine.transaction(async tx => {
+        await lockLegacyMigrationState(tx, 'source');
+        await assertUnmanagedCanonicalWriter(tx, 'engine migration', { migration: { side: 'source', ...migration } });
+        await assertLegacyEngineMigration(tx, { side: 'source', ...migration });
+        await transferLegacyBrain(tx, opts, targetConfig, config);
+      });
+    } else {
+      await transferLegacyBrain(sourceEngine, opts, targetConfig, config);
+    }
+  } finally {
+    resumeAutopilot();
   }
+}
 
+async function transferLegacyBrain(sourceEngine: BrainEngine, opts: MigrateOpts, targetConfig: EngineConfig, config: GBrainConfig) {
+  const migration = { from: sourceEngine.kind, to: opts.targetEngine };
+  const targetId = migrationTargetId(targetConfig);
+  // The Postgres copy and its protected-state check share one transaction.
+  // Projection draining and routing need a committed target.
+  const targetEngine = await createEngine(targetConfig);
+  try {
+    console.log(`Connecting to target (${opts.targetEngine})...`);
+    await targetEngine.connect(targetConfig);
+    await targetEngine.initSchema();
+    const transactional = targetEngine.kind === 'postgres';
+    const copy = async (engine: BrainEngine) => {
+      if (transactional) await lockLegacyMigrationState(engine, 'target');
+      await assertUnmanagedCanonicalWriter(engine, 'engine migration', { migration: { side: 'target', ...migration } });
+      await assertLegacyEngineMigration(engine, { side: 'target', ...migration });
+      const finish = await copyLegacyBrain(sourceEngine, engine, opts, targetConfig, targetId, config, transactional);
+      // A handled statement failure can leave a Postgres transaction aborted.
+      // Detect it before COMMIT and before recording progress or routing.
+      if (transactional) await engine.executeRaw('SELECT 1');
+      return finish;
+    };
+    const finish = await (transactional ? targetEngine.transaction(copy) : copy(targetEngine));
+    await finish?.(targetEngine);
+  } finally {
+    await targetEngine.disconnect();
+  }
+}
+
+async function copyLegacyBrain(
+  sourceEngine: BrainEngine,
+  targetEngine: BrainEngine,
+  opts: MigrateOpts,
+  targetConfig: EngineConfig,
+  targetId: string,
+  config: GBrainConfig,
+  transactional: boolean,
+): Promise<((committedTarget: BrainEngine) => Promise<void>) | undefined> {
   // Load or create manifest for resume. Checked BEFORE the non-empty-target
   // guard below: a manifest matching this exact target means the target's
   // existing rows came from OUR OWN in-progress migration (#3194's per-page
   // failures now leave the target non-empty by design instead of crashing),
   // so a resume must not be treated as "attempting to migrate into a
   // foreign non-empty brain".
-  let manifest = loadManifest();
-  if (manifest && !manifestMatchesTarget(manifest, targetId)) {
+  let previousManifest = loadManifest();
+  if (previousManifest && !manifestMatchesTarget(previousManifest, targetId)) {
     console.log('Previous migration was to a different target. Starting fresh.');
-    manifest = null;
+    previousManifest = null;
   }
-  const resumingMatchingManifest = manifest !== null;
+  const resumingMatchingManifest = previousManifest !== null;
 
   // Check if target has data
   const targetStats = await targetEngine.getStats();
@@ -981,17 +1031,14 @@ export async function runMigrateEngine(sourceEngine: BrainEngine, args: string[]
     // pages, regardless of whether the target LOOKED non-empty just now
     // (e.g. the target DB file was recreated out-of-band but
     // ~/.gbrain/migrate-manifest.json survived) — round 2 of #3194.
-    manifest = null;
+    previousManifest = null;
   } else if (targetStats.page_count > 0 && !resumingMatchingManifest) {
     console.error(`Target brain is not empty (${targetStats.page_count} pages).`);
     console.error('Run with --force to overwrite, or migrate to an empty brain.');
-    await targetEngine.disconnect();
-    // Not process.exit: the resume must run (see the quiesce block above).
     setCliExitVerdict(1);
-    resumeAutopilot();
     return;
   } else if (targetStats.page_count > 0 && resumingMatchingManifest) {
-    console.log(`Resuming previous migration: ${manifest!.completed_slugs.length} page(s) already copied.`);
+    console.log(`Resuming previous migration: ${previousManifest!.completed_slugs.length} page(s) already copied.`);
   } else if (!resumingMatchingManifest && await targetHasFactRows(targetEngine)) {
     // Facts leg of the non-empty guard: a facts-only foreign target (zero
     // pages, so the page_count check above passed) would lose its hot memory
@@ -1001,10 +1048,7 @@ export async function runMigrateEngine(sourceEngine: BrainEngine, args: string[]
     // shape as the page guard.
     console.error('Target brain is not empty (its facts table has rows, though no pages).');
     console.error('Run with --force to overwrite, or migrate to an empty brain.');
-    await targetEngine.disconnect();
-    // Not process.exit: the resume must run (see the quiesce block above).
     setCliExitVerdict(1);
-    resumeAutopilot();
     return;
   }
 
@@ -1012,151 +1056,114 @@ export async function runMigrateEngine(sourceEngine: BrainEngine, args: string[]
   // migrations don't collide on same-slug-different-source pages. Pre-v0.32.8
   // entries were bare slugs; we keep treating those as default-source for
   // back-compat resume.
-  const completedSet = new Set(manifest?.completed_slugs || []);
-  if (!manifest) {
-    manifest = {
-      completed_slugs: [],
-      target_engine: opts.targetEngine,
-      target_id: targetId,
-      schema_version: 2,
-      started_at: new Date().toISOString(),
-    };
-  }
+  const manifest: MigrateManifest = previousManifest ?? {
+    completed_slugs: [],
+    target_engine: opts.targetEngine,
+    target_id: targetId,
+    schema_version: 2,
+    started_at: new Date().toISOString(),
+  };
+  const completedSet = new Set(manifest.completed_slugs);
   // Persist immediately, before any page copy runs. Otherwise a run where
   // EVERY page fails after its putPage lands (but before completed_slugs
   // ever gets a successful entry) leaves the target non-empty with no
   // manifest file on disk at all — the next invocation can't tell this
   // was a resumable in-progress migration and hits the non-empty guard
   // above requiring --force (round 2 of #3194).
-  saveManifest(manifest);
+  const checkpoint = transactional ? () => {} : saveManifest;
+  checkpoint(manifest);
 
-  // Pages.source_id is a foreign key. Copy the complete source catalog first,
-  // including archived rows and sync/routing metadata, so every page write has
-  // a valid parent and the target preserves source behavior.
-  //
-  // The pause marker must not outlive this process. `registerCleanup` covers
-  // signals and UNhandled rejections, but a caught-and-rethrown error (or any
-  // handled failure path) exits through normal unwinding — without this
-  // finally, that path leaks the marker and the daemon idles forever while
-  // the status command keeps reporting fresh. On success, finally still runs
-  // AFTER the config flip above, preserving the resume-after-flip ordering:
-  // resuming any earlier would let the daemon write into the source engine
-  // again, and those writes would be the exact ones the migration cannot
-  // carry over.
-  //
-  // Known residual: the finally fires before verifyTarget below, so a fast
-  // supervisor relaunch can touch the target during verification — verify is
-  // read-only, so the cost is at most a noisy count, not corruption.
-  //
-  // NOTE the daemon still holds the PRE-migration config in memory, and its
-  // health probe keeps succeeding against the old engine (the backup stays
-  // alive), so it would never reconnect on its own. Its tick loop compares
-  // the file-plane engine identity against what it booted with
-  // (`autopilotEngineIdentity`) and exits cleanly for supervisor relaunch on
-  // the new config — that check, not reconnect(), is what converges it.
-  let sourceStats!: Awaited<ReturnType<BrainEngine['getStats']>>;
-  let pagesToMigrate: MigratePageRef[] = [];
-  let migrated = 0;
-  let failures: MigratePageFailure[] = [];
-  // Pages soft-deleted on the source after the listing: not copied, not failures.
-  let vanished: MigratePageRef[] = [];
-  // Per-table copy counts for the end-of-run summary (#4350): every table
-  // the migration touches reports what actually landed, so an omitted table
-  // is visible instead of silent.
-  let sourcesCopied = 0;
+  // Include only work performed by this attempt in the copy summary.
+  const sourcesCopied = await copyMigrationSources(sourceEngine, targetEngine);
   const rowCounts: PageCopyCounts = { chunks: 0, tags: 0, timeline_entries: 0, raw_data: 0 };
+
+  // Every live page's (source_id, slug) from one uncapped query; each body
+  // is read in the copy loop, so memory holds refs, not the whole brain.
+  const sourceStats = await sourceEngine.getStats();
+  const allPages = await sourceEngine.listAllPageRefs();
+  const pagesToMigrate = allPages.filter(p => !completedSet.has(makeManifestKey(p.source_id, p.slug)));
+
+  console.log(`Migrating ${pagesToMigrate.length} pages (${allPages.length} total, ${completedSet.size} already done)...`);
+
+  const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
+  progress.start('migrate.copy_pages', pagesToMigrate.length);
+
+  const { migrated, failures, vanished } = await copyMigrationPages(sourceEngine, targetEngine, pagesToMigrate, manifest, rowCounts, progress, checkpoint);
+  progress.finish();
+
+  if (vanished.length > 0) {
+    console.log(`${vanished.length} page(s) were deleted on the source during the copy and were not migrated.`);
+  }
+
+  if (failures.length > 0) {
+    console.error(`\n${failures.length} of ${pagesToMigrate.length} page(s) FAILED to copy and were NOT migrated:`);
+    for (const f of failures) {
+      const key = f.source_id === 'default' ? f.slug : `${f.source_id}::${f.slug}`;
+      console.error(`  - ${key}: ${f.reason}`);
+    }
+    if (transactional) throw new Error('Postgres copy rolled back after a page copy failure. The active engine was not switched.');
+    console.error('Re-run `gbrain migrate` to retry the failed pages (already-copied pages resume via the manifest).');
+    setCliExitVerdict(1);
+  }
+
+  // Copy links (after all pages exist in target).
+  // v0.32.8 F8: thread source_id so cross-source links migrate correctly.
+  // #3194: a page that failed to copy above does NOT exist on the target,
+  // so any link touching it would violate the target's FK and abort this
+  // whole phase (the exact "addLink failed: page ... not found" crash from
+  // the original report). Skip links on either end of a known-failed page —
+  // a retry that successfully copies the page also re-copies its links.
+  // A page deleted mid-copy is absent on the target the same way.
+  const failedKeys = new Set([...failures, ...vanished].map(f => makeManifestKey(f.source_id, f.slug)));
+  console.log('Copying links...');
+  progress.start('migrate.copy_links', allPages.length);
   let linksCopied = 0;
-  let factsResult: MigrateFactsResult = { copied: 0, failed: [], embeddings_dropped: 0, table_missing: false };
-  let openLoopsResult: MigrateSimpleTableResult = { copied: 0, failed: 0, table_missing: true };
-  let loopSuppressionsResult: MigrateSimpleTableResult = { copied: 0, failed: 0, table_missing: true };
-  let configResult: { copied: number; skipped: string[] } = { copied: 0, skipped: [] };
-  try {
-    sourcesCopied = await copyMigrationSources(sourceEngine, targetEngine);
-
-    // Every live page's (source_id, slug) from one uncapped query; each body
-    // is read in the copy loop, so memory holds refs, not the whole brain.
-    sourceStats = await sourceEngine.getStats();
-    const allPages = await sourceEngine.listAllPageRefs();
-    pagesToMigrate = allPages.filter(p => !completedSet.has(makeManifestKey(p.source_id, p.slug)));
-
-    console.log(`Migrating ${pagesToMigrate.length} pages (${allPages.length} total, ${completedSet.size} already done)...`);
-
-    const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
-    progress.start('migrate.copy_pages', pagesToMigrate.length);
-
-    ({ migrated, failures, vanished } = await copyMigrationPages(sourceEngine, targetEngine, pagesToMigrate, manifest!, rowCounts, progress));
-    progress.finish();
-
-    if (vanished.length > 0) {
-      console.log(`${vanished.length} page(s) were deleted on the source during the copy and were not migrated.`);
-    }
-
-    if (failures.length > 0) {
-      console.error(`\n${failures.length} of ${pagesToMigrate.length} page(s) FAILED to copy and were NOT migrated:`);
-      for (const f of failures) {
-        const key = f.source_id === 'default' ? f.slug : `${f.source_id}::${f.slug}`;
-        console.error(`  - ${key}: ${f.reason}`);
-      }
-      console.error('Re-run `gbrain migrate` to retry the failed pages (already-copied pages resume via the manifest).');
-      // Non-fatal so the run still copies links + config for everything that
-      // DID land, but the process must exit non-zero — a partial migration
-      // must never look identical to a clean one.
-      setCliExitVerdict(1);
-    }
-
-    // Copy links (after all pages exist in target).
-    // v0.32.8 F8: thread source_id so cross-source links migrate correctly.
-    // #3194: a page that failed to copy above does NOT exist on the target,
-    // so any link touching it would violate the target's FK and abort this
-    // whole phase (the exact "addLink failed: page ... not found" crash from
-    // the original report). Skip links on either end of a known-failed page —
-    // a retry that successfully copies the page also re-copies its links.
-    // A page deleted mid-copy is absent on the target the same way.
-    const failedKeys = new Set([...failures, ...vanished].map(f => makeManifestKey(f.source_id, f.slug)));
-    console.log('Copying links...');
-    progress.start('migrate.copy_links', allPages.length);
-    for (const page of allPages) {
-      if (failedKeys.has(makeManifestKey(page.source_id, page.slug))) {
-        progress.tick(1);
-        continue;
-      }
-      linksCopied += await copyPageLinksToTarget(sourceEngine, targetEngine, page, failedKeys);
+  for (const page of allPages) {
+    if (failedKeys.has(makeManifestKey(page.source_id, page.slug))) {
       progress.tick(1);
+      continue;
     }
-    progress.finish();
+    linksCopied += await copyPageLinksToTarget(sourceEngine, targetEngine, page, failedKeys);
+    progress.tick(1);
+  }
+  progress.finish();
 
-    // Copy facts (#4350): hot memory has no markdown mirror for
-    // conversation facts, so skipping this table loses them permanently.
-    console.log('Copying facts...');
-    progress.start('migrate.copy_facts');
-    factsResult = await copyMigrationFacts(sourceEngine, targetEngine, () => progress.tick(1));
-    openLoopsResult = await copyMigrationSimpleTable(sourceEngine, targetEngine, 'open_loops', () => progress.tick(1));
-    loopSuppressionsResult = await copyMigrationSimpleTable(sourceEngine, targetEngine, 'loop_suppressions', () => progress.tick(1));
-    progress.finish();
-    if (factsResult.failed.length > 0) {
-      console.error(`\n${factsResult.failed.length} fact row(s) FAILED to copy:`);
-      for (const f of factsResult.failed.slice(0, 10)) {
-        console.error(`  - fact id ${f.id}: ${f.reason}`);
-      }
-      if (factsResult.failed.length > 10) {
-        console.error(`  ... and ${factsResult.failed.length - 10} more`);
-      }
-      console.error('Re-run `gbrain migrate` to retry (facts re-copy from scratch each run).');
-      // Same contract as page failures: the run keeps going so everything
-      // else lands, but it must exit non-zero and must not flip the config.
-      setCliExitVerdict(1);
+  // Copy facts (#4350): hot memory has no markdown mirror for
+  // conversation facts, so skipping this table loses them permanently.
+  console.log('Copying facts...');
+  progress.start('migrate.copy_facts');
+  const factsResult = await copyMigrationFacts(sourceEngine, targetEngine, () => progress.tick(1));
+  const openLoopsResult = await copyMigrationSimpleTable(sourceEngine, targetEngine, 'open_loops', () => progress.tick(1));
+  const loopSuppressionsResult = await copyMigrationSimpleTable(sourceEngine, targetEngine, 'loop_suppressions', () => progress.tick(1));
+  progress.finish();
+  if (transactional && openLoopsResult.failed + loopSuppressionsResult.failed > 0) {
+    throw new Error('Postgres copy rolled back after an open-loop copy failure. The active engine was not switched.');
+  }
+  if (factsResult.failed.length > 0) {
+    console.error(`\n${factsResult.failed.length} fact row(s) FAILED to copy:`);
+    for (const f of factsResult.failed.slice(0, 10)) {
+      console.error(`  - fact id ${f.id}: ${f.reason}`);
     }
+    if (factsResult.failed.length > 10) {
+      console.error(`  ... and ${factsResult.failed.length - 10} more`);
+    }
+    if (transactional) throw new Error('Postgres copy rolled back after a fact copy failure. The active engine was not switched.');
+    console.error('Re-run `gbrain migrate` to retry (facts re-copy from scratch each run).');
+    setCliExitVerdict(1);
+  }
 
-    // Copy config (#4350): every DB-plane row except the engine-local
-    // denylist (see MIGRATE_CONFIG_ENGINE_LOCAL_KEYS). The old 3-key
-    // allowlist (embedding_model / embedding_dimensions / chunk_strategy —
-    // the v0.37 Lane C.4 schema metadata) silently dropped everything else:
-    // sync anchors, search settings, feature toggles. Those three still copy
-    // as part of copy-all. The file-plane config (`~/.gbrain/config.json`)
-    // is untouched by this — the newConfig flip below preserves it.
-    console.log('Copying config rows...');
-    configResult = await copyMigrationConfig(sourceEngine, targetEngine);
+  // Copy config (#4350): every DB-plane row except the engine-local
+  // denylist (see MIGRATE_CONFIG_ENGINE_LOCAL_KEYS). The old 3-key
+  // allowlist (embedding_model / embedding_dimensions / chunk_strategy —
+  // the v0.37 Lane C.4 schema metadata) silently dropped everything else:
+  // sync anchors, search settings, feature toggles. Those three still copy
+  // as part of copy-all. The file-plane config (`~/.gbrain/config.json`)
+  // is untouched by this — the newConfig flip below preserves it.
+  console.log('Copying config rows...');
+  const configResult = await copyMigrationConfig(sourceEngine, targetEngine);
 
+  return async targetEngine => {
+    if (transactional) saveManifest(manifest);
     // Update local config. v0.37 fix wave: preserve existing file-plane
     // embedding/expansion/chat config across the engine migration; only
     // the engine + connection target should change.
@@ -1195,6 +1202,9 @@ export async function runMigrateEngine(sourceEngine: BrainEngine, args: string[]
           ? { database_url: targetConfig.database_url, database_path: undefined }
           : { database_path: targetConfig.database_path, database_url: undefined }),
       };
+      // The source connection still holds its PostgreSQL write locks. Fail
+      // before routing if the server discarded that transaction during copy.
+      if (sourceEngine.kind === 'postgres') await sourceEngine.executeRaw('SELECT 1');
       saveConfig(newConfig);
       // An exported connection-string env var overrides the file config for
       // every gbrain process (including the relaunched daemon), which would
@@ -1207,60 +1217,63 @@ export async function runMigrateEngine(sourceEngine: BrainEngine, args: string[]
       // Clean up the resume manifest — only safe once nothing is left pending.
       clearManifest();
     }
-  } finally {
-    resumeAutopilot();
-  }
 
-  // Per-table copied-count summary (#4350): every table the migration
-  // touches reports what landed THIS run, so a dropped table is visible
-  // instead of silent. Facts/config re-copy fully on every run; page-plane
-  // counts cover only pages not already banked in the resume manifest.
-  console.log('\nCopied to target (this run):');
-  const summaryRow = (label: string, detail: string) => console.log(`  ${label.padEnd(18)} ${detail}`);
-  summaryRow('sources', String(sourcesCopied));
-  summaryRow('pages', failures.length > 0 ? `${migrated} (${failures.length} FAILED)` : String(migrated));
-  summaryRow('chunks', String(rowCounts.chunks));
-  summaryRow('tags', String(rowCounts.tags));
-  summaryRow('timeline entries', String(rowCounts.timeline_entries));
-  summaryRow('raw data rows', String(rowCounts.raw_data));
-  summaryRow('links', String(linksCopied));
-  if (factsResult.table_missing) {
-    summaryRow('facts', '0 (source schema predates the facts table)');
-  } else {
-    const factsNotes = [
-      factsResult.failed.length > 0 ? `${factsResult.failed.length} FAILED` : '',
-      factsResult.embeddings_dropped > 0
-        ? `${factsResult.embeddings_dropped} embedding(s) dropped — run a re-embed on the target`
-        : '',
-    ].filter(Boolean).join('; ');
-    summaryRow('facts', factsNotes ? `${factsResult.copied} (${factsNotes})` : String(factsResult.copied));
-  }
-  const loopsRow = (label: string, r: MigrateSimpleTableResult) =>
-    summaryRow(label, r.table_missing
-      ? '0 (source schema predates the open-loop tables)'
-      : r.failed > 0 ? `${r.copied} (${r.failed} FAILED)` : String(r.copied));
-  loopsRow('open loops', openLoopsResult);
-  loopsRow('loop suppressions', loopSuppressionsResult);
-  summaryRow('config rows', configResult.skipped.length > 0
-    ? `${configResult.copied} (skipped engine-local: ${configResult.skipped.join(', ')})`
-    : String(configResult.copied));
+    // Per-table copied-count summary (#4350): every table the migration
+    // touches reports what landed THIS run, so a dropped table is visible
+    // instead of silent. Facts/config re-copy fully on every run; page-plane
+    // counts cover only pages not already banked in the resume manifest.
+    console.log('\nCopied to target (this run):');
+    const summaryRow = (label: string, detail: string) => console.log(`  ${label.padEnd(18)} ${detail}`);
+    summaryRow('sources', String(sourcesCopied));
+    summaryRow('pages', failures.length > 0 ? `${migrated} (${failures.length} FAILED)` : String(migrated));
+    summaryRow('chunks', String(rowCounts.chunks));
+    summaryRow('tags', String(rowCounts.tags));
+    summaryRow('timeline entries', String(rowCounts.timeline_entries));
+    summaryRow('raw data rows', String(rowCounts.raw_data));
+    summaryRow('links', String(linksCopied));
+    if (factsResult.table_missing) {
+      summaryRow('facts', '0 (source schema predates the facts table)');
+    } else {
+      const factsNotes = [
+        factsResult.failed.length > 0 ? `${factsResult.failed.length} FAILED` : '',
+        factsResult.embeddings_dropped > 0
+          ? `${factsResult.embeddings_dropped} embedding(s) dropped — run a re-embed on the target`
+          : '',
+      ].filter(Boolean).join('; ');
+      summaryRow('facts', factsNotes ? `${factsResult.copied} (${factsNotes})` : String(factsResult.copied));
+    }
+    const loopsRow = (label: string, r: MigrateSimpleTableResult) =>
+      summaryRow(label, r.table_missing
+        ? '0 (source schema predates the open-loop tables)'
+        : r.failed > 0 ? `${r.copied} (${r.failed} FAILED)` : String(r.copied));
+    loopsRow('open loops', openLoopsResult);
+    loopsRow('loop suppressions', loopSuppressionsResult);
+    summaryRow('config rows', configResult.skipped.length > 0
+      ? `${configResult.copied} (skipped engine-local: ${configResult.skipped.join(', ')})`
+      : String(configResult.copied));
 
-  const cleanRun = failures.length === 0 && factsResult.failed.length === 0;
-  if (!cleanRun) {
-    const parts = [
-      failures.length > 0 ? `${migrated} of ${pagesToMigrate.length} pages copied, ${failures.length} failed (${completedSet.size} already done from a prior run)` : '',
-      factsResult.failed.length > 0 ? `${factsResult.failed.length} fact row(s) failed` : '',
-    ].filter(Boolean).join('; ');
-    console.log(`\nMigration completed with errors. ${parts}. See failure list above.`);
-    console.log(`Config NOT switched — still using engine: ${config.engine}. Re-run \`gbrain migrate --to ${opts.targetEngine}\` to retry; already-copied pages resume via the manifest.`);
-  } else {
-    console.log(`\nMigration complete. ${migrated} pages transferred.`);
-    console.log(`Config updated to engine: ${opts.targetEngine}`);
-  }
-  if (cleanRun && config.engine === 'pglite' && config.database_path) {
-    console.log(`Original PGLite brain preserved at ${config.database_path} (backup).`);
-  }
+    const cleanRun = failures.length === 0 && factsResult.failed.length === 0 && projectionsFailed === 0;
+    if (!cleanRun) {
+      const parts = [
+        failures.length > 0 ? `${migrated} of ${pagesToMigrate.length} pages copied, ${failures.length} failed (${completedSet.size} already done from a prior run)` : '',
+        factsResult.failed.length > 0 ? `${factsResult.failed.length} fact row(s) failed` : '',
+        projectionsFailed > 0 ? `${projectionsFailed} text projection(s) failed` : '',
+      ].filter(Boolean).join('; ');
+      console.log(`\nMigration completed with errors. ${parts}. See failure list above.`);
+      console.log(`Config NOT switched — still using engine: ${config.engine}. Re-run \`gbrain migrate --to ${opts.targetEngine}\` to retry; already-copied pages resume via the manifest.`);
+    } else {
+      console.log(`\nMigration complete. ${migrated} pages transferred.`);
+      console.log(`Config updated to engine: ${opts.targetEngine}`);
+    }
+    if (cleanRun && config.engine === 'pglite' && config.database_path) {
+      console.log(`Original PGLite brain preserved at ${config.database_path} (backup).`);
+    }
 
+    await verifyLegacyCopy(sourceEngine, targetEngine, sourceStats.page_count);
+  };
+}
+
+async function verifyLegacyCopy(sourceEngine: BrainEngine, targetEngine: BrainEngine, sourcePages: number): Promise<void> {
   // Post-migrate verification: confirm the target is healthy before we
   // leave the user. Catches incomplete copies, schema drift, and missing
   // embeddings immediately instead of on next CLI use. Non-fatal — prints
@@ -1281,12 +1294,10 @@ export async function runMigrateEngine(sourceEngine: BrainEngine, args: string[]
       sourceTimelineCount = Number(rows[0]?.count ?? NaN);
       if (!Number.isFinite(sourceTimelineCount)) sourceTimelineCount = undefined;
     } catch { /* older schema: skip the timeline parity check */ }
-    await verifyTarget(targetEngine, sourceStats.page_count, sourceTimelineCount);
+    await verifyTarget(targetEngine, sourcePages, sourceTimelineCount);
   } catch (e) {
     console.warn(`  Verification could not complete: ${e instanceof Error ? e.message : String(e)}`);
   }
-
-  await targetEngine.disconnect();
 }
 
 /**

@@ -256,6 +256,7 @@ export function rowToPage(row: Record<string, unknown>): Page {
     acl_subject_ids: row.acl_subject_ids as string[] | null | undefined,
     document_id: row.document_id as string | null | undefined,
     document_version_sequence: row.document_version_sequence == null ? null : Number(row.document_version_sequence),
+    document_acl_generation: row.document_acl_generation == null ? null : Number(row.document_acl_generation),
     document_version_hash: row.document_version_hash as string | null | undefined,
     // v0.31.12: propagate source_id so downstream callers (embed, reconcile-links)
     // can thread it through getChunks / upsertChunks without defaulting to 'default'.

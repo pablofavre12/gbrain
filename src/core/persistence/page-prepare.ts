@@ -1,3 +1,6 @@
+import { documentPublicationFence } from '../engine-sql/document-fence.ts';
+import { renderFragment } from '../engine-sql/fragment.ts';
+import { validateDocumentRetirement } from '../ops/fork-page-write.ts';
 import { validateTimelinePublicationGuard } from './timeline-publication-guard.ts';
 import { forkMetadataChanges, hasDocumentVersionFence, type ForkPageMetadata } from '../page-state/fork-metadata.ts';
 import { assertPageContent } from '../page-state/content-precondition.ts';
@@ -344,13 +347,47 @@ function isCanonicalPageNoop(content: string, row: WriteRequest, snapshot: PageS
 }
 
 /** Derive successful put receipts from the canonical page inside publication. */
-async function putPageReceipt(tx: BrainEngine, row: WriteRequest, page?: Page | null) {
+async function putPageReceipt(tx: BrainEngine, row: WriteRequest, page?: Page | null, noop = false) {
   if (row.operation !== 'put_page') return {};
   const committed = page ?? await tx.getPage(row.slug, { sourceId: row.source_id });
   if (!committed) throw new Error('Published page is missing from its transaction');
+  // ACL-only writes keep the content revision. A prepared no-op must still
+  // match the document metadata read under the publication lock.
+  if (noop && row.intent && (committed.document_acl_generation != null || row.intent.document_acl_generation != null)) {
+    const intent = row.intent;
+    const acl = intent.allowed_subject_ids as string[] | undefined;
+    const currentAcl = committed.acl_subject_ids ?? [];
+    if (intent.document_id !== committed.document_id ||
+        intent.document_version_sequence !== committed.document_version_sequence ||
+        intent.document_version_hash !== committed.document_version_hash ||
+        intent.document_acl_generation !== committed.document_acl_generation ||
+        !acl || acl.some(subject => !currentAcl.includes(subject)) || currentAcl.some(subject => !acl.includes(subject))) {
+      throw new OperationError('DOCUMENT_VERSION_CONFLICT', 'The current document version or ACL generation differs from the requested no-op.',
+        'Submit the authoritative document version and ACL generation.');
+    }
+  }
   return { page_id: committed.id,
     ...(committed.document_id ? { receipt: { document_id: committed.document_id,
-      version_sequence: committed.document_version_sequence, version_hash: committed.document_version_hash } } : {}) };
+      version_sequence: committed.document_version_sequence, version_hash: committed.document_version_hash,
+      ...(committed.document_acl_generation != null ? { acl_generation: committed.document_acl_generation } : {}) } } : {}) };
+}
+
+async function retireDocument(tx: BrainEngine, row: WriteRequest, page: Page | null,
+  fence: NonNullable<ReturnType<typeof validateDocumentRetirement>>) {
+  const conflict = () => new OperationError('DOCUMENT_VERSION_CONFLICT', 'The document retirement fence does not match the current document.',
+    'Read the current document identity, version and ACL generation before submitting retirement.');
+  if (page && (page.document_id !== fence.documentId || page.document_version_sequence == null
+      || page.document_version_sequence > fence.versionSequence
+      || (page.document_version_sequence === fence.versionSequence &&
+        (page.document_version_hash !== fence.versionHash || (page.document_acl_generation ?? -1) > fence.aclGeneration)))) {
+    throw conflict();
+  }
+  const { text, params } = renderFragment(documentPublicationFence({ sourceId: row.source_id, slug: row.slug, ...fence }, true));
+  if (!(await tx.executeRaw(text, params)).length) throw conflict();
+  return { status: 'document_retired', slug: row.slug, source_id: row.source_id, receipt: {
+    document_id: fence.documentId, version_sequence: fence.versionSequence, version_hash: fence.versionHash,
+    acl_generation: fence.aclGeneration,
+  } };
 }
 
 /** The `delete_page` preparation: soft delete, or purge with its journal sweep (#6511) run under the preparation budget. */
@@ -358,8 +395,13 @@ async function prepareDeletePageMutation(engine: BrainEngine, row: WriteRequest,
   options: { activePack?: ParseOpts['activePack']; clock?: ClaimPhaseClock; allowMissingFile?: boolean }): Promise<PreparedMutation> {
   const p = row.intent!, source = { sourceId: row.source_id }, clock = options.clock;
   assertPurgeParams(p, row.authority.remote);
-  if (!snapshot) throw pageRefusal('page_not_found', 'Page not found.', row,
-    `Page ${row.slug} does not exist in source ${row.source_id}, so nothing was deleted. Check the slug and the source.`, pageFix(row.source_id, row.slug));
+  const retirement = validateDocumentRetirement(p, row.authority.remote);
+  if (!snapshot) {
+    if (retirement) return { observedRevision: null, ...await pageDatabaseOnlyPublication(engine, row, undefined),
+      apply: tx => retireDocument(tx, row, null, retirement) };
+    throw pageRefusal('page_not_found', 'Page not found.', row,
+      `Page ${row.slug} does not exist in source ${row.source_id}, so nothing was deleted. Check the slug and the source.`, pageFix(row.source_id, row.slug));
+  }
   const observedRevision = snapshot.revision;
   const purge = p.purge === true;
   const noop = !purge && snapshot.page.deleted_at != null;
@@ -383,10 +425,12 @@ async function prepareDeletePageMutation(engine: BrainEngine, row: WriteRequest,
   const prepared: PreparedMutation = { observedRevision, noop, file, ...await pageDatabaseOnlyPublication(engine, row, file),
     ...(excludedPath !== null ? { databaseOnlyReason: 'sync_excluded' as const } : {}), ...(shared ? { databaseOnlyReason: 'shared_origin' as const } : {}),
     ...(shared ? { validate: async (tx: BrainEngine) => { prepared.databaseOnlyWarning = await validateSharedOrigin(tx, row, shared); } } : {}),
-    apply: async tx => {
+    apply: async (tx, preimage) => {
       if (purge && excludedPath !== null) await assertStillSyncExcluded(tx, row, excludedPath);
       if (preparedPurge) return purgePageInTransaction(tx, row, snapshot, preparedPurge);
+      const retired = retirement ? await retireDocument(tx, row, preimage?.page ?? snapshot.page, retirement) : null;
       if (!noop) { await tx.createVersion(row.slug, source); await tx.softDeletePage(row.slug, source); }
+      if (retired) return retired;
       return { status: 'soft_deleted', slug: row.slug, source_id: row.source_id, noop,
         recoverable_until: 'now + 72h via restore_page (remove immediately instead: gbrain delete <slug> --purge, local CLI only)' };
     } };
@@ -432,6 +476,7 @@ export async function preparePageMutation(unbounded: BrainEngine, row: WriteRequ
     document_id: p.document_id as string | undefined,
     document_version_sequence: p.document_version_sequence as number | undefined,
     document_version_hash: p.document_version_hash as string | undefined,
+    document_acl_generation: p.document_acl_generation as number | undefined,
   };
   if (forkMetadata.document_id && row.authority.remote && !row.authority.capabilities?.includes('versioned_document_write')) throw new OperationError('permission_denied', 'Missing versioned_document_write capability', "Use a caller with the required page, source and document grants.");
   if (snapshot?.page.document_id && row.operation === 'put_page' && !forkMetadata.document_id) {
@@ -526,7 +571,7 @@ export async function preparePageMutation(unbounded: BrainEngine, row: WriteRequ
     if (isCanonicalPageNoop(content, row, snapshot, versionTags, activePack)) {
       const file=await prepareFileTarget(engine,row,snapshot,targetDeleted ? null : serializePageToMarkdown(snapshot.page,snapshot.tags),undefined,{ activePack, remote: row.authority.remote });
       return {observedRevision,noop:true,file,...await pageDatabaseOnlyPublication(engine,row,file),
-        apply:async tx=>({...pageNoopAdvisories(row),...await putPageReceipt(tx,row),status:'skipped',slug:row.slug,source_id:row.source_id,noop:true,chunks:0,chunk_skip_reason:'write_skipped',
+        apply:async tx=>({...pageNoopAdvisories(row),...await putPageReceipt(tx,row,undefined,true),status:'skipped',slug:row.slug,source_id:row.source_id,noop:true,chunks:0,chunk_skip_reason:'write_skipped',
           ...(row.operation==='capture'?{channel:'capture',content_hash:p.capture_hash}:{}),...fenceRepairOutcome})};
     }
   }
@@ -684,7 +729,7 @@ export async function preparePageMutation(unbounded: BrainEngine, row: WriteRequ
     const coreUsage = core?.usage();
     const gate = noop ? undefined : gateField(ready.result.gate, `p:${row.source_id}/${row.slug}`, null);
     return { ...advisories, ...(autoLinks ? {auto_links:autoLinks} : {}), ...(coreUsage ? { core: coreUsage } : {}),
-      ...await putPageReceipt(tx, row, publication.postimage?.page),
+      ...await putPageReceipt(tx, row, publication.postimage?.page, noop),
       ...(removedTimeline ? { timeline_rows_removed: timelineRowsRemovedAdvisory(row, removedTimeline) } : {}),
       status: noop ? 'skipped' : row.operation === 'restore_page' ? 'restored' : row.operation === 'revert_version' ? 'reverted' : 'created_or_updated',
       slug: row.slug, source_id: row.source_id, chunks: ready.result.chunks, noop,

@@ -79,7 +79,7 @@ type Captures = Record<string, GbrainRun>;
 const ALL = defineNormalizer<Captures>(DOCTOR.name, (c) => Object.fromEntries(Object.entries(c).map(([k, v]) => [k, DOCTOR.apply(v)])));
 
 async function capture(): Promise<Captures> {
-  const h = makeDoctorHome('doctor-content-golden');
+  const h = makeDoctorHome('doctor-content-golden', { pathBytes: 160 });
   homes.push(h);
   const src = join(h.home, 'notes-src');
   writeSource(src);

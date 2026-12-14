@@ -395,7 +395,9 @@ describe('runUpgrade — bun-link arc (real git vs local bare origin; bun/gbrain
 describe('runUpgrade — bun-link Bun floor gate (#5855)', () => {
   test('a target whose Bun floor is above the host Bun is refused with the fix; nothing is swapped', async () => {
     const fx = buildFixture('floor-unmet', '>=9.9.9');
-    const run = await spawnWithShims(fx, [fx.driver, '--swap-only']);
+    // Keep the running Bun lower than the PATH shim on every supported runner.
+    // The default shim is 1.4.2, which becomes the lower runtime on Bun 1.4.3.
+    const run = await spawnWithShims(fx, [fx.driver, '--swap-only'], { GBRAIN_TEST_BUN_VERSION: '99.9.9' });
     expect(run.code).toBe(78);
     expect(run.err).toContain(`gbrain ${SHIM_NEW_VERSION} requires Bun >=9.9.9; the running Bun (${process.execPath}) is ${Bun.version}. `
       + 'Fix: bun upgrade, then gbrain upgrade. Docs: docs/guides/upgrades-auto-update.md#bun-floor');

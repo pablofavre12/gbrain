@@ -83,7 +83,15 @@ export function assertNever(x: never): never {
   throw new Error(`Unhandled discriminant: ${JSON.stringify(x)}`);
 }
 
-export interface Page {
+/** Stable document identity, sequence and SHA-256 version hash are supplied together. */
+interface DocumentVersionFields {
+  document_id?: string | null;
+  document_version_sequence?: number | null;
+  document_version_hash?: string | null;
+  /** Monotonic ACL generation within a content version. */
+  document_acl_generation?: number | null;
+}
+export interface Page extends DocumentVersionFields {
   id: number;
   slug: string;
   type: PageType;
@@ -163,12 +171,6 @@ export interface Page {
    * caller subject. Never derive caller subjects from tool parameters.
    */
   acl_subject_ids?: string[] | null;
-  /** Stable Platform document identity for monotonic version ingestion. */
-  document_id?: string | null;
-  /** Monotonic Platform version sequence. Present together with document_id/hash. */
-  document_version_sequence?: number | null;
-  /** SHA-256 of the canonical Platform version source. */
-  document_version_hash?: string | null;
 
   // v0.39.3.0 provenance read-path (WARN-8 + CV5). Migration v81 columns
   // surfaced through getPage / list_pages so `gbrain call get_page | jq
@@ -246,7 +248,7 @@ export function isCRMode(value: unknown): value is CRMode {
   return typeof value === 'string' && (CR_MODES as readonly string[]).includes(value);
 }
 
-export interface PageInput {
+export interface PageInput extends DocumentVersionFields {
   type: PageType;
   title: string;
   compiled_truth: string;
@@ -346,10 +348,6 @@ export interface PageInput {
    * a non-empty array restricts the page to matching server-resolved subjects.
    */
   acl_subject_ids?: string[] | null;
-  /** All three document fence fields are supplied together for versioned documents. */
-  document_id?: string | null;
-  document_version_sequence?: number | null;
-  document_version_hash?: string | null;
 }
 
 export interface PageFilters {

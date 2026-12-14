@@ -1,4 +1,6 @@
+import { pageAclFragment } from './page-acl.ts';
 import { DocumentVersionConflictError } from '../engine.ts';
+import { documentPublicationFence } from './document-fence.ts';
 /**
  * Pages: one SQL implementation for both engines (refactor wave 1,
  * W1-extended). Statement text is PostgresEngine's master text (SQL-text
@@ -121,6 +123,20 @@ export async function putPage(
       }
     }
 
+    if (page.document_id) {
+      const fence = await exec.run(documentPublicationFence({
+        sourceId, slug, documentId: page.document_id,
+        versionSequence: page.document_version_sequence!, versionHash: page.document_version_hash!,
+        aclGeneration: page.document_acl_generation ?? null,
+      }, false));
+      if (!fence.rows.length) {
+        const current = await exec.run<{ document_id: string; document_version_sequence: number; document_version_hash: string }>(sqlFragment`
+          SELECT document_id, version_sequence AS document_version_sequence, version_hash AS document_version_hash
+          FROM document_publication_fences WHERE source_id=${sourceId} AND document_id=${page.document_id}`);
+        throw new DocumentVersionConflictError(current.rows[0]!);
+      }
+    }
+
     // v0.18.0 Step 5+: source_id is in the INSERT column list so multi-source
     // callers land on the (source_id, slug) row they intend; omitting it let
     // the schema DEFAULT 'default' fabricate a duplicate at (default, slug).
@@ -155,8 +171,8 @@ export async function putPage(
         contextual_retrieval_mode = EXCLUDED.contextual_retrieval_mode,
         corpus_generation     = EXCLUDED.corpus_generation,` : sqlFragment``;
     const { rows } = await exec.run(sqlFragment`
-      INSERT INTO pages (source_id, slug, type, page_kind, title, compiled_truth, timeline, frontmatter, content_hash, updated_at, effective_date, effective_date_source, import_filename, chunker_version, source_path, source_kind, source_uri, ingested_via, ingested_at, last_write_client_id, last_write_client_name, acl_subject_ids, document_id, document_version_sequence, document_version_hash${crColumns})
-      VALUES (${sourceId}, ${slug}, ${page.type}, ${pageKind}, ${sanitizeText(page.title)}, ${sanitizeText(page.compiled_truth)}, ${sanitizeText(page.timeline || '')}, ${jsonbParam(frontmatter)}, ${hash}, now(), ${effectiveDate}, ${effectiveDateSource}, ${importFilename}, ${chunkerVersion}::smallint, ${sourcePath}, ${sourceKind}, ${sourceUri}, ${ingestedVia}, ${ingestedAt}, ${page.last_write_client_id ?? null}, ${page.last_write_client_name ?? null}, ${page.acl_subject_ids ?? null}::text[], ${page.document_id ?? null}, ${page.document_version_sequence ?? null}, ${page.document_version_hash ?? null}${crValues})
+      INSERT INTO pages (source_id, slug, type, page_kind, title, compiled_truth, timeline, frontmatter, content_hash, updated_at, effective_date, effective_date_source, import_filename, chunker_version, source_path, source_kind, source_uri, ingested_via, ingested_at, last_write_client_id, last_write_client_name, acl_subject_ids, document_id, document_version_sequence, document_version_hash, document_acl_generation${crColumns})
+      VALUES (${sourceId}, ${slug}, ${page.type}, ${pageKind}, ${sanitizeText(page.title)}, ${sanitizeText(page.compiled_truth)}, ${sanitizeText(page.timeline || '')}, ${jsonbParam(frontmatter)}, ${hash}, now(), ${effectiveDate}, ${effectiveDateSource}, ${importFilename}, ${chunkerVersion}::smallint, ${sourcePath}, ${sourceKind}, ${sourceUri}, ${ingestedVia}, ${ingestedAt}, ${page.last_write_client_id ?? null}, ${page.last_write_client_name ?? null}, ${page.acl_subject_ids ?? null}::text[], ${page.document_id ?? null}, ${page.document_version_sequence ?? null}, ${page.document_version_hash ?? null}, ${page.document_acl_generation ?? null}${crValues})
       ON CONFLICT (source_id, slug) DO UPDATE SET${crSet}
         type = EXCLUDED.type,
         page_kind = EXCLUDED.page_kind,
@@ -181,14 +197,30 @@ export async function putPage(
         acl_subject_ids = COALESCE(EXCLUDED.acl_subject_ids, pages.acl_subject_ids),
         document_id = COALESCE(EXCLUDED.document_id, pages.document_id),
         document_version_sequence = COALESCE(EXCLUDED.document_version_sequence, pages.document_version_sequence),
-        document_version_hash = COALESCE(EXCLUDED.document_version_hash, pages.document_version_hash)
+        document_version_hash = COALESCE(EXCLUDED.document_version_hash, pages.document_version_hash),
+        document_acl_generation = EXCLUDED.document_acl_generation
       WHERE pages.document_id IS NULL OR (
-        EXCLUDED.document_id = pages.document_id AND (
+        EXCLUDED.document_id = pages.document_id
+        AND (pages.document_acl_generation IS NULL OR EXCLUDED.document_acl_generation IS NOT NULL)
+        AND (
           EXCLUDED.document_version_sequence > pages.document_version_sequence OR (
             EXCLUDED.document_version_sequence = pages.document_version_sequence
             AND EXCLUDED.document_version_hash = pages.document_version_hash
-            AND EXCLUDED.content_hash = pages.content_hash)))
-      RETURNING last_write_client_id, last_write_client_name, acl_subject_ids, document_id, document_version_sequence, document_version_hash, knowledge_revision, text_projection_revision, id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, created_at, updated_at, effective_date, effective_date_source, import_filename, source_kind, source_uri, ingested_via, ingested_at
+            AND EXCLUDED.content_hash = pages.content_hash
+            AND (
+              (pages.document_acl_generation IS NULL AND EXCLUDED.document_acl_generation IS NULL)
+              OR (pages.deleted_at IS NULL AND (
+                pages.document_acl_generation IS NULL
+                OR EXCLUDED.document_acl_generation > pages.document_acl_generation
+                OR (EXCLUDED.document_acl_generation = pages.document_acl_generation
+                  AND EXCLUDED.acl_subject_ids @> pages.acl_subject_ids
+                  AND EXCLUDED.acl_subject_ids <@ pages.acl_subject_ids)
+              ))
+            )
+          )
+        )
+      )
+      RETURNING last_write_client_id, last_write_client_name, acl_subject_ids, document_id, document_version_sequence, document_version_hash, document_acl_generation, knowledge_revision, text_projection_revision, id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, created_at, updated_at, effective_date, effective_date_source, import_filename, source_kind, source_uri, ingested_via, ingested_at
     `);
     if (rows.length === 0) {
       const current = await exec.run<{ document_id: string | null; document_version_sequence: number | null; document_version_hash: string | null }>(sqlFragment`
@@ -459,7 +491,7 @@ export async function listPages(exec: ScopedRead, filters?: PageFilters): Promis
       : sqlFragment`AND p.deleted_at IS NULL`;
     // #4352: untrusted-caller private-page filter (see PageFilters.excludePrivate).
     const aclCondition = filters?.aclSubjectIds !== undefined
-      ? sqlFragment`AND (p.acl_subject_ids IS NULL OR p.acl_subject_ids && ${filters.aclSubjectIds}::text[])`
+      ? sqlFragment`AND ${pageAclFragment('p', filters.aclSubjectIds)}`
       : sqlFragment``;
     const privateCondition = filters?.excludePrivate === true
       ? trustedSql(`AND ${privatePagesFilterFragment('p')}`)
@@ -938,7 +970,7 @@ export async function getVersions<B extends boolean = true>(
       ? sqlFragment`AND p.source_id = ANY(${opts.sourceIds}::text[])`
       : opts?.sourceId ? sqlFragment`AND p.source_id = ${opts.sourceId}` : sqlFragment``;
     const acl = opts?.aclSubjectIds === undefined ? sqlFragment``
-      : sqlFragment`AND (p.acl_subject_ids IS NULL OR p.acl_subject_ids && ${opts.aclSubjectIds}::text[])`;
+      : sqlFragment`AND ${pageAclFragment('p', opts.aclSubjectIds)}`;
     const columns = opts?.includeBody === false ? PAGE_VERSION_METADATA_COLUMNS : PAGE_VERSION_COLUMNS;
     const limit = opts?.limit !== undefined ? sqlFragment`LIMIT ${opts.limit}` : sqlFragment``;
     const { rows } = await exec.run(sqlFragment`

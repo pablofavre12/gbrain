@@ -72,34 +72,33 @@ function astClosure(): { files: Set<string>; dynamic: Map<string, string> } {
 
 interface CacheKey {
   file: string;
-  line: number;
+  location: string;
   namespace: string;
   patterns: string[];
   paths: string[];
 }
 
-function discoverCacheKeys(): CacheKey[] {
+function discoverCacheKeys(file: string, yaml: string): CacheKey[] {
+  const workflow = Bun.YAML.parse(yaml) as {
+    jobs: Record<string, { steps?: Array<{ with?: { key?: unknown; path?: unknown } }> }>;
+  };
   const keys: CacheKey[] = [];
-  for (const name of readdirSync(WORKFLOWS).filter((f) => /\.ya?ml$/.test(f)).sort()) {
-    const lines = readFileSync(join(WORKFLOWS, name), 'utf8').split('\n');
-    lines.forEach((text, i) => {
-      if (!text.includes('pglite-snapshot')) return;
-      const m = /key:\s*(pglite-snapshot[a-z-]*?)-\$\{\{\s*runner\.os\s*\}\}-\$\{\{\s*hashFiles\((.*)\)\s*\}\}\s*$/.exec(text);
-      if (!/^\s*key:/.test(text)) return;
-      if (!m) throw new Error(`.github/workflows/${name}:${i + 1} has a pglite-snapshot cache key this test cannot parse: ${text.trim()}`);
-      const paths: string[] = [];
-      for (let j = i - 1; j >= 0 && !/^\s*-\s*uses:/.test(lines[j]!); j--) {
-        const p = /^\s*(test\/fixtures\/pglite-snapshot[\w.-]*)\s*$/.exec(lines[j]!);
-        if (p) paths.push(p[1]!);
-      }
+  for (const [job, { steps = [] }] of Object.entries(workflow.jobs)) {
+    for (const [i, { with: inputs }] of steps.entries()) {
+      if (typeof inputs?.key !== 'string' || !inputs.key.includes('pglite-snapshot')) continue;
+      const { key, path } = inputs;
+      const location = `${file}:${job}:step ${i + 1}`;
+      const m = /^(pglite-snapshot[a-z-]*?)-\$\{\{\s*runner\.os\s*\}\}-\$\{\{\s*hashFiles\((.*)\)\s*\}\}\s*$/.exec(key);
+      if (!m) throw new Error(`${location} has a pglite-snapshot cache key this test cannot parse: ${key}`);
+      if (typeof path !== 'string') throw new Error(`${location} must specify cache paths as a string`);
       keys.push({
-        file: `.github/workflows/${name}`,
-        line: i + 1,
+        file,
+        location,
         namespace: m[1]!,
         patterns: [...m[2]!.matchAll(/'([^']+)'/g)].map((x) => x[1]!),
-        paths: paths.sort(),
+        paths: path.split('\n').map((item) => item.trim()).filter(Boolean).sort(),
       });
-    });
+    }
   }
   return keys;
 }
@@ -140,7 +139,32 @@ describe('snapshot schema hash inputs (EO7)', () => {
 });
 
 describe('pglite-snapshot CI cache keys (DX O7)', () => {
-  const keys = discoverCacheKeys();
+  const keys = readdirSync(WORKFLOWS).filter((file) => /\.ya?ml$/.test(file)).sort().flatMap((file) =>
+    discoverCacheKeys(`.github/workflows/${file}`, readFileSync(join(WORKFLOWS, file), 'utf8')),
+  );
+
+  test('reads the same cache inputs from plain and folded YAML scalars', () => {
+    const cacheKey = "pglite-snapshot-default-${{ runner.os }}-${{ hashFiles('src/core/page-acl.ts') }}";
+    const workflow = (scalar: string) => `jobs:
+  verify:
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            test/fixtures/pglite-snapshot-default.tar
+            test/fixtures/pglite-snapshot-default.version
+          key: ${scalar}
+`;
+    const expected = [{
+      file: 'sample.yml',
+      location: 'sample.yml:verify:step 1',
+      namespace: 'pglite-snapshot-default',
+      patterns: ['src/core/page-acl.ts'],
+      paths: ['test/fixtures/pglite-snapshot-default.tar', 'test/fixtures/pglite-snapshot-default.version'],
+    }];
+    expect(discoverCacheKeys('sample.yml', workflow(cacheKey))).toEqual(expected);
+    expect(discoverCacheKeys('sample.yml', workflow(`>-\n            ${cacheKey}`))).toEqual(expected);
+  });
 
   test('discovers every key: 14 across e2e.yml, test.yml and stress.yml, two profiles', () => {
     expect(keys.length).toBe(14);
@@ -154,7 +178,7 @@ describe('pglite-snapshot CI cache keys (DX O7)', () => {
     const first = keys[0]!;
     for (const k of keys) {
       if (k.patterns.join('\n') !== first.patterns.join('\n')) {
-        throw new Error(`FAIL: ${k.file}:${k.line} hashFiles inputs differ from ${first.file}:${first.line}.\nWhy:  every pglite-snapshot key must invalidate on the same schema inputs.\nFix:  copy the hashFiles(...) argument list from ${first.file}:${first.line}.\n${SEE}`);
+        throw new Error(`FAIL: ${k.location} hashFiles inputs differ from ${first.location}.\nWhy:  every pglite-snapshot key must invalidate on the same schema inputs.\nFix:  copy the hashFiles(...) argument list from ${first.location}.\n${SEE}`);
       }
     }
   });
@@ -162,8 +186,8 @@ describe('pglite-snapshot CI cache keys (DX O7)', () => {
   test('each profile namespace restores its own artifact paths', () => {
     for (const k of keys) {
       const stem = k.namespace === 'pglite-snapshot-default' ? 'pglite-snapshot-default' : 'pglite-snapshot';
-      expect({ key: `${k.file}:${k.line}`, paths: k.paths }).toEqual({
-        key: `${k.file}:${k.line}`,
+      expect({ location: k.location, paths: k.paths }).toEqual({
+        location: k.location,
         paths: [`test/fixtures/${stem}.tar`, `test/fixtures/${stem}.version`],
       });
     }

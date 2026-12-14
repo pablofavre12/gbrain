@@ -10,6 +10,33 @@ credits are retained; no result has been reassigned to another provider. Origina
 identifiers and attribution are available in the pre-removal Git revision
 `6040075c6cb95be5881cc2e1b76ef7d71f4e5d29` (retained on 2026-09-23).
 
+## [0.60.240.0] - 2026-11-03
+
+**Document permissions stay current when an older write arrives late.**
+
+An integration can update who may read a document without replacing its content. The write receipt identifies the permission update. A delayed retry cannot bring back a revoked reader or recreate a retired document. A reader also loses access to derived excerpts and concepts when the source material no longer permits access.
+
+### How to use it
+
+Versioned writers can send `document_acl_generation` with the existing document sequence and content hash. The CLI accepts `--document-acl-generation`. Keep the generation stable across retries of the same update and advance it for a permission change on that content version. Check the returned `acl_generation` before treating the change as acknowledged.
+
+### To take advantage of v0.60.240.0
+
+Apply migration 9011 through the deployment's migration procedure before sending generations. Existing documents and proposals keep their current contents and metadata. Upgrade the writer and the server together so permission updates and retirements receive generation-aware receipts. Verify an allowed read, a revocation on the same content version and a delayed retry against synthetic data before enabling a writer.
+
+Derived outputs whose original identity has been retired can remain hidden, including after a synthesis updates a concept that retains historical input links. Rebuild from the canonical inputs into fresh derived identities when recovering access to those outputs.
+
+### Fixed
+
+- Enforce live origin permissions on derived reads and use the authorized page identity for chunk results and counts.
+- Retain stable synthesis input IDs through publication and check each original input before returning a derived result.
+- Store the document permission generation and publication fence atomically, including retirement of a document with no current page.
+- Retain document permission fences, including retired document identities, when moving a brain from PGLite to PostgreSQL. The move refuses rollback if publication or purge records changed after cutover. The legacy copier refuses brains with access controls or other protected state.
+
+### Changed
+
+- Update dependencies to patched versions within their current major releases.
+
 ## [0.60.239.0] - 2026-10-15
 
 **Document ingestion receives a complete acknowledgment, including when a retry changes nothing.**

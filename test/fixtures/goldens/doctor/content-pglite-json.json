@@ -510,10 +510,10 @@
                   "days_to_exhaustion": null,
                   "exhaustion_date": null,
                   "limit": 68719476736,
-                  "max_day_7d": 113891,
-                  "net_per_day_7d": 22419,
+                  "max_day_7d": 114365,
+                  "net_per_day_7d": 22498,
                   "pct": 0,
-                  "per_day_7d": 113891,
+                  "per_day_7d": 114365,
                   "reclaimable_bytes": 16318,
                   "recommended_limit": 137438953472,
                   "resource": "terminal_bytes",
@@ -521,7 +521,7 @@
                   "spike_day": null,
                   "status": "ok",
                   "under_reserved_receipts": 0,
-                  "used": 113891,
+                  "used": 114365,
                   "window_days": 1
                 },
                 {
@@ -547,10 +547,10 @@
                   "days_to_exhaustion": null,
                   "exhaustion_date": null,
                   "limit": 17179869184,
-                  "max_day_7d": 113891,
-                  "net_per_day_7d": 22419,
+                  "max_day_7d": 114365,
+                  "net_per_day_7d": 22498,
                   "pct": 0,
-                  "per_day_7d": 113891,
+                  "per_day_7d": 114365,
                   "reclaimable_bytes": 16318,
                   "recommended_limit": 34359738368,
                   "resource": "terminal_bytes",
@@ -558,7 +558,7 @@
                   "spike_day": null,
                   "status": "ok",
                   "under_reserved_receipts": 0,
-                  "used": 113891,
+                  "used": 114365,
                   "window_days": 1
                 }
               ],
@@ -914,7 +914,7 @@
         {
           "category": "meta",
           "elapsed_ms": "<volatile>",
-          "message": "1141 column(s) verified against live schema",
+          "message": "1150 column(s) verified against live schema",
           "name": "schema_columns",
           "status": "ok"
         },

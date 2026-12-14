@@ -66,6 +66,7 @@ const ALL_TABLES = [
   // v0.43 (#2095): volunteered-context feedback log — no FK to pages (slug
   // join), but stale rows poison stats/count assertions across runs.
   'context_volunteer_events',
+  'document_publication_fences',
   'pages',       // last because of foreign keys
   'minion_attachments',
   'minion_inbox',

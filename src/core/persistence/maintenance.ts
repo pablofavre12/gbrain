@@ -39,7 +39,7 @@ function engineMigrationFix(m: EngineMigrationSide, why: string): Action {
   if (m.from === 'postgres') {
     return { consent: [], actor: 'agent', requires_exclusive: false, docs: ENGINE_MIGRATION_DOCS, verify: DOCTOR_VERIFY,
       why: `${why} Moving a Postgres brain with this history to PGLite would drop it, so the brain stays on Postgres; nothing changed.`,
-      user_message: 'Your brain stays on Postgres: moving it to PGLite would lose its write history and withdrawn facts. Nothing changed.' };
+      user_message: 'Your brain stays on Postgres: moving it to PGLite would lose protected data. Nothing changed.' };
   }
   return { argv: ['gbrain', 'config', 'unset', 'migrate.graduation'], consent: ['egress'], actor: 'agent', requires_exclusive: false,
     docs: GRADUATION_DOCS, verify: DOCTOR_VERIFY,
@@ -69,24 +69,56 @@ export async function assertUnmanagedCanonicalWriter(engine: SqlEngine, operatio
       user_message: `gbrain stopped ${operation} because your brain switched to managed writes while it ran. Nothing was written; running the same command again uses the managed path.` } });
 }
 
-/** The legacy engine copier cannot transfer permanent IDs, withdrawals or ownership. */
-export async function assertLegacyEngineMigration(engine: SqlEngine, migration: EngineMigrationSide = { side: 'source', from: 'pglite', to: 'postgres' }): Promise<void> {
-  const tables = ['persistence_requests', 'fact_withdrawals', 'persistence_worktrees'] as const;
-  // Older migration sources can predate these tables. Do not interpret any
-  // other database failure as an empty history.
+const LEGACY_MIGRATION_STATE_TABLES = ['persistence_requests', 'fact_withdrawals', 'persistence_worktrees',
+  'document_publication_fences', 'page_purges', 'derivation_inputs'] as const;
+
+async function existingLegacyStateTables(engine: SqlEngine, tables: readonly string[] = LEGACY_MIGRATION_STATE_TABLES) {
   const present = await engine.executeRaw<{ name: string }>(
-    'SELECT name FROM unnest($1::text[]) AS t(name) WHERE to_regclass(name) IS NOT NULL', [tables]);
-  for (const table of tables) {
-    if (!present.some(row => row.name === table)) continue;
-    const [row] = await engine.executeRaw<{ present: boolean }>(`SELECT EXISTS(SELECT 1 FROM ${table}) AS present`);
-    if (!row?.present) continue;
-    const why = `The ${migration.side === 'source' ? 'brain' : 'target datastore'} has rows in ${table}, and the engine copier cannot carry request IDs, withdrawals or canonical ownership.`;
-    throw opError('writer_coordinator_required',
-      'Engine migration cannot discard durable write history, withdrawal protection, or canonical ownership.',
-      migration.side === 'target' ? 'Choose an empty target database; the source brain is unchanged.'
-        : 'Keep this datastore; nothing changed. Ask the user how to proceed.',
-      { why, reason: 'persistence_history', docs: ENGINE_MIGRATION_DOCS, fix: engineMigrationFix(migration, why) });
+    'SELECT name FROM unnest($1::text[]) AS t(name) WHERE to_regclass(name) IS NOT NULL',
+    [tables]);
+  return tables.filter(table => present.some(row => row.name === table));
+}
+
+/** Call on a PostgreSQL transaction before checking or copying either side. */
+export async function lockLegacyMigrationState(tx: SqlEngine, side: 'source' | 'target'): Promise<void> {
+  const mode = side === 'source' ? 'SHARE' : 'SHARE ROW EXCLUSIVE';
+  await tx.executeRaw("SET LOCAL lock_timeout = '5s'");
+  await tx.executeRaw('SET LOCAL row_security = off');
+  await tx.executeRaw(`LOCK TABLE pages IN ${mode} MODE`);
+  for (const table of await existingLegacyStateTables(tx, ['sources', 'persistence_brain', 'facts', 'open_loops', 'loop_suppressions', ...LEGACY_MIGRATION_STATE_TABLES])) {
+    await tx.executeRaw(`LOCK TABLE ${table} IN ${mode} MODE`);
   }
+}
+
+/** State the legacy copier cannot preserve with its reassigned page IDs. */
+export async function legacyMigrationProtectedState(engine: SqlEngine): Promise<string | undefined> {
+  // Older migration sources can predate these tables and the page ACL column.
+  for (const table of await existingLegacyStateTables(engine)) {
+    const [row] = await engine.executeRaw<{ present: boolean }>(`SELECT EXISTS(SELECT 1 FROM ${table}) AS present`);
+    if (row?.present) return table;
+  }
+
+  const [aclColumn] = await engine.executeRaw<{ present: boolean }>(`
+    SELECT EXISTS (
+      SELECT 1 FROM pg_attribute
+      WHERE attrelid = to_regclass('pages') AND attname = 'acl_subject_ids' AND NOT attisdropped
+    ) AS present`);
+  if (aclColumn?.present) {
+    const [aclPage] = await engine.executeRaw<{ present: boolean }>(
+      'SELECT EXISTS(SELECT 1 FROM pages WHERE acl_subject_ids IS NOT NULL) AS present');
+    if (aclPage?.present) return 'pages.acl_subject_ids';
+  }
+}
+
+export async function assertLegacyEngineMigration(engine: SqlEngine, migration: EngineMigrationSide = { side: 'source', from: 'pglite', to: 'postgres' }): Promise<void> {
+  const state = await legacyMigrationProtectedState(engine);
+  if (!state) return;
+  const why = `The ${migration.side === 'source' ? 'brain' : 'target datastore'} has protected state in ${state}, and the legacy engine copier cannot preserve it.`;
+  throw opError('writer_coordinator_required',
+    'Engine migration cannot discard durable write history, withdrawal protection, ownership, or access controls.',
+    migration.side === 'target' ? 'Choose an empty target database; the source brain is unchanged.'
+      : 'Keep this datastore; nothing changed. Ask the user how to proceed.',
+    { why, reason: 'persistence_history', docs: ENGINE_MIGRATION_DOCS, fix: engineMigrationFix(migration, why) });
 }
 
 /** Legacy reinit may rename only after acquiring the stable sibling kernel lock. */

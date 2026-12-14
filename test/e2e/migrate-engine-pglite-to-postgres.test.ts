@@ -29,6 +29,7 @@ import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runMigrateEngine } from '../../src/commands/migrate-engine.ts';
+import { assertLegacyEngineMigration, lockLegacyMigrationState } from '../../src/core/persistence/maintenance.ts';
 import { configureGateway, resetGateway } from '../../src/core/ai/gateway.ts';
 import type { BrainEngine } from '../../src/core/engine.ts';
 import { hasDatabase } from './helpers.ts';
@@ -274,6 +275,105 @@ describePg('migrate-engine whole-brain PGLite to Postgres (D2)', () => {
     expect(existsSync(manifestFile)).toBe(false);
   }, 120_000);
 
+  test.each(['source', 'target'] as const)('legacy %s lock blocks concurrent protected writes', async side => {
+    const engine = targetFixture!.engine;
+    await engine.transaction(async migration => {
+      await lockLegacyMigrationState(migration, side);
+      for (const write of [
+        "INSERT INTO pages(source_id,slug,type,title,acl_subject_ids) VALUES ('default','locked-acl','note','Locked ACL',ARRAY['reader'])",
+        "INSERT INTO document_publication_fences VALUES ('default','locked-doc','locked-doc',1,repeat('a',64),0,true)",
+        "INSERT INTO page_purges(source_id,content_hash,slug) VALUES ('default','locked-hash','locked-purge')",
+        "INSERT INTO derivation_inputs(derived_table,derived_id,input_table,input_id) VALUES ('pages','2','pages','1')",
+      ]) {
+        await expect(engine.transaction(async writer => {
+          await writer.executeRaw("SET LOCAL lock_timeout = '100ms'");
+          await writer.executeRaw(write);
+        })).rejects.toMatchObject({ code: '55P03' });
+      }
+    });
+  }, 10_000);
+
+  test('legacy guard refuses a role whose RLS would hide protected rows', async () => {
+    const target = targetFixture!.engine;
+    const role = `legacy_probe_${crypto.randomUUID().replaceAll('-', '')}`;
+    await target.executeRaw(`CREATE ROLE ${role}`);
+    try {
+      await target.executeRaw(`GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO ${role}`);
+      await target.executeRaw("INSERT INTO document_publication_fences VALUES ('default','hidden-doc','hidden-doc',1,repeat('a',64),0,true)");
+      await target.transaction(async tx => {
+        await tx.executeRaw(`SET LOCAL ROLE ${role}`);
+        expect(await tx.executeRaw("SELECT 1 FROM document_publication_fences WHERE document_id = 'hidden-doc'")).toEqual([]);
+      });
+      await expect(target.transaction(async tx => {
+        await tx.executeRaw(`SET LOCAL ROLE ${role}`);
+        await lockLegacyMigrationState(tx, 'source');
+        await assertLegacyEngineMigration(tx);
+      })).rejects.toMatchObject({ code: '42501', message: expect.stringContaining('row-level security') });
+    } finally {
+      await target.executeRaw("DELETE FROM document_publication_fences WHERE document_id = 'hidden-doc'");
+      await target.executeRaw(`DROP OWNED BY ${role}`);
+      await target.executeRaw(`DROP ROLE ${role}`);
+    }
+  }, 10_000);
+
+  test('force cannot erase a protected target page or commit a partial copy', async () => {
+    const target = targetFixture!.engine;
+    const incoming = new PGLiteEngine();
+    await incoming.connect({ engine: 'pglite', database_path: pgliteDir });
+    await target.executeRaw("INSERT INTO pages(source_id,slug,type,title,acl_subject_ids) VALUES ('default','target-sentinel','note','Target sentinel',ARRAY['reader'])");
+    const args = ['--to', 'postgres', '--url', targetUrl, '--force'];
+    try {
+      await expect(runMigrateEngine(incoming, args)).rejects.toMatchObject({ code: 'writer_coordinator_required' });
+      expect((await target.getPage('target-sentinel'))?.acl_subject_ids).toEqual(['reader']);
+
+      await target.executeRaw("UPDATE pages SET acl_subject_ids = NULL WHERE slug = 'target-sentinel'");
+      await target.executeRaw(`CREATE FUNCTION refuse_test_page_copy() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN RAISE EXCEPTION 'synthetic copy failure'; END $$`);
+      await target.executeRaw(`CREATE TRIGGER refuse_test_page_copy BEFORE INSERT ON pages
+        FOR EACH STATEMENT EXECUTE FUNCTION refuse_test_page_copy()`);
+      await expect(runMigrateEngine(incoming, args)).rejects.toThrow('Postgres copy rolled back after a page copy failure');
+      expect((await target.getPage('target-sentinel'))?.title).toBe('Target sentinel');
+      expect((await target.getStats()).page_count).toBe(1);
+      expect(JSON.parse(readFileSync(configFile, 'utf-8')).engine).toBe('pglite');
+      expect(existsSync(manifestFile)).toBe(false);
+    } finally {
+      await target.executeRaw('DROP TRIGGER IF EXISTS refuse_test_page_copy ON pages');
+      await target.executeRaw('DROP FUNCTION IF EXISTS refuse_test_page_copy()');
+      await target.executeRaw("DELETE FROM pages WHERE slug = 'target-sentinel'");
+      await incoming.disconnect();
+    }
+  }, 30_000);
+
+  test('late target copy failure restores the original facts and sequence', async () => {
+    const target = targetFixture!.engine;
+    const incoming = new PGLiteEngine();
+    await incoming.connect({ engine: 'pglite', database_path: pgliteDir });
+    const sequence = async () => (await target.executeRaw<{ last_value: string; is_called: boolean }>('SELECT last_value::text, is_called FROM facts_id_seq'))[0];
+    const original = await sequence();
+    try {
+      await target.executeRaw("SELECT setval('facts_id_seq', 1000, false)");
+      const oldFact = await target.insertFact({ fact: 'Synthetic target fact', source: 'cli:test-session' }, { source_id: 'default' });
+      expect(oldFact.id).toBe(1000);
+      const before = await sequence();
+      await target.executeRaw(`CREATE FUNCTION refuse_test_config_copy() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN IF NEW.key = 'sync.repo_path' THEN RAISE EXCEPTION 'synthetic late copy failure'; END IF; RETURN NEW; END $$`);
+      await target.executeRaw(`CREATE TRIGGER refuse_test_config_copy BEFORE INSERT ON config
+        FOR EACH ROW EXECUTE FUNCTION refuse_test_config_copy()`);
+      await expect(runMigrateEngine(incoming, ['--to', 'postgres', '--url', targetUrl, '--force']))
+        .rejects.toThrow('synthetic late copy failure');
+      expect(await sequence()).toEqual(before);
+      expect(await target.executeRaw('SELECT id::text, fact FROM facts')).toEqual([{ id: '1000', fact: 'Synthetic target fact' }]);
+      expect(JSON.parse(readFileSync(configFile, 'utf-8')).engine).toBe('pglite');
+      expect(existsSync(manifestFile)).toBe(false);
+    } finally {
+      await target.executeRaw('DROP TRIGGER IF EXISTS refuse_test_config_copy ON config');
+      await target.executeRaw('DROP FUNCTION IF EXISTS refuse_test_config_copy()');
+      await target.executeRaw('DELETE FROM facts WHERE id = 1000');
+      await target.executeRaw("SELECT setval('facts_id_seq', $1::bigint, $2)", [original.last_value, original.is_called]);
+      await incoming.disconnect();
+    }
+  }, 30_000);
+
   test('happy arm: runMigrateEngine copies the whole brain, flips config, clears the manifest', async () => {
     // Reconnect the source and prove the failed arm left the PGLite brain intact.
     source = new PGLiteEngine();
@@ -397,4 +497,18 @@ describePg('migrate-engine whole-brain PGLite to Postgres (D2)', () => {
     // Denylisted engine-identity row was NOT overwritten with the source's.
     expect(await get('engine')).not.toBe('pglite');
   });
+
+  test('reverse legacy migration reads from the locked Postgres source and switches after copying', async () => {
+    const path = join(tmpBase, 'round-trip.pglite');
+    await runMigrateEngine(getEngine(), ['--to', 'pglite', '--path', path]);
+    expect(JSON.parse(readFileSync(configFile, 'utf-8'))).toMatchObject({ engine: 'pglite', database_path: path });
+    expect(existsSync(manifestFile)).toBe(false);
+    const roundTrip = new PGLiteEngine();
+    try {
+      await roundTrip.connect({ engine: 'pglite', database_path: path });
+      expect((await roundTrip.getStats()).page_count).toBe(seeded.pages);
+    } finally {
+      await roundTrip.disconnect();
+    }
+  }, 30_000);
 });
