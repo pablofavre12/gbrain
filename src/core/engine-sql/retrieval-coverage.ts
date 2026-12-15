@@ -27,6 +27,7 @@ import type { EngineRawRead } from './cli-reads-ops.ts';
 import { RETIRED_ATOMS_EXCLUDE_PREFIX } from '../search/source-boost.ts';
 import { budgetRowAppliesFilter } from '../page-size-policy.ts';
 import { projectionClassSql } from '../page-state/projection-class.ts';
+import { pageAclFragment } from './page-acl.ts';
 import { pageReadFilter } from '../search/read-policy-sql.ts';
 import { ACTIVATION_SERVED_REVISION } from '../search/safe-chunks.ts';
 import type { ProjectionReadinessScope } from '../search/projection-readiness.ts';
@@ -107,7 +108,9 @@ export function coverageRelevance(
 
 /** The readiness probe's scope predicates over `pages p` (sources, visibility, kind, types, excluded prefixes), binding values through fragments. */
 function coverageScopeFilters(scope: ProjectionReadinessScope, includeSource = true): SqlFragment {
-  const filters = [sqlFragment`${trustedSql(pageReadFilter('p', { ...scope, sourceId: undefined, sourceIds: undefined }, [], true))}`];
+  // pageReadFilter binds no parameters here, so the reader's page ACL is bound as its own fragment.
+  const filters = [sqlFragment`${trustedSql(pageReadFilter('p', { ...scope, sourceId: undefined, sourceIds: undefined, aclSubjectIds: undefined }, [], true))}`];
+  if (scope.aclSubjectIds !== undefined) filters.push(pageAclFragment('p', scope.aclSubjectIds));
   if (includeSource) {
     if (scope.sourceIds) filters.push(sqlFragment`p.source_id = ANY(${scope.sourceIds}::text[])`);
     else if (scope.sourceId) filters.push(sqlFragment`p.source_id = ${scope.sourceId}`);
